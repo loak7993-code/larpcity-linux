@@ -350,6 +350,53 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
     lower::with_quad_mask(|| translate(container))
 }
 
+/// A program translated for the Vulkan host.
+#[derive(Debug, Clone)]
+pub struct SpirvShader {
+    /// The stage the program runs as.
+    pub stage: HwStage,
+    /// SPIR-V words, little-endian, for a `VkShaderModule`.
+    pub spirv: Vec<u8>,
+}
+
+impl SpirvShader {
+    /// The words as `u32`s.
+    pub fn words(&self) -> Vec<u32> {
+        self.spirv
+            .chunks_exact(4)
+            .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
+            .collect()
+    }
+}
+
+/// Translates `container`'s program to SPIR-V for a Vulkan pipeline
+/// ([`spirv::lower`]), from the same front end as [`translate`].
+///
+/// The SPIR-V emitter covers a subset of the IR (see `spirv::lower`'s gap
+/// list); a program outside it fails with [`ShaderError::Unsupported`]
+/// naming the operation, never with a panic.
+pub fn translate_spirv(container: &[u8]) -> Result<SpirvShader, ShaderError> {
+    let _zone = larp_tracy::zone!("shader: translate spirv");
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    let st = structure::structure(&p);
+    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(&p, &native)?;
+    let st = st?;
+    let parts = crate::spirv::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+    };
+    let module = crate::spirv::lower(&parts)?;
+    Ok(SpirvShader {
+        stage: native.stage,
+        spirv: module.to_bytes(),
+    })
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none (depth or
 /// stencil only): it reads the position the first stage writes (`first`, its
 /// translation's container, at the same row of its signature), kills the pixels
@@ -960,6 +1007,93 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     r
 }
 
+/// The signature rows, their interpolation modes and a mesh group's stride:
+/// the interface both emitters need.
+fn interface_of(
+    c: &Container,
+    native: &NativeProgram,
+) -> Result<
+    (
+        Vec<container::SigElement>,
+        Vec<container::SigElement>,
+        Vec<container::SigElement>,
+        u32,
+    ),
+    ShaderError,
+> {
+let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
+    match c.part(fourcc) {
+        Some(part) => signature(part.data),
+        None => Ok(Vec::new()),
+    }
+};
+let pixel = native.stage == HwStage::Ps;
+let mut inputs = sig(FourCC::ISG1)?;
+let mut outputs = sig(FourCC::OSG1)?;
+// Interpolation as the console container's PSV0 declares it, falling back
+// to DXC's defaults when no PSV0 is present; pixel inputs that are read
+// also get the mode their barycentrics say.
+let psv_modes = c
+    .part(FourCC::PSV0)
+    .and_then(|p| psv_interps(p.data, pixel));
+let interpolated = if pixel { &mut inputs } else { &mut outputs };
+for e in interpolated {
+    let from_psv = psv_modes.as_ref().and_then(|m| {
+        let key = match e.row {
+            Some(r) => (true, r, e.col, 0),
+            None => (false, 0, 0, e.kind),
+        };
+        m.get(&key).copied().filter(|&mode| mode != 0)
+    });
+    e.interp = from_psv.unwrap_or(match (e.kind, e.comp) {
+        (3, _) => 4,
+        // Constant, as DXC declares it (the AMD compiler crashed on a
+        // front face without a mode).
+        (13, _) => 1,
+        // Until a read says which mode (`lower`).
+        (28, _) => 2,
+        (0 | 6 | 7, 9) => 2,
+        (0, _) => 1,
+        _ => 0,
+    });
+}
+// With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
+// wants the position centroid (or per sample), as DXC declares it then.
+if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
+    for e in inputs.iter_mut().filter(|e| e.kind == 3) {
+        if !matches!(e.interp, 5 | 7) {
+            e.interp = 5;
+        }
+    }
+}
+// Per-primitive outputs are constant. The console never exports a
+// primitive id or cull flag a mesh shader writes (it culls with the
+// primitive export), so those rows are left out.
+let mut prims = sig(FourCC::PSG1)?;
+prims.retain(|e| !matches!(e.kind, 10 | 30));
+for e in &mut prims {
+    e.interp = 1;
+}
+// A mesh group's id arrives multiplied by max(threads, vertices,
+// primitives) (the code divides by that); the thread count is in PSV0
+// from runtime info version 2 on.
+// shortcut: older containers fall back to the group's lane count, right
+// when the HLSL group fills its waves (the title's do).
+let mesh_stride = match &native.io {
+    crate::native::StageIo::Ms(ms) => {
+        let psv = c.part(FourCC::PSV0).map(|p| p.data);
+        let threads = psv
+            .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
+            .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
+        threads.map_or(ms.threads, |t| {
+            t.max(ms.max_vertices).max(ms.max_primitives)
+        })
+    }
+    _ => 0,
+};
+    Ok((inputs, outputs, prims, mesh_stride))
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -969,76 +1103,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
-        match c.part(fourcc) {
-            Some(part) => signature(part.data),
-            None => Ok(Vec::new()),
-        }
-    };
-    let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
-    // Interpolation as the console container's PSV0 declares it, falling back
-    // to DXC's defaults when no PSV0 is present; pixel inputs that are read
-    // also get the mode their barycentrics say.
-    let psv_modes = c
-        .part(FourCC::PSV0)
-        .and_then(|p| psv_interps(p.data, pixel));
-    let interpolated = if pixel { &mut inputs } else { &mut outputs };
-    for e in interpolated {
-        let from_psv = psv_modes.as_ref().and_then(|m| {
-            let key = match e.row {
-                Some(r) => (true, r, e.col, 0),
-                None => (false, 0, 0, e.kind),
-            };
-            m.get(&key).copied().filter(|&mode| mode != 0)
-        });
-        e.interp = from_psv.unwrap_or(match (e.kind, e.comp) {
-            (3, _) => 4,
-            // Constant, as DXC declares it (the AMD compiler crashed on a
-            // front face without a mode).
-            (13, _) => 1,
-            // Until a read says which mode (`lower`).
-            (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
-            (0, _) => 1,
-            _ => 0,
-        });
-    }
-    // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
-    // wants the position centroid (or per sample), as DXC declares it then.
-    if pixel && outputs.iter().any(|e| matches!(e.kind, 18 | 19)) {
-        for e in inputs.iter_mut().filter(|e| e.kind == 3) {
-            if !matches!(e.interp, 5 | 7) {
-                e.interp = 5;
-            }
-        }
-    }
-    // Per-primitive outputs are constant. The console never exports a
-    // primitive id or cull flag a mesh shader writes (it culls with the
-    // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
-    prims.retain(|e| !matches!(e.kind, 10 | 30));
-    for e in &mut prims {
-        e.interp = 1;
-    }
-    // A mesh group's id arrives multiplied by max(threads, vertices,
-    // primitives) (the code divides by that); the thread count is in PSV0
-    // from runtime info version 2 on.
-    // shortcut: older containers fall back to the group's lane count, right
-    // when the HLSL group fills its waves (the title's do).
-    let mesh_stride = match &native.io {
-        crate::native::StageIo::Ms(ms) => {
-            let psv = c.part(FourCC::PSV0).map(|p| p.data);
-            let threads = psv
-                .filter(|d| crate::dxbc::u32_at(d, 0).is_ok_and(|n| n >= 48))
-                .and_then(|d| crate::dxbc::u32_at(d, 4 + 36).ok());
-            threads.map_or(ms.threads, |t| {
-                t.max(ms.max_vertices).max(ms.max_primitives)
-            })
-        }
-        _ => 0,
-    };
+    let (inputs, outputs, prims, mesh_stride) = interface_of(c, native)?;
     let parts = lower::Parts {
         native,
         p,
