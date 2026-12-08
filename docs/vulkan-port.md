@@ -1,5 +1,11 @@
 # Native Vulkan host backend (Linux port)
 
+> **This tree is the Linux port.** It lives in `larpcity-src-linux` (branch
+> `linux/vulkan-port`), a copy of the upstream tree with the port on top, so
+> Windows work in `larpcity-src` is never disturbed. Build it with
+> `cargo check --target x86_64-unknown-linux-gnu`; replacement shaders need
+> a native `dxc` (Linux builds exist; `DXC=/path/to/dxc` names it).
+
 Status: **in progress**. The Vulkan host layer (`crates/larp-vk`) builds and
 runs on this machine (NVIDIA RTX 3060, Vulkan 1.4 driver, Linux), with
 headless rendering, a real graphics pipeline and X11 presentation covered by
