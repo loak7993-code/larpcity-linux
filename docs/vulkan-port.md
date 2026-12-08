@@ -98,12 +98,20 @@ tested.
   `larp-vk`: reference-counted COM-like objects, raw pointers,
   cross-interface casts and asynchronous `SetEventOnCompletion`. Tested on
   the RTX 3060 (`cargo test -p larp-winapi`).
-- [ ] **3c. Backend coverage**: grow the facade to the rest of the host
-  surface (resources, heaps, descriptor heaps, command lists, PSOs,
-  swapchain, root signatures, queries) until `cargo check` of larp-gpu
-  passes on Linux against it.
-- [ ] **4. SPIR-V shader emitter** in larp-shader, driven by the same IR as
-  the DXIL emitter; `spirv-val` and differential tests against the DXIL path.
+- [x] **3c. Host compile**: every D3D12/DXGI object the host layer names
+  exists in the facade, and `cargo check -p larp-gpu
+  --target x86_64-unknown-linux-gnu` passes with 0 errors. The Windows
+  build still passes (`--target x86_64-pc-windows-gnu`), proving the
+  `cfg`-gated Linux sides did not change Windows behavior.
+- [ ] **3d. Backend coverage**: replace the stubs with Vulkan-backed
+  implementations (resources, heaps, descriptor heaps, command lists,
+  PSOs, root signatures, swapchain, queries) - in progress.
+- [ ] **3e. Whole workspace**: `cargo check --workspace
+  --target x86_64-unknown-linux-gnu` to zero (loader/hle/app still depend
+  on the real `windows` crate) - in progress.
+- [x] **4a. SPIR-V assembler** in `larp-shader::spirv`: encoding, deduped
+  types/constants, structured-function builder; validated by `spirv-val`.
+- [ ] **4b. IR -> SPIR-V lowering** (vertex/fragment first) - in progress.
 - [ ] **5. PSO path on Vulkan**: graphics/compute pipeline state from the
   title's state, `VkPipelineCache` blob format and warm manifest identity.
 - [ ] **6. Frame loop and presentation**: swapchain, pacing, resize.
