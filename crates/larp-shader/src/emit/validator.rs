@@ -8,6 +8,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 type Hresult = i32;
@@ -134,6 +135,7 @@ impl Validator {
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
+    #[cfg(windows)]
     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
         let name: Vec<u16> = path
             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
@@ -159,6 +161,12 @@ impl Validator {
                 object: object.cast(),
             })
         }
+    }
+
+    /// The DXIL validator is a Windows DLL, so there is none here.
+    #[cfg(not(windows))]
+    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+        Err("no DXIL validator on this host (dxil.dll is Windows-only)".into())
     }
 
     /// Validates `container` and signs it in place; the error text if it

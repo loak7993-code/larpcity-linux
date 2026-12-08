@@ -1,0 +1,156 @@
+# Native Vulkan host backend (Linux port)
+
+Status: **in progress**. The Vulkan host layer (`crates/larp-vk`) builds and
+runs on this machine (NVIDIA RTX 3060, Vulkan 1.4 driver, Linux), with
+headless rendering, a real graphics pipeline and X11 presentation covered by
+tests. The larp-gpu integration and the SPIR-V shader emitter are the next
+stages.
+
+## Goal
+
+Run larp natively on Linux against Vulkan, without Wine/Proton and without
+vkd3d-proton, while keeping the emulator's GPU output identical. Windows
+keeps the existing D3D12 host; Linux gets the Vulkan host.
+
+## Current architecture (main)
+
+- The title's D3D12.X command streams are decoded in `crates/larp-gpu` and
+  replayed onto **host D3D12** (`crates/larp-gpu/src/host.rs`, `ID3D12Device`,
+  queues, fences, heaps, descriptor heaps, command lists, PSOs).
+- `crates/larp-shader` translates the console's GFX10 machine code to **DXIL**
+  (`emit/`), which the host D3D12 pipeline consumes.
+- On Linux this whole binary runs under Wine, and vkd3d-proton turns the
+  host D3D12 calls into Vulkan. That translation layer is what this port
+  removes.
+- The pipeline blob cache stores D3D12/vkd3d-proton cached PSO blobs
+  (`pipeline/blobs.rs`), so it is host-specific by design.
+
+## Target architecture
+
+```
+title D3D12.X commands
+        |
+   larp-gpu (console objects, heaps, command decode, state)   <-- stays
+        |
+   host backend trait (device, queue, list, heap, descriptors, pipeline)
+        |                                   |
+   D3D12 backend (Windows)            Vulkan backend (Linux, crates/larp-vk)
+        |                                   |
+   native D3D12                         Vulkan 1.3 + dynamic rendering
+                                            + sync2 + timeline semaphores
+                                            + descriptor buffers/push descriptors
+```
+
+The shader path becomes `GFX10 -> IR -> SPIR-V` for the Vulkan backend, with
+the existing DXIL emitter kept for Windows. Both consume the same
+`NativeProgram`/`Io`/`Resources` front end, so they can be differentially
+tested.
+
+## D3D12 -> Vulkan mapping
+
+| D3D12 | Vulkan |
+| --- | --- |
+| `ID3D12Device` / adapter | `VkInstance` + `VkPhysicalDevice` + `VkDevice` |
+| Command queue | `VkQueue` (locked; externally synchronized) |
+| Command allocator/list | `VkCommandPool` / `VkCommandBuffer` |
+| Fence | timeline `VkSemaphore` (GPU and CPU waits), `VkFence` for submits |
+| Resource barrier | `VkDependencyInfo` (`vkCmdPipelineBarrier2`) |
+| Heap + placed resource | `VkDeviceMemory` + `VkBuffer`/`VkImage` at an offset |
+| Descriptor heap | descriptor buffer (`VK_EXT_descriptor_buffer`) or descriptor sets |
+| Root signature / root constants | `VkPipelineLayout` + push constants / descriptor sets |
+| Graphics PSO | `VkGraphicsPipeline` + `VkPipelineRenderingCreateInfo` |
+| Compute PSO | `VkComputePipeline` |
+| Render pass | dynamic rendering (`vkCmdBeginRendering`) |
+| Query heap | `VkQueryPool` |
+| DXGI swapchain | `VK_KHR_surface` + `VK_KHR_swapchain` |
+| Cached PSO blob | `VkPipelineCache` data (new blob identity) |
+
+## Phases
+
+- [x] **0. Vulkan foundation** (`crates/larp-vk`): instance, device
+  selection (NVIDIA first), queues, memory allocator, command pools/lists,
+  timeline semaphores/fences, descriptors (sets + push), SPIR-V modules,
+  graphics/compute pipelines, pipeline cache, swapchain/present.
+  Verified: unit tests, headless clear/readback, triangle draw/readback and
+  X11 present/recreate on the RTX 3060.
+- [x] **1. Heap and placed-resource model**: `VkDeviceMemory` slabs with
+  explicit offsets (`crates/larp-vk/src/heaps.rs`), matching the title's
+  heaps and resource placement. Tested with two placed buffers in one heap.
+- [x] **2. Descriptor-buffer heaps**: one GPU buffer of descriptors, written
+  at offsets, bound with `vkCmdSetDescriptorBufferOffsetsEXT` - the closest
+  match to D3D12 descriptor heaps. Tested with a compute dispatch writing a
+  storage buffer through a descriptor heap.
+- [x] **3a. Dependency seam**: `crates/larp-winapi` re-exports the real
+  `windows` crate on Windows and provides the same paths natively on
+  Linux. Cargo cannot alias one dependency name to two packages per
+  target, but unique target-specific names plus `extern crate ... as ...`
+  work (verified with a probe), so larp-gpu's existing `use windows::...`
+  lines can stay unchanged.
+- [x] **3b. Facade foundation**: `Win32::Foundation` handles, events and
+  waits over POSIX (`eventfd`-free: mutex + condvar), and a first D3D12
+  slice (`ID3D12Device`, `ID3D12CommandQueue`, `ID3D12Fence`) over
+  `larp-vk`: reference-counted COM-like objects, raw pointers,
+  cross-interface casts and asynchronous `SetEventOnCompletion`. Tested on
+  the RTX 3060 (`cargo test -p larp-winapi`).
+- [ ] **3c. Backend coverage**: grow the facade to the rest of the host
+  surface (resources, heaps, descriptor heaps, command lists, PSOs,
+  swapchain, root signatures, queries) until `cargo check` of larp-gpu
+  passes on Linux against it.
+- [ ] **4. SPIR-V shader emitter** in larp-shader, driven by the same IR as
+  the DXIL emitter; `spirv-val` and differential tests against the DXIL path.
+- [ ] **5. PSO path on Vulkan**: graphics/compute pipeline state from the
+  title's state, `VkPipelineCache` blob format and warm manifest identity.
+- [ ] **6. Frame loop and presentation**: swapchain, pacing, resize.
+- [ ] **7. Linux platform layer**: window, input, audio, filesystem without
+  Win32 (tracked separately from the GPU backend).
+- [ ] **8. Parity and performance**: validation clean, visual parity,
+  frame-time comparison, no fence stalls.
+
+## Notes from recon
+
+- `larp-shader` emits **DXIL**, not SPIR-V: the console's GFX10 machine code
+  goes through the IR to a DXIL container (`emit/`). The Vulkan path needs a
+  second emitter from the same IR; vkd3d-proton is currently the only
+  DXIL-to-SPIR-V step, and it lives outside this repo.
+- The pipeline cache (`pipeline/blobs.rs`) stores `ID3D12PipelineState`
+  cached blobs. Under Wine they are vkd3d-proton pipeline blobs carrying
+  `VkPipelineCache` data and SPIR-V; the folder identity hashes vkd3d's
+  header. A Vulkan backend needs a new blob identity (`pipelineCacheUUID`,
+  driver, Vulkan layout) and must never read old blobs.
+- The host D3D12 surface is bounded: about 25 COM interfaces, concentrated
+  in `host.rs` (see the inventory in the port notes) - a backend trait can
+  cover it.
+- NVIDIA 610.57 returns a zero-size descriptor-buffer layout when
+  `pImmutableSamplers` is non-null with a zero count; the layout builder
+  leaves it null in that case.
+
+## Integration strategy
+
+The host layer's D3D12 surface is bounded (about 25 COM interfaces), and the
+117k lines of console translation around it must stay bit-exact. Rather than
+rewriting them, `crates/larp-winapi` gives the `windows` crate's paths a
+native Linux implementation over Vulkan, selected per target in Cargo. On
+Windows nothing changes; on Linux the same source compiles and calls Vulkan.
+
+The rest of the platform port (PE loader, Win64 ABI, TEB/GS, SEH, kernel
+objects, filesystem, window/input/audio) also lands in that facade, one
+subsystem at a time. The Win64 ABI is the cross-cutting prerequisite: title
+code and every HLE export use the Windows x64 convention, which is not the
+Linux default.
+
+## Risks
+
+- The descriptor model (free-indexed heap) needs descriptor buffers or
+  descriptor indexing with update-after-bind.
+- Bit-exact rendering depends on shader translation parity; the SPIR-V
+  emitter must match the DXIL emitter's semantics instruction for instruction.
+- The pipeline cache is host-specific; old blobs must never be reused.
+- The platform layer is a separate port of its own.
+
+## Verification
+
+- `cargo test -p larp-vk` on the RTX 3060: every test runs against the real
+  driver, not a mock.
+- Validation layers (`LARP_VK_VALIDATION=1`) for every Vulkan change.
+- `spirv-val` for emitted shaders; differential shader tests against DXIL.
+- Frame-time and crash-free-soak measurements once the title runs.

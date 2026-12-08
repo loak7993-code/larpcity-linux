@@ -1,0 +1,21 @@
+[package]
+name = "larp-vk"
+description = "Native Vulkan host GPU backend for larp on Linux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ash = "0.38"
+gpu-allocator = { version = "0.28", default-features = false, features = ["vulkan", "std"] }
+anyhow.workspace = true
+tracing.workspace = true
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+x11-dl = "2.21"
+
+[lints]
+workspace = true

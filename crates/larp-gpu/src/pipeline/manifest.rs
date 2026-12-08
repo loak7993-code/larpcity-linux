@@ -491,7 +491,10 @@ fn exe_hash() -> io::Result<[u8; 32]> {
 /// The loaded module `name`: its path, size and modification time, or that
 /// it is not loaded.
 fn module(name: &str) -> Vec<u8> {
+    #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt;
+    #[cfg(not(windows))]
+    use crate::os_wide::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const ROOM: usize = 32_768;
     let mut out = name.as_bytes().to_vec();

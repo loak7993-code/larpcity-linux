@@ -33,7 +33,10 @@
 //! layer does not set; not call stacks.
 
 use std::ffi::{c_char, c_void};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(not(windows))]
+use crate::os_wide::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};

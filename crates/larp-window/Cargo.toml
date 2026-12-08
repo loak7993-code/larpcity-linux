@@ -1,0 +1,25 @@
+[package]
+name = "larp-window"
+description = "The native Linux window larp renders into: X11 now, Wayland behind the same event API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# libX11 is loaded with dlopen at run time (x11-dl): no headers, no -lX11
+# and no pkg-config at build time.
+x11-dl = "2.21"
+
+[dev-dependencies]
+# The presentation test drives a real Vulkan swapchain on the window.
+larp-vk = { path = "../larp-vk" }
+ash = "0.38"
+
+[lints]
+workspace = true

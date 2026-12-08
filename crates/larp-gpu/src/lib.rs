@@ -14,6 +14,22 @@
 //! [`frame`] frame pacing, [`object`] what all console graphics objects
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
+//!
+//! On Windows the source says `windows`/`windows_sys` and gets the real
+//! Win32. On Linux it gets `larp-winapi`, which provides the same paths
+//! over POSIX and Vulkan. The alias keeps every call site unchanged.
+
+#[cfg(windows)]
+extern crate windows;
+#[cfg(not(windows))]
+extern crate larp_winapi as windows;
+#[cfg(windows)]
+extern crate windows_sys;
+#[cfg(not(windows))]
+extern crate larp_winapi as windows_sys;
+
+#[cfg(not(windows))]
+mod os_wide;
 
 mod submitzones;
 pub mod framewaits;

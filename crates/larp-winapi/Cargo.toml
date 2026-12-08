@@ -1,0 +1,18 @@
+[package]
+name = "larp-winapi"
+description = "The Win32 surface larp uses: the real windows crate on Windows, a native Linux implementation on Linux."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+larp-vk = { path = "../larp-vk" }
+ash = "0.38"
+
+[lints]
+workspace = true

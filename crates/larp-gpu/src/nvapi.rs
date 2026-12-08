@@ -20,7 +20,13 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
     ID3D12Device, ID3D12Heap,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+use windows::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32;
+// On Linux both Win32 faces are one crate, so the `windows` face of the
+// loader is kept beside the `windows-sys` one under `win`.
+#[cfg(windows)]
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+#[cfg(not(windows))]
+use windows::Win32::System::LibraryLoader::win::{GetProcAddress, LoadLibraryExW};
 use windows::core::{GUID, Interface, PCSTR, w};
 
 /// Function IDs from NVIDIA's `nvapi_interface.h`.

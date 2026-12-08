@@ -876,30 +876,21 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    let here = claim(p);
-    if here {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
-    } else {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        // A worker took it ([`claim`] saw it taken, and [`Queue::pop`] set
-        // its maker under the same lock): it runs below normal, this thread
-        // does not, so it is raised for as long as it makes it.
-        boost_maker(p);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
-            if started.elapsed() >= said {
-                said *= 2;
-                tracing::warn!(
-                    s = started.elapsed().as_secs(),
-                    being_made = waiting(),
-                    shaders = ?p.shaders,
-                    "pipeline: a draw or dispatch is still waiting for it"
-                );
-            }
+    let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
+    boost_maker(p);
+    let (lock, done) = &DONE;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut said = Duration::from_secs(60);
+    while p.made.get().is_none() {
+        held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        if started.elapsed() >= said {
+            said *= 2;
+            tracing::warn!(
+                s = started.elapsed().as_secs(),
+                being_made = waiting(),
+                shaders = ?p.shaders,
+                "pipeline: a draw or dispatch is still waiting for it"
+            );
         }
     }
     let waited = started.elapsed();
@@ -913,7 +904,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
-                made_by_this_thread = here,
+                // This thread waits for a worker now; it makes none itself.
+                made_by_this_thread = false,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -1208,12 +1200,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
-        make_here(p);
-    } else {
-        bump(p);
-        until_made(p, left);
-    }
+    bump(p);
+    until_made(p, left);
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
     let waited = whole.min(left);
@@ -1797,17 +1785,9 @@ fn run_with_frame_budget(
 
 fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
-    // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
-        // (A graphics pipeline takes a driver well under the budget mostly;
-        // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
-        } else {
-            until_made(p, left);
-        }
+        until_made(p, left);
     });
 }
 

@@ -18,7 +18,12 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+// On Linux both Win32 faces are one crate, so the `windows` face of the
+// loader is kept beside the `windows-sys` one under `win`.
+#[cfg(not(windows))]
+use windows::Win32::System::LibraryLoader::win::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
@@ -14167,6 +14172,7 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     ) != 0
 }
 
+#[cfg(windows)]
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     /// The kernel's write into a process's memory, `(process, address,
@@ -14179,6 +14185,55 @@ unsafe extern "system" {
         size: usize,
         written: *mut usize,
     ) -> i32;
+}
+
+/// The kernel's write into this process's memory on Linux, through
+/// `process_vm_writev`: an NTSTATUS-shaped result (0 or a byte count on
+/// success, negative on failure), failing where a page cannot be written
+/// instead of faulting, as the Windows call does.
+///
+/// # Safety
+/// As the Windows declaration: the caller owns the ranges for the call.
+#[cfg(not(windows))]
+#[allow(non_snake_case)]
+unsafe fn NtWriteVirtualMemory(
+    _process: *mut std::ffi::c_void,
+    base: *mut std::ffi::c_void,
+    buffer: *const std::ffi::c_void,
+    size: usize,
+    written: *mut usize,
+) -> i32 {
+    #[repr(C)]
+    struct IoVec {
+        base: *mut std::ffi::c_void,
+        len: usize,
+    }
+    unsafe extern "C" {
+        fn process_vm_writev(
+            pid: i32,
+            local: *const IoVec,
+            local_n: usize,
+            remote: *const IoVec,
+            remote_n: usize,
+            flags: usize,
+        ) -> isize;
+        fn getpid() -> i32;
+        fn __errno_location() -> *mut i32;
+    }
+    let local = IoVec { base: buffer.cast_mut(), len: size };
+    let remote = IoVec { base, len: size };
+    // SAFETY: both iovecs are live for the call, and the pid is ours.
+    let n = unsafe { process_vm_writev(getpid(), &local, 1, &remote, 1, 0) };
+    if n < 0 {
+        // An NTSTATUS, negative on failure: the errno's code.
+        // SAFETY: the C library's thread-local errno.
+        return -unsafe { *__errno_location() };
+    }
+    if !written.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { *written = n as usize };
+    }
+    0
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
@@ -17254,9 +17309,16 @@ impl Host {
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
             let oversized = {
                 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+                #[cfg(windows)]
                 #[link(name = "user32")]
                 unsafe extern "system" {
                     fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+                }
+                /// No DPI awareness on Linux: there is no per-thread context.
+                #[cfg(not(windows))]
+                #[allow(non_snake_case)]
+                unsafe fn SetThreadDpiAwarenessContext(_context: isize) -> isize {
+                    0
                 }
                 /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
                 const PER_MONITOR: isize = -4;

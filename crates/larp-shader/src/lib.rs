@@ -10,6 +10,11 @@ pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
 pub mod emit;
+/// SPIR-V assembly for the Vulkan backend, beside the DXIL emitter: its tree
+/// is `emit/spirv/` (declared here until the emitter wires it in as a child
+/// of [`emit`]).
+#[path = "emit/spirv/mod.rs"]
+pub mod spirv;
 pub mod gfx10;
 pub mod io;
 pub mod ir;
@@ -71,6 +76,11 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/spirv/enums.rs"),
+        include_str!("emit/spirv/function.rs"),
+        include_str!("emit/spirv/mod.rs"),
+        include_str!("emit/spirv/module.rs"),
+        include_str!("emit/spirv/tests.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),

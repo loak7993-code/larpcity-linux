@@ -538,7 +538,10 @@ fn dlssg_version_said(loaded: Option<[u16; 4]>, in_folder: Option<[u16; 4]>) -> 
 /// [`dlssg_version_said`] of this process and its model folder; the
 /// folder's file is read only where none is loaded.
 fn dlssg_version() -> String {
+    #[cfg(windows)]
     use std::os::windows::ffi::OsStringExt;
+    #[cfg(not(windows))]
+    use crate::os_wide::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     const FILE: &str = "nvngx_dlssg.dll";
     let loaded = || {

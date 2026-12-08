@@ -407,6 +407,11 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
     // SAFETY: the host texture of the title's output, alive while the
     // title's resource is, through this call.
     let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
+    // The facade's `from_raw_borrowed` hands back an owned interface (it
+    // has no borrowed one to give), so borrow it for the rest: the code
+    // below is the same on both platforms, where `windows` gives a `&`.
+    #[cfg(not(windows))]
+    let output = &output;
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };

@@ -447,7 +447,10 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
 }
 
 fn wide(path: &Path) -> Vec<u16> {
+    #[cfg(windows)]
     use std::os::windows::ffi::OsStrExt;
+    #[cfg(not(windows))]
+    use crate::os_wide::OsStrExt;
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
