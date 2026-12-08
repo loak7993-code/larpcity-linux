@@ -50,12 +50,14 @@ use std::fmt;
 
 mod enums;
 mod function;
+mod lower;
 mod module;
 #[cfg(test)]
 mod tests;
 
 pub use enums::*;
 pub use function::{BlockId, FunctionBuilder, Merge};
+pub use lower::{Parts, lower};
 pub use module::Module;
 
 /// The magic number every SPIR-V module starts with.

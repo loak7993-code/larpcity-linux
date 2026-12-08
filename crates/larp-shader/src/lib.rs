@@ -78,6 +78,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/sites.rs"),
         include_str!("emit/spirv/enums.rs"),
         include_str!("emit/spirv/function.rs"),
+        include_str!("emit/spirv/lower.rs"),
+        include_str!("emit/spirv/lower/tests.rs"),
         include_str!("emit/spirv/mod.rs"),
         include_str!("emit/spirv/module.rs"),
         include_str!("emit/spirv/tests.rs"),

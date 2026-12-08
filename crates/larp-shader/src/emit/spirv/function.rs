@@ -867,6 +867,27 @@ impl<'m> FunctionBuilder<'m> {
         id
     }
 
+    /// Sets the incoming `(value, block)` pairs of the phi with result `id`
+    /// (made by [`Self::phi`]), in the order [`Self::predecessors`] lists the
+    /// edges.
+    pub fn set_phi(&mut self, id: Id, incoming: &[(Id, BlockId)]) {
+        let labels: Vec<u32> = self.blocks.iter().map(|b| b.label.0).collect();
+        for block in &mut self.blocks {
+            for phi in &mut block.phis {
+                if phi.get(2) == Some(&id.0) {
+                    phi.truncate(3);
+                    for &(value, from) in incoming {
+                        phi.push(value.0);
+                        phi.push(labels[from.0]);
+                    }
+                    phi[0] = (phi.len() as u32) << 16 | Op::Phi as u32;
+                    return;
+                }
+            }
+        }
+        panic!("no phi with id {id}");
+    }
+
     /// Ends the function: its header, parameters, blocks and OpFunctionEnd
     /// go to the module.
     pub(super) fn finish(self) {
