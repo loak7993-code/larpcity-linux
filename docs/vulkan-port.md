@@ -153,6 +153,22 @@ Linux default.
 - The pipeline cache is host-specific; old blobs must never be reused.
 - The platform layer is a separate port of its own.
 
+## Building natively on Linux
+
+```sh
+# GPU layer + host layers (no game needed)
+cargo check -p larp-gpu --target x86_64-unknown-linux-gnu
+cargo test  -p larp-vk -p larp-winapi -p larp-winsys -p larp-window
+
+# The whole workspace; replacement shaders need a native dxc
+# (DirectXShaderCompiler has Linux builds; any recent one works)
+DXC=/path/to/dxc cargo build --workspace --target x86_64-unknown-linux-gnu
+```
+
+No Wine, no Proton, no vkd3d-proton: `crates/larp-vk` talks to the Vulkan
+driver directly, and `crates/larp-winapi`/`crates/larp-winsys` provide the
+Win32/D3D12 surface those crates call, natively.
+
 ## Verification
 
 - `cargo test -p larp-vk` on the RTX 3060: every test runs against the real
