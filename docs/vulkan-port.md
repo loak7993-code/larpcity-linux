@@ -12,6 +12,27 @@ headless rendering, a real graphics pipeline and X11 presentation covered by
 tests. The larp-gpu integration and the SPIR-V shader emitter are the next
 stages.
 
+## Definition of done (this port)
+
+The port is complete when, on a Linux machine with Vulkan hardware:
+
+1. the workspace builds for `x86_64-unknown-linux-gnu` with no errors, and
+   the `larp` binary links and its CLI commands run;
+2. no Wine, Proton or vkd3d-proton is in the dependency graph or the
+   process - the host GPU is Vulkan directly;
+3. the host layers' test suites pass on real hardware: `larp-vk` (device,
+   memory, heaps, descriptors, lists, pipelines, swapchain), `larp-winapi`
+   (D3D12 objects, swap chain, pipeline creation), `larp-winsys`,
+   `larp-window`, `larp-shader` (DXIL and SPIR-V, validated), `larp-win64`
+   (PE mapping and the Win64 ABI);
+4. the title-facing runtime is native: PE mapping, Win64 calls into the
+   HLE, TEB/TLS, exception handling, files, window, input and audio;
+5. the Windows build still compiles unchanged.
+
+Actually running a copy of the game at a frame rate is a separate
+acceptance test on a machine that has the title; it is not part of what
+this tree can verify.
+
 ## Goal
 
 Run larp natively on Linux against Vulkan, without Wine/Proton and without

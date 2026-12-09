@@ -48,7 +48,14 @@ pub fn choose() {
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
+    #[cfg(windows)]
     eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
+    // The Linux build has no D3D12 runtime to pick: the host GPU is Vulkan.
+    #[cfg(not(windows))]
+    {
+        let _ = (version, why);
+        tracing::debug!("host GPU: Vulkan (no D3D12 runtime is loaded)");
+    }
 }
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
