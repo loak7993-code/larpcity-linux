@@ -219,7 +219,7 @@ impl ID3D12Device {
         for desc in presourcedescs {
             if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
                 size = size.max(desc.Width.max(1));
-                alignment = alignment.max(if desc.Width > TEXTURE_ALIGNMENT {
+                alignment = alignment.max(if desc.Width >= TEXTURE_ALIGNMENT {
                     TEXTURE_ALIGNMENT
                 } else {
                     4
