@@ -505,7 +505,11 @@ impl SwapchainState {
     /// acquires the next image.
     fn present(&mut self, _sync_interval: u32, _flags: DXGI_PRESENT) -> Result<()> {
         // The barrier list is only reused after its submission finished.
+        // The previous present is normally long done by the time the next
+        // frame is recorded (the swap chain's acquire paces us), so this is
+        // a cheap check, not a wait, in the steady state.
         if let Some(value) = self.submitted
+            && !self.queue.submission_complete(value)
             && !self.queue.wait_submission(value)
         {
             return Err(Error::from_hresult(E_FAIL));

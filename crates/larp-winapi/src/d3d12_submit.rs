@@ -291,6 +291,14 @@ impl ID3D12CommandQueue {
         queue_state(self).submit_with(commands, &[], &[], waits, signals, Vec::new())
     }
 
+    /// Whether a submission of this queue has completed, without waiting.
+    pub fn submission_complete(&self, value: u64) -> bool {
+        queue_state(self)
+            .timeline
+            .completed()
+            .is_ok_and(|done| done >= value)
+    }
+
     /// Waits on the CPU until a submission of this queue completes (ten
     /// seconds, so a stuck GPU fails the call instead of hanging forever).
     pub fn wait_submission(&self, value: u64) -> bool {
