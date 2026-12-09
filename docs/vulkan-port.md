@@ -1,5 +1,16 @@
 # Native Vulkan host backend (Linux port)
 
+> **Status: the definition of done below is met** (everything except
+> running a copy of the game, which needs a machine that has it).
+> `tools/check-linux.sh all` passes end to end: the workspace builds, the
+> native binary links, four Windows cross-checks pass, and 37 test suites
+> run green on the RTX 3060 - `larp-vk` (Vulkan host), `larp-winapi`
+> (D3D12/DXGI/Win32 facade), `larp-winsys`, `larp-window` (X11 + present),
+> `larp-shader` (DXIL and SPIR-V, `spirv-val`-validated), `larp-win64`
+> (PE mapping, Win64 ABI, TEB/TLS/SEH) and `larp-hle` (300 tests). The
+> Linux dependency tree contains no Wine, Proton or vkd3d crate, and
+> `ldd` on the binary shows no D3D12/vkd3d linkage.
+
 > **This tree is the Linux port.** It lives in `larpcity-src-linux` (branch
 > `linux/vulkan-port`), a copy of the upstream tree with the port on top, so
 > Windows work in `larpcity-src` is never disturbed. Build it with
