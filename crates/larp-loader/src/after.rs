@@ -38,12 +38,12 @@ thread_local! {
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
+extern "win64" fn enter(site: usize, back: usize, first: usize) -> usize {
     UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
     SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
 }
 
-extern "C" fn leave() -> usize {
+extern "win64" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
     let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
     (site.after)(first, site.cookie);

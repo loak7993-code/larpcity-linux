@@ -485,7 +485,10 @@ pub unsafe fn VirtualAlloc(
             set_last_error(ERROR_INVALID_ADDRESS);
             return core::ptr::null_mut();
         }
-        if commit {
+        // Committing inside a reservation of ours; a `MEM_RESERVE` at a
+        // fixed address always asks for a fresh region (and must fail if
+        // the range is taken, not commit inside whatever is there).
+        if commit && !reserve {
             let mut table = lock_regions();
             if let Some(base) = region_at_mut(&mut table, at) {
                 let region = table.get_mut(&base).expect("just looked up");

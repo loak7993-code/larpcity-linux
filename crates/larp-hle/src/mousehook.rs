@@ -187,7 +187,7 @@ fn take_motion(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
-unsafe extern "C" fn look_entered(regs: *mut Regs) {
+unsafe extern "win64" fn look_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let block = regs.rcx;
@@ -198,7 +198,7 @@ unsafe extern "C" fn look_entered(regs: *mut Regs) {
     regs.ret = AFTER.load(Ordering::Relaxed) as u64;
 }
 
-unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+unsafe extern "win64" fn look_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, block)) = LOOK_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the mouse look hook (mousehook)");
     };

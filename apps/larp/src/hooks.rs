@@ -45,7 +45,7 @@ static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
-unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
+unsafe extern "win64" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);

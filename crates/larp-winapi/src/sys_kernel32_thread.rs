@@ -368,3 +368,89 @@ pub extern "win64" fn SwitchToThread() -> BOOL {
     unsafe { sched_yield() };
     TRUE
 }
+
+// -----------------------------------------------------------------------
+// Process identity and affinity: what larp-hle's placement and xasync path
+// asks of the host by name.
+
+/// The calling process's pseudo handle, `(HANDLE)-1` as on Windows.
+pub extern "win64" fn GetCurrentProcess() -> *mut core::ffi::c_void {
+    usize::MAX as *mut core::ffi::c_void
+}
+
+/// The calling process's id.
+pub extern "win64" fn GetCurrentProcessId() -> u32 {
+    std::process::id()
+}
+
+/// The process's and the system's processor masks, from
+/// `sched_getaffinity` (Linux has one processor group).
+pub unsafe extern "win64" fn GetProcessAffinityMask(
+    _process: *mut core::ffi::c_void,
+    process_mask: *mut usize,
+    system_mask: *mut usize,
+) -> i32 {
+    let Some(mask) = affinity_of(0) else {
+        crate::Win32::Foundation::SetLastError(crate::Win32::Foundation::ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    // SAFETY: the caller passes its own out pointers.
+    unsafe {
+        if !process_mask.is_null() {
+            *process_mask = mask;
+        }
+        if !system_mask.is_null() {
+            *system_mask = mask;
+        }
+    }
+    1
+}
+
+/// A thread's group affinity: group 0 with the calling thread's CPU mask.
+pub unsafe extern "win64" fn GetThreadGroupAffinity(
+    _thread: *mut core::ffi::c_void,
+    affinity: *mut GROUP_AFFINITY,
+) -> i32 {
+    let Some(mask) = affinity_of(0) else {
+        return 0;
+    };
+    // SAFETY: the caller passes its own out pointer.
+    unsafe {
+        if !affinity.is_null() {
+            (*affinity).Mask = mask;
+            (*affinity).Group = 0;
+        }
+    }
+    1
+}
+
+/// `sched_getaffinity`'s mask for `pid` (0: the calling thread).
+fn affinity_of(pid: i32) -> Option<usize> {
+    unsafe extern "C" {
+        fn sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u64) -> i32;
+    }
+    // A 1024-CPU mask is far beyond any machine this runs on.
+    let mut set = [0u64; 16];
+    // SAFETY: a plain syscall with a buffer of the right size.
+    let rc = unsafe { sched_getaffinity(pid, core::mem::size_of_val(&set), set.as_mut_ptr()) };
+    (rc == 0).then(|| set[0] as usize)
+}
+
+/// The host's topology, by `relation`.
+///
+/// TODO(port): fill cores/caches/groups from `/sys/devices/system/cpu`.
+/// Reporting nothing makes placement fall back to binding nothing (correct,
+/// just untuned).
+pub unsafe extern "win64" fn GetLogicalProcessorInformationEx(
+    _relationship: u32,
+    _buffer: *mut core::ffi::c_void,
+    returned: *mut u32,
+) -> i32 {
+    // SAFETY: the caller passes its own out pointer.
+    unsafe {
+        if !returned.is_null() {
+            *returned = 0;
+        }
+    }
+    0
+}

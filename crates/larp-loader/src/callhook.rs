@@ -45,10 +45,10 @@ pub struct Regs {
 }
 
 /// Called before the hooked code, with the saved registers.
-pub type Before = unsafe extern "C" fn(*mut Regs);
+pub type Before = unsafe extern "win64" fn(*mut Regs);
 /// Called when a function whose return an [`after_stub`] took returns:
 /// its `rax`, and the slot to write the real return address into.
-pub type After = unsafe extern "C" fn(u64, *mut u64);
+pub type After = unsafe extern "win64" fn(u64, *mut u64);
 
 /// Whether `code` (5 bytes at address `site`) is `call target`.
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
@@ -231,11 +231,11 @@ mod tests {
     static RETURNED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     static STUB: AtomicUsize = AtomicUsize::new(0);
 
-    extern "C" fn target(a: u64, b: u64, c: u64, d: u64) -> u64 {
+    extern "win64" fn target(a: u64, b: u64, c: u64, d: u64) -> u64 {
         a * 1000 + b * 100 + c * 10 + d
     }
 
-    unsafe extern "C" fn record(regs: *mut Regs) {
+    unsafe extern "win64" fn record(regs: *mut Regs) {
         // SAFETY: the thunk's saved registers.
         let r = unsafe { *regs };
         SEEN.lock().unwrap().push(r);
@@ -245,7 +245,7 @@ mod tests {
         static RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    unsafe extern "C" fn take_return(regs: *mut Regs) {
+    unsafe extern "win64" fn take_return(regs: *mut Regs) {
         // SAFETY: the thunk's saved registers.
         let r = unsafe { &mut *regs };
         ENTRY_SEEN.lock().unwrap().push(*r);
@@ -253,7 +253,7 @@ mod tests {
         r.ret = STUB.load(Ordering::Relaxed) as u64;
     }
 
-    unsafe extern "C" fn returned(rax: u64, slot: *mut u64) {
+    unsafe extern "win64" fn returned(rax: u64, slot: *mut u64) {
         let ret = RETURNS.with(|s| s.borrow_mut().pop()).expect("a taken return");
         RETURNED.lock().unwrap().push((rax, ret));
         // SAFETY: the stub's slot.
@@ -298,7 +298,7 @@ mod tests {
         unsafe { VirtualProtect(probe as _, 4096, PAGE_EXECUTE_READ, &mut old) };
         let site = probe + 4;
         // SAFETY: our executable page with that four-argument Win64 routine.
-        let f: extern "C" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
+        let f: extern "win64" fn(u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(probe) };
         // Wrong target: refused, nothing changed.
         // SAFETY: our page, not running.
         assert!(unsafe { redirect_call(site, t + 1, record) }.is_err());
@@ -330,7 +330,7 @@ mod tests {
         // SAFETY: our page, not running.
         unsafe { hook_entry(entry, &prologue, take_return) }.unwrap();
         // SAFETY: our executable page with that two-argument Win64 routine.
-        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        let f: extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
         ENTRY_SEEN.lock().unwrap().clear();
         RETURNED.lock().unwrap().clear();
         assert_eq!(f(40, 2), 42);

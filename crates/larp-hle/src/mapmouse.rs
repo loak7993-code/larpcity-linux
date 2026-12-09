@@ -207,7 +207,7 @@ fn map_stage_to_output(point: [f32; 2], stage: (u32, u32), output: (u32, u32)) -
     ]
 }
 
-unsafe extern "C" fn map_hover_coordinates(regs: *mut Regs) {
+unsafe extern "win64" fn map_hover_coordinates(regs: *mut Regs) {
     // The title passes a temporary stack copy in r8, leaving the cursor's
     // stored coordinates and its drawing unchanged.
     let at = unsafe { (*regs).r8 };
@@ -344,7 +344,7 @@ fn forget_map() {
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
 }
 
-unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
+unsafe extern "win64" fn map_update_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx };
     let base = BASE.load(Ordering::Acquire);
@@ -365,7 +365,7 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
+unsafe extern "win64" fn map_bind_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx };
     let base = BASE.load(Ordering::Acquire);
@@ -389,7 +389,7 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
     }
 }
 
-unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
+unsafe extern "win64" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let handler = unsafe { (*regs).rcx as usize };
     if handler != 0 && LIVE_MAP_HANDLER.load(Ordering::Acquire) == handler {
@@ -398,7 +398,7 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 }
 
 /// Before the title centres the map's cursor: put it where the mouse is.
-unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
+unsafe extern "win64" fn map_center_cursor_before(regs: *mut Regs) {
     if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -413,14 +413,14 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
     unsafe {
         (regs.rdx as *mut [f32; 2]).write_unaligned(norm);
         if HELPERS_OK.load(Ordering::Relaxed) && ((regs.rcx + 0x159) as *const u8).read() == 0 {
-            type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
+            type SetCursorActiveFn = unsafe extern "win64" fn(u64, u8);
             let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
             set_active(regs.rcx, 1);
         }
     }
 }
 
-unsafe extern "C" fn map_get_cam_before(regs: *mut Regs) {
+unsafe extern "win64" fn map_get_cam_before(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let after = MAP_CAM_AFTER.load(Ordering::Relaxed);
@@ -483,7 +483,7 @@ unsafe fn raycast_map_drag_world_delta(
         if !z_plane.is_finite() {
             return None;
         }
-        type NormToWorldFn = unsafe extern "C" fn(u64, *const [f32; 4], f32, *mut [f32; 4]) -> u8;
+        type NormToWorldFn = unsafe extern "win64" fn(u64, *const [f32; 4], f32, *mut [f32; 4]) -> u8;
         let to_world: NormToWorldFn = std::mem::transmute(base + MAP_SCREEN_NORM_TO_WORLD);
         let (safe_prev, safe_cur) = clamp_drag_ray_pair(prev_norm, cur_norm);
         let a = AlignedVec4([safe_prev[0], safe_prev[1], 0.0, 0.0]);
@@ -512,8 +512,8 @@ unsafe fn ensure_map_cursor_ready(base: usize, handler: u64) {
     // SAFETY: a live handler on the map's thread; prologues matched at install.
     unsafe {
         if ((handler + 0x159) as *const u8).read() == 0 {
-            type InitCursorFn = unsafe extern "C" fn(u64);
-            type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
+            type InitCursorFn = unsafe extern "win64" fn(u64);
+            type SetCursorActiveFn = unsafe extern "win64" fn(u64, u8);
             let init_cursor: InitCursorFn = std::mem::transmute(base + MAP_INIT_CURSOR);
             let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
             init_cursor(handler);
@@ -542,11 +542,11 @@ unsafe fn notify_map_pan_or_zoom(base: usize, handler: u64) {
     unsafe {
         let map_mgr = ((base + MAP_MGR) as *const u64).read_unaligned();
         if ptr_ok(map_mgr) {
-            type ResetIdleFn = unsafe extern "C" fn(u64);
+            type ResetIdleFn = unsafe extern "win64" fn(u64);
             let reset_idle: ResetIdleFn = std::mem::transmute(base + MAP_MGR_RESET_IDLE);
             reset_idle(map_mgr);
         }
-        type MarkPannedFn = unsafe extern "C" fn(u64, u8);
+        type MarkPannedFn = unsafe extern "win64" fn(u64, u8);
         let mark_panned: MarkPannedFn = std::mem::transmute(base + MAP_MARK_PANNED);
         mark_panned(handler, 1);
     }
@@ -559,7 +559,7 @@ unsafe fn after_pan_or_zoom(base: usize, map_cam: u64, handler: u64) {
     // SAFETY: the caller's live `MapCam*` and handler; prologues matched at install.
     unsafe {
         ((map_cam + 0x48b) as *mut u8).write(2);
-        type OnDragPostFn = unsafe extern "C" fn(u64);
+        type OnDragPostFn = unsafe extern "win64" fn(u64);
         let on_drag_post: OnDragPostFn = std::mem::transmute(base + MAP_ON_DRAG_POST);
         on_drag_post(map_cam);
         notify_map_pan_or_zoom(base, handler);
@@ -572,7 +572,7 @@ fn take_map_inputs() -> (Option<DragStep>, i32) {
 
 /// The map's `MapCam` getter returned (on the title's map thread): put the
 /// map's cursor where the mouse is, and apply the drag and the wheel.
-unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
+unsafe extern "win64" fn map_cam_returned(rax: u64, slot: *mut u64) {
     let Some(ret) = MAP_CAM_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the map camera hook (mapmouse)");
     };
@@ -615,8 +615,8 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                 // Keeps the cursor from locking onto a blip or pulling the map toward it.
                 ((rax + 0x48b) as *mut u8).write(2);
                 let norm = cursor_norm();
-                type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
-                type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
+                type SetCursorNormFn = unsafe extern "win64" fn(u64, *const [f32; 2]);
+                type SetCursorActiveFn = unsafe extern "win64" fn(u64, u8);
                 let set_norm: SetCursorNormFn = std::mem::transmute(base + MAP_SET_CURSOR_NORM);
                 let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
                 set_norm(handler, &norm);
@@ -635,7 +635,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     });
                 if world[0].is_finite() && world[1].is_finite() && (world[0] != 0.0 || world[1] != 0.0) {
                     let delta = AlignedVec4([world[0], world[1], 0.0, 0.0]);
-                    type AddTargetDeltaFn = unsafe extern "C" fn(u64, *const [f32; 4]) -> u8;
+                    type AddTargetDeltaFn = unsafe extern "win64" fn(u64, *const [f32; 4]) -> u8;
                     let add_delta: AddTargetDeltaFn = std::mem::transmute(base + MAP_ADD_TARGET_DELTA);
                     let _ = add_delta(rax, &delta.0);
                     after_pan_or_zoom(base, rax, handler);
@@ -661,8 +661,8 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                         let map_mgr = ((base + MAP_MGR) as *const u64).read_unaligned();
                         let locked = ptr_ok(map_mgr) && ((map_mgr + 0x486) as *const u8).read() != 0;
                         if !locked {
-                            type SetInteriorFn = unsafe extern "C" fn(u64, u8, u8);
-                            type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
+                            type SetInteriorFn = unsafe extern "win64" fn(u64, u8, u8);
+                            type SetCursorActiveFn = unsafe extern "win64" fn(u64, u8);
                             let set_interior: SetInteriorFn = std::mem::transmute(base + MAP_SET_INTERIOR_MODE);
                             let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
                             set_interior(rax, 0, 1);
@@ -676,7 +676,7 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
                     if factor.is_finite() && factor > 0.0 {
                         let [nx, ny] = cursor_norm();
                         let pivot = AlignedVec4([nx, ny, 0.0, 0.0]);
-                        type ZoomStepPivotFn = unsafe extern "C" fn(u64, f32, *const [f32; 4]) -> u8;
+                        type ZoomStepPivotFn = unsafe extern "win64" fn(u64, f32, *const [f32; 4]) -> u8;
                         let zoom_step: ZoomStepPivotFn = std::mem::transmute(base + MAP_ZOOM_STEP_PIVOT);
                         let _ = zoom_step(rax, factor, &pivot.0);
                         after_pan_or_zoom(base, rax, handler);

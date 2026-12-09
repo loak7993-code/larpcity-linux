@@ -260,7 +260,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
 /// Before the auto-center update `(rcx = auto_center, dl = flag)`: when it is
 /// to be bypassed, the heading / pitch it follows now are kept and its
 /// return taken, so [`ac_returned`] can put them back.
-unsafe extern "C" fn ac_entered(regs: *mut Regs) {
+unsafe extern "win64" fn ac_entered(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let Ok(Some((h, p))) = std::panic::catch_unwind(|| auto_center_state(regs.rcx, regs.rdx))
@@ -271,7 +271,7 @@ unsafe extern "C" fn ac_entered(regs: *mut Regs) {
     regs.ret = AC_AFTER.load(Ordering::Relaxed) as u64;
 }
 
-unsafe extern "C" fn ac_returned(_rax: u64, slot: *mut u64) {
+unsafe extern "win64" fn ac_returned(_rax: u64, slot: *mut u64) {
     let Some((ret, ac, h, p)) = AC_CALLS.with(|c| c.borrow_mut().pop()) else {
         crate::hook_return_lost("the vehicle camera auto-center hook (vehicle)");
     };

@@ -2576,6 +2576,13 @@ fn thread_export(name: &str) -> Option<usize> {
         "SuspendThread" => Some(thread::SuspendThread as *const () as usize),
         "ExitThread" => Some(thread::ExitThread as *const () as usize),
         "GetExitCodeThread" => Some(thread::GetExitCodeThread as *const () as usize),
+        "GetCurrentProcess" => Some(thread::GetCurrentProcess as *const () as usize),
+        "GetCurrentProcessId" => Some(thread::GetCurrentProcessId as *const () as usize),
+        "GetProcessAffinityMask" => Some(thread::GetProcessAffinityMask as *const () as usize),
+        "GetThreadGroupAffinity" => Some(thread::GetThreadGroupAffinity as *const () as usize),
+        "GetLogicalProcessorInformationEx" => {
+            Some(thread::GetLogicalProcessorInformationEx as *const () as usize)
+        }
         "GetCurrentThread" => Some(thread::GetCurrentThread as *const () as usize),
         "GetCurrentThreadId" => Some(thread::GetCurrentThreadId as *const () as usize),
         "GetProcessIdOfThread" => Some(thread::GetProcessIdOfThread as *const () as usize),
