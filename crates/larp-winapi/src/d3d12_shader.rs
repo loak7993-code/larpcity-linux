@@ -3,10 +3,11 @@
 //!
 //! The title's pipelines carry DXBC containers. [`translate`] runs them
 //! through `larp-shader`'s SPIR-V emitter and caches the result by container
-//! hash, so a pipeline rebuilt from the same shader translates once. A
-//! container the translator does not cover yet is remembered as its error
-//! too: it is logged once (with the unsupported operation's name), and the
-//! pipeline falls back to a stub.
+//! hash, so a pipeline rebuilt from the same shader translates once. The
+//! cache is also kept on disk ([`disk`]), so the next run starts with the
+//! translations of the last. A container the translator does not cover yet
+//! is remembered as its error too: it is logged once (with the unsupported
+//! operation's name), and the pipeline falls back to a stub.
 //!
 //! Only the vertex, pixel and compute stages are bridged; hull, domain,
 //! geometry, mesh and amplification shaders answer `E_NOTIMPL` from pipeline
@@ -17,10 +18,14 @@
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use larp_shader::emit::translate_spirv;
 use larp_shader::{HwStage, ShaderError};
+
+#[path = "d3d12_shader_disk.rs"]
+mod disk;
 
 /// The SPIR-V magic every module starts with.
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
@@ -157,10 +162,55 @@ struct Translated {
 /// the same shader wait for one translation instead of racing it.
 type Entry = Arc<OnceLock<Result<Translated, CachedError>>>;
 
-static CACHE: OnceLock<Mutex<HashMap<(u64, u64), Entry>>> = OnceLock::new();
+/// The in-process cache: one slot per container hash.
+struct MemoryCache {
+    slots: Mutex<HashMap<(u64, u64), Entry>>,
+}
 
-fn cache() -> &'static Mutex<HashMap<(u64, u64), Entry>> {
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+impl MemoryCache {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The slot of `key`, made empty when it does not exist.
+    fn slot(&self, key: (u64, u64)) -> Entry {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key)
+            .or_default()
+            .clone()
+    }
+}
+
+fn memory() -> &'static MemoryCache {
+    static MEMORY: OnceLock<MemoryCache> = OnceLock::new();
+    MEMORY.get_or_init(MemoryCache::new)
+}
+
+/// Translations run since the start (a cache hit runs none): what the
+/// benchmark tests count.
+static TRANSLATIONS: AtomicU64 = AtomicU64::new(0);
+
+/// The translations the emitter ran so far.
+#[cfg(test)]
+pub(crate) fn translation_count() -> u64 {
+    TRANSLATIONS.load(Ordering::Relaxed)
+}
+
+/// Disk cache lookups that found an entry and those that did not.
+static DISK_HITS: AtomicU64 = AtomicU64::new(0);
+static DISK_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// `(hits, misses)` of the disk cache so far.
+#[cfg(test)]
+pub(crate) fn disk_counts() -> (u64, u64) {
+    (
+        DISK_HITS.load(Ordering::Relaxed),
+        DISK_MISSES.load(Ordering::Relaxed),
+    )
 }
 
 /// A 128-bit key of the container: two `DefaultHasher` values, one over the
@@ -177,6 +227,44 @@ fn key(bytes: &[u8]) -> (u64, u64) {
         backward.write(chunk);
     }
     (forward.finish(), backward.finish())
+}
+
+/// What identifies this translator on disk: the hash of `larp-shader`'s
+/// sources, of the switches a translation reads ([`larp_shader::SWITCHES`]),
+/// of the loop limit and of the clean-up passes it runs with - the same
+/// ingredients `larp-gpu`'s shader cache keys its translations on. A changed
+/// translator never serves an old translation; one that did not change keeps
+/// them through a rebuild.
+fn translator_version() -> u64 {
+    static VERSION: OnceLock<u64> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let mut hasher = DefaultHasher::new();
+        hasher.write(b"larp-winapi spirv cache 1");
+        for source in larp_shader::sources() {
+            hasher.write_usize(source.len());
+            hasher.write(source.as_bytes());
+        }
+        hasher.write_u32(larp_shader::emit::loop_limit());
+        hasher.write_u32(larp_shader::emit::shader_opt());
+        for name in larp_shader::SWITCHES {
+            hasher.write(name.as_bytes());
+            hasher.write(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hasher.write(value.as_encoded_bytes());
+            }
+            hasher.write(&[0]);
+        }
+        hasher.finish()
+    })
+}
+
+/// The rules by hash that apply to the container's program
+/// (`larp_shader::emit::rules_for`), folded to 64 bits: a rule edited,
+/// added or removed re-translates only the programs it applies to.
+fn rules_digest(container: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&larp_shader::emit::rules_for(container));
+    hasher.finish()
 }
 
 /// Translates a DXBC container to SPIR-V words for `stage`, through the
@@ -199,18 +287,52 @@ pub fn translate(container: &[u8], stage: Stage) -> Result<Vec<u32>, TranslateEr
 }
 
 fn cached(container: &[u8]) -> Result<Translated, CachedError> {
-    let entry = {
-        let mut map = cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.entry(key(container)).or_default().clone()
-    };
-    entry.get_or_init(|| translate_uncached(container)).clone()
+    cached_with(memory(), disk::cache(), container, translate_uncached)
+}
+
+/// [`cached`] over a given memory and disk cache, with `translate` in place
+/// of the emitter (so tests can count translations and go without shaders).
+fn cached_with(
+    memory: &MemoryCache,
+    disk: Option<&disk::DiskCache>,
+    container: &[u8],
+    translate: impl FnOnce(&[u8]) -> Result<Translated, CachedError>,
+) -> Result<Translated, CachedError> {
+    let key = key(container);
+    memory
+        .slot(key)
+        .get_or_init(|| {
+            let disk_key = disk.map(|_| disk::Key {
+                container: key,
+                version: translator_version(),
+                rules: rules_digest(container),
+            });
+            if let (Some(disk), Some(disk_key)) = (disk, disk_key.as_ref()) {
+                match disk.lookup(disk_key) {
+                    Some(hit) => {
+                        DISK_HITS.fetch_add(1, Ordering::Relaxed);
+                        return Ok(hit);
+                    }
+                    None => {
+                        DISK_MISSES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let translated = translate(container);
+            if let (Some(disk), Some(disk_key), Ok(translated)) =
+                (disk, disk_key.as_ref(), &translated)
+            {
+                disk.store(disk_key, translated);
+            }
+            translated
+        })
+        .clone()
 }
 
 /// The one translation of a container: the emitter's answer, logged when it
 /// is an error (the cache calls this once per unique container).
 fn translate_uncached(container: &[u8]) -> Result<Translated, CachedError> {
+    TRANSLATIONS.fetch_add(1, Ordering::Relaxed);
     match translate_spirv(container) {
         Ok(shader) => Ok(Translated {
             stage: shader.stage,
@@ -286,12 +408,122 @@ mod tests {
         // The second request takes the cached answer, not the translator.
         let second = translate(&container, Stage::Compute);
         assert_eq!(first, second);
-        let entry = cache()
-            .lock()
-            .unwrap()
-            .get(&key(&container))
-            .cloned()
-            .expect("the failure is cached");
+        let entry = memory().slot(key(&container));
         assert!(matches!(entry.get(), Some(Err(CachedError::Malformed(_)))));
+    }
+
+    /// A folder of this test's own under the system's temporary folder.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shader-disk-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn fake(n: u32) -> Translated {
+        Translated {
+            stage: HwStage::Cs,
+            words: vec![SPIRV_MAGIC, n, n + 1],
+        }
+    }
+
+    /// (a) A translation runs once; the same request, and one from a fresh
+    /// memory cache (a restart), run none.
+    #[test]
+    fn a_translation_is_made_once_then_served_from_disk() {        let dir = scratch("hit");
+        let container = b"a container the counting translator knows";
+        let calls = AtomicU64::new(0);
+
+        let disk = disk::DiskCache::open(dir.clone());
+        let memory = MemoryCache::new();
+        let first = cached_with(&memory, Some(&disk), container, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(fake(41))
+        })
+        .expect("translated");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(first.words, fake(41).words);
+
+        // The same memory cache answers without the translator or the disk.
+        let again = cached_with(&memory, Some(&disk), container, |_| panic!("translated again"))
+            .expect("from memory");
+        assert_eq!(again.words, first.words);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // A fresh memory cache (the next run) reads the disk entry.
+        let memory = MemoryCache::new();
+        let disk = disk::DiskCache::open(dir.clone());
+        let from_disk = cached_with(&memory, Some(&disk), container, |_| {
+            panic!("the disk cache did not serve the translation")
+        })
+        .expect("from disk");
+        assert_eq!(from_disk.words, first.words);
+        assert_eq!(from_disk.stage, first.stage);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // A failed translation is not kept on disk.
+        let dir = scratch("failure");
+        let disk = disk::DiskCache::open(dir.clone());
+        let memory = MemoryCache::new();
+        let failure = cached_with(&memory, Some(&disk), &empty_container(), |_| {
+            Err(CachedError::Malformed("no DXIL part"))
+        });
+        assert!(failure.is_err());
+        assert_eq!(
+            std::fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or(0),
+            0,
+            "nothing written for a failure"
+        );
+    }
+
+    /// Prints what the cache paths cost (run with `--nocapture`): a memory
+    /// hit, a disk hit, and a disk miss of a container. A real container
+    /// needs game data (the translator eats the console's XDAT native code),
+    /// so `translate` is a stand-in and these are the caching layers' costs.
+    #[test]
+    fn cache_path_costs() {
+        use std::time::Instant;
+
+        let dir = scratch("costs");
+        let disk = disk::DiskCache::open(dir.clone());
+        let container = b"a container, for the cache's costs";
+        let memory = MemoryCache::new();
+        cached_with(&memory, Some(&disk), container, |_| Ok(fake(9))).expect("miss");
+
+        let rounds = 2_000;
+        let started = Instant::now();
+        for _ in 0..rounds {
+            cached_with(&memory, Some(&disk), container, |_| panic!("memory miss")).expect("hit");
+        }
+        let memory_hit = started.elapsed() / rounds;
+
+        let started = Instant::now();
+        for _ in 0..rounds {
+            let memory = MemoryCache::new();
+            cached_with(&memory, Some(&disk), container, |_| panic!("disk miss")).expect("hit");
+        }
+        let disk_hit = started.elapsed() / rounds;
+
+        let started = Instant::now();
+        for _ in 0..rounds {
+            let memory = MemoryCache::new();
+            let _ = cached_with(&memory, Some(&disk), b"another container", |_| {
+                Err(CachedError::Malformed("no DXIL part"))
+            });
+        }
+        let disk_miss = started.elapsed() / rounds;
+
+        eprintln!(
+            "cache costs: memory hit {memory_hit:?}, disk hit {disk_hit:?}, disk miss {disk_miss:?}"
+        );
+        let (hits, misses) = disk_counts();
+        eprintln!(
+            "cache counts: {} translations, {hits} disk hits, {misses} disk misses",
+            translation_count()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

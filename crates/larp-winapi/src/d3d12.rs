@@ -332,17 +332,31 @@ pub type ID3D12Fence1 = ID3D12Fence;
 
 impl ID3D12Device {
     /// Makes a D3D12-shaped device on Vulkan, NVIDIA first.
+    ///
+    /// The Vulkan pipeline cache of the last run is loaded if one exists
+    /// (`d3d12_pso::d3d12_cache`): the driver then reuses the pipelines it
+    /// already compiled. A blob the driver refuses costs only itself, not
+    /// the device.
     pub fn new() -> Result<Self> {
         let instance = Instance::new(&InstanceOptions::from_env())
             .map_err(|_| Error::from_hresult(E_FAIL))?;
-        let device = Device::new(
-            &instance,
-            &DeviceOptions {
-                prefer_nvidia: true,
-                ..Default::default()
-            },
-        )
-        .map_err(|_| Error::from_hresult(E_FAIL))?;
+        let options = DeviceOptions {
+            prefer_nvidia: true,
+            pipeline_cache: d3d12_pso::d3d12_cache::load_pipeline_cache(&instance),
+            ..Default::default()
+        };
+        let device = match Device::new(&instance, &options) {
+            Ok(device) => device,
+            Err(_) if options.pipeline_cache.is_some() => Device::new(
+                &instance,
+                &DeviceOptions {
+                    prefer_nvidia: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| Error::from_hresult(E_FAIL))?,
+            Err(_) => return Err(Error::from_hresult(E_FAIL)),
+        };
         Ok(Self {
             object: Arc::new(Object {
                 kind: Kind::Device(DeviceState {

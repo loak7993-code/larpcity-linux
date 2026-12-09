@@ -3,10 +3,15 @@
 //! The title's pipeline state descriptions carry DXIL shaders. Translating
 //! them is the shader layer's job (`larp-shader`); [`d3d12_shader`] bridges a
 //! DXBC container to the SPIR-V the Vulkan backend consumes (with an
-//! in-process cache), and this facade falls back to a stub pipeline when the
-//! translator does not cover a shader yet, so pipeline creation never
-//! panics.
+//! in-process and an on-disk cache), and this facade falls back to a stub
+//! pipeline when the translator does not cover a shader yet, so pipeline
+//! creation never panics.
+//!
+//! The Vulkan pipeline cache itself ([`d3d12_cache`]) is persistent too: the
+//! device is created with the last run's blob, and it is written back when
+//! enough new pipelines were made or when the last pipeline state goes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -23,8 +28,10 @@ use crate::core::{Error, Result};
 use self::d3d12_shader::{Bytecode, Stage as ShaderStage};
 use super::{HasObject, ID3D12Device, ID3D12PipelineState, Object};
 
-// The DXIL -> SPIR-V bridge lives beside this file; declaring it here keeps
-// the D3D12 module table untouched.
+// The DXIL -> SPIR-V bridge and the persistent caches live beside this file;
+// declaring them here keeps the D3D12 module table untouched.
+#[path = "d3d12_cache.rs"]
+pub(crate) mod d3d12_cache;
 #[path = "d3d12_shader.rs"]
 mod d3d12_shader;
 
@@ -69,6 +76,69 @@ impl std::fmt::Debug for PipelineStateState {
         f.debug_struct("PipelineStateState")
             .field("kind", &self.kind)
             .finish()
+    }
+}
+
+/// Pipeline states alive: the last one going is the run's end for the
+/// pipeline cache.
+static LIVE_STATES: AtomicU64 = AtomicU64::new(0);
+/// Vulkan pipelines made since the pipeline cache was last saved.
+static UNSAVED: AtomicU64 = AtomicU64::new(0);
+/// Pipeline creations running now.
+static CREATING: AtomicU64 = AtomicU64::new(0);
+/// One save of the pipeline cache at a time.
+static SAVING: Mutex<()> = Mutex::new(());
+/// How many new pipelines warrant a save.
+const SAVE_AFTER: u64 = 64;
+
+impl Drop for PipelineStateState {
+    fn drop(&mut self) {
+        if LIVE_STATES.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // The process's last pipeline state: keep whatever the cache
+            // holds for the next run.
+            save_if_due(&self.device, 1);
+        }
+    }
+}
+
+/// Saves the pipeline cache when `after` or more pipelines were made since
+/// the last save and no creation is running.
+///
+/// Vulkan requires host access to a pipeline cache to be externally
+/// synchronized, and the facade creates pipelines on worker threads: reading
+/// the cache back while another creation runs would race it. A save is
+/// skipped then; the creation that ends last saves.
+fn save_if_due(device: &Device, after: u64) {
+    if UNSAVED.load(Ordering::Relaxed) < after || CREATING.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Ok(_guard) = SAVING.lock() else {
+        // A save panicked once; the cache is a hint, so skip the next ones.
+        return;
+    };
+    if UNSAVED.swap(0, Ordering::AcqRel) > 0 {
+        d3d12_cache::save_pipeline_cache(device);
+    }
+}
+
+/// One running pipeline creation: when the last one ends, the cache is
+/// saved if enough pipelines were made.
+struct Creating<'a> {
+    device: &'a Device,
+}
+
+impl<'a> Creating<'a> {
+    fn new(device: &'a Device) -> Self {
+        CREATING.fetch_add(1, Ordering::AcqRel);
+        Self { device }
+    }
+}
+
+impl Drop for Creating<'_> {
+    fn drop(&mut self) {
+        if CREATING.fetch_sub(1, Ordering::AcqRel) == 1 {
+            save_if_due(self.device, SAVE_AFTER);
+        }
     }
 }
 
@@ -165,14 +235,19 @@ pub fn create_compute(
     if let Some(bytes) = code(&desc.CS)
         && let Some(module) = shader_module(&vulkan, bytes, ShaderStage::Compute)?
     {
-        let made = ComputePipelineBuilder::new()
-            .stage(Stage::new(module, "main"))
-            .layout(layout_of(&vulkan, &root)?)
-            .build(&vulkan)
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
+        let made = {
+            let _creating = Creating::new(&vulkan);
+            ComputePipelineBuilder::new()
+                .stage(Stage::new(module, "main"))
+                .layout(layout_of(&vulkan, &root)?)
+                .build(&vulkan)
+                .map_err(|_| Error::from_hresult(E_FAIL))?
+        };
+        UNSAVED.fetch_add(1, Ordering::Relaxed);
         pipeline = Some(Pipeline::Compute(made));
         kind = PipelineKind::Compute;
     }
+    LIVE_STATES.fetch_add(1, Ordering::Relaxed);
     Ok(PipelineStateState {
         device: vulkan,
         root,
@@ -374,8 +449,12 @@ pub fn create_graphics(
             if desc.DSVFormat.0 != 0 {
                 builder = builder.depth_format(super::d3d12_format::vk_format(desc.DSVFormat));
             }
-            match builder.build(&vulkan) {
+            match {
+                let _creating = Creating::new(&vulkan);
+                builder.build(&vulkan)
+            } {
                 Ok(made) => {
+                    UNSAVED.fetch_add(1, Ordering::Relaxed);
                     pipeline = Some(Pipeline::Graphics(made));
                     kind = PipelineKind::Graphics;
                 }
@@ -387,6 +466,7 @@ pub fn create_graphics(
             }
         }
     }
+    LIVE_STATES.fetch_add(1, Ordering::Relaxed);
     Ok(PipelineStateState {
         device: vulkan,
         root,
@@ -473,6 +553,19 @@ impl super::ID3D12Device {
             }),
         };
         T::try_from_object(pso.object_ptr().cast())
+    }
+}
+
+impl super::ID3D12Device {
+    /// Saves the Vulkan pipeline cache to the cache folder now, returning
+    /// the file written. It is also saved when enough pipelines were made
+    /// and when the last pipeline state goes; a test (or a clean shutdown)
+    /// can ask for it sooner.
+    pub fn save_pipeline_cache(&self) -> Option<std::path::PathBuf> {
+        let device = self.vulkan()?;
+        let _guard = SAVING.lock().ok()?;
+        UNSAVED.store(0, Ordering::Relaxed);
+        d3d12_cache::save_pipeline_cache(device)
     }
 }
 
