@@ -40,6 +40,12 @@ pub struct DeviceOptions {
     /// recompilation. `None` starts with an empty cache; the data must be a
     /// multiple of 4 bytes, as Vulkan returns it.
     pub pipeline_cache: Option<Vec<u8>>,
+    /// The physical device to use, by its index in `vkEnumeratePhysicalDevices`.
+    /// `None` scores the devices instead (see [`prefer_nvidia`]). A caller
+    /// that picked a DXGI adapter uses this to get the same device.
+    ///
+    /// [`prefer_nvidia`]: Self::prefer_nvidia
+    pub adapter_index: Option<u32>,
 }
 
 /// The optional device features and extensions this run actually has.
@@ -164,6 +170,7 @@ impl Queue {
 }
 
 struct DeviceInner {
+    submit_failure: OnceLock<vk::Result>,
     instance: Instance,
     physical: vk::PhysicalDevice,
     device: ash::Device,
@@ -224,7 +231,15 @@ impl Device {
         });
 
         let mut best: Option<(u64, vk::PhysicalDevice, Vec<QueueFamilyInfo>, vk::PhysicalDeviceProperties)> = None;
-        for physical in physical_devices {
+        for (index, physical) in physical_devices.into_iter().enumerate() {
+            // A caller that chose an adapter keeps that device, whether or
+            // not another one scores better.
+            if options
+                .adapter_index
+                .is_some_and(|chosen| chosen != index as u32)
+            {
+                continue;
+            }
             // SAFETY: the instance and physical device are alive.
             let properties = unsafe {
                 let mut properties = vk::PhysicalDeviceProperties2::default();
@@ -629,6 +644,7 @@ impl Device {
 
         Ok(Self {
             inner: Arc::new(DeviceInner {
+                submit_failure: OnceLock::new(),
                 instance: instance.clone(),
                 physical,
                 device,
@@ -745,6 +761,16 @@ impl Device {
         }))
     }
 
+    pub fn submit_failure(&self) -> Option<vk::Result> {
+        self.inner.submit_failure.get().copied()
+    }
+
+    fn submit_error(&self, error: vk::Result) -> anyhow::Error {
+        let _ = self.inner.submit_failure.set(error);
+        tracing::error!(?error, "Vulkan queue submission failed");
+        anyhow::anyhow!("submitting to the queue: {error}")
+    }
+
     /// Submits command buffers to a queue.
     ///
     /// Timelines wait and signal as described; binary semaphores are for
@@ -758,7 +784,6 @@ impl Device {
         binary_signals: &[vk::Semaphore],
         commands: &[vk::CommandBuffer],
     ) -> Result<()> {
-        let mut guard = queue.lock();
         // The common case: no semaphores at all. The submit info borrows the
         // caller's slices, so nothing is copied.
         if waits.is_empty()
@@ -766,19 +791,12 @@ impl Device {
             && binary_waits.is_empty()
             && binary_signals.is_empty()
         {
-            let submit = vk::SubmitInfo::default().command_buffers(commands);
-            // SAFETY: the submit info borrows the caller's slice, and the
-            // queue is locked.
-            return unsafe {
-                self.inner
-                    .device
-                    .queue_submit(queue.handle, &[submit], vk::Fence::null())
-            }
-            .map_err(|error| anyhow::anyhow!("submitting to the queue: {error}"));
+            return self.submit_commands(queue, commands, vk::Fence::null());
         }
 
         // Otherwise fill the queue's scratch vectors, reusing their
         // allocations from the last submit.
+        let mut guard = queue.lock();
         let scratch = &mut *guard;
         scratch.wait_semaphores.clear();
         scratch.wait_semaphores.reserve(waits.len() + binary_waits.len());
@@ -844,7 +862,20 @@ impl Device {
                     .queue_submit(queue.handle, &[submit], vk::Fence::null())
             }
         };
-        result.map_err(|error| anyhow::anyhow!("submitting to the queue: {error}"))
+        result.map_err(|error| self.submit_error(error))
+    }
+
+    pub(crate) fn submit_commands(
+        &self,
+        queue: &Queue,
+        commands: &[vk::CommandBuffer],
+        fence: vk::Fence,
+    ) -> Result<()> {
+        let submit = vk::SubmitInfo::default().command_buffers(commands);
+        let _guard = queue.lock();
+        // SAFETY: the command buffers and optional fence belong to this device, and the queue is locked.
+        unsafe { self.inner.device.queue_submit(queue.handle, &[submit], fence) }
+            .map_err(|error| self.submit_error(error))
     }
 
     /// Waits until the queue has no work.

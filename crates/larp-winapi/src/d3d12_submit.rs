@@ -51,9 +51,18 @@ pub struct Pending {
     pub waits: Vec<PendingWait>,
 }
 
+#[derive(Default)]
+struct SubmissionRefs {
+    objects: Vec<Arc<Object>>,
+    recordings: Vec<Arc<larp_vk::commands::CommandPool>>,
+}
+
 /// A D3D12 command queue.
 pub struct QueueState {
     pub device: Device,
+    /// The device interface the queue was made on, so a failed submission is
+    /// recorded where `GetDeviceRemovedReason` reports it.
+    device_object: Arc<Object>,
     pub kind: D3D12_COMMAND_LIST_TYPE,
     /// The queue's own timeline, signalled by every submission: a value means
     /// everything submitted before it completed.
@@ -63,7 +72,7 @@ pub struct QueueState {
     pending: Mutex<Pending>,
     /// Command list objects whose GPU work may still be running, with the
     /// timeline value that ends them.
-    inflight: Mutex<Vec<(u64, Vec<Arc<Object>>)>>,
+    inflight: Mutex<Vec<(u64, SubmissionRefs)>>,
     /// Submissions since the in-flight table was last reaped.
     since_reap: AtomicU64,
     /// Vectors reused by submissions.
@@ -71,11 +80,16 @@ pub struct QueueState {
 }
 
 impl QueueState {
-    pub fn new(device: Device, kind: D3D12_COMMAND_LIST_TYPE) -> Result<Self> {
+    pub fn new(
+        device: Device,
+        kind: D3D12_COMMAND_LIST_TYPE,
+        device_object: Arc<Object>,
+    ) -> Result<Self> {
         let timeline = TimelineSemaphore::new(&device, 0)
             .map_err(|_| Error::from_hresult(HRESULT(ERROR_NOT_ENOUGH_MEMORY as i32)))?;
         Ok(Self {
             device,
+            device_object,
             kind,
             timeline,
             submitted: Mutex::new(0),
@@ -88,6 +102,13 @@ impl QueueState {
 
     pub fn kind(&self) -> D3D12_COMMAND_LIST_TYPE {
         self.kind
+    }
+
+    /// Records a submission failure on the device the queue was made on.
+    fn note_submit_failure(&self, code: HRESULT) {
+        if let Kind::Device(state) = &self.device_object.kind {
+            state.note_submit_failure(code);
+        }
     }
 
     /// The Vulkan queue this D3D12 queue maps to.
@@ -146,7 +167,7 @@ impl QueueState {
         &self,
         commands: &[vk::CommandBuffer],
         signals: &[(vk::Semaphore, u64)],
-        keep: Vec<Arc<Object>>,
+        keep: SubmissionRefs,
     ) -> Result<()> {
         self.submit_with(commands, &[], signals, &[], &[], keep)
             .map(|_| ())
@@ -163,8 +184,9 @@ impl QueueState {
         signals: &[(vk::Semaphore, u64)],
         binary_waits: &[vk::Semaphore],
         binary_signals: &[vk::Semaphore],
-        keep: Vec<Arc<Object>>,
+        keep: SubmissionRefs,
     ) -> Result<u64> {
+        let mut keep = keep;
         self.reap_maybe();
         let mut scratch = self
             .scratch
@@ -178,12 +200,11 @@ impl QueueState {
         let mut timeline_waits = std::mem::take(wait_scratch);
         timeline_waits.clear();
         timeline_waits.extend_from_slice(waits);
-        {
-            let mut pending = self
+        let mut pending = self
                 .pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for wait in pending.waits.drain(..) {
+        for wait in &pending.waits {
                 if let Kind::Fence(state) = &wait.fence.kind {
                     timeline_waits.push(larp_vk::device::SemaphoreWait {
                         semaphore: state.timeline.handle(),
@@ -192,14 +213,12 @@ impl QueueState {
                     });
                 }
             }
-        }
         let value = {
-            let mut submitted = self
+            let submitted = self
                 .submitted
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *submitted += 1;
-            *submitted
+            *submitted + 1
         };
         let mut timeline_signals = std::mem::take(signal_scratch);
         timeline_signals.clear();
@@ -225,6 +244,9 @@ impl QueueState {
         *wait_scratch = std::mem::take(&mut timeline_waits);
         *signal_scratch = std::mem::take(&mut timeline_signals);
         result.map_err(|_| Error::from_hresult(E_FAIL))?;
+        *self.submitted.lock().unwrap_or_else(|e| e.into_inner()) = value;
+        keep.objects.extend(pending.waits.drain(..).map(|wait| wait.fence));
+        drop(pending);
         // Every submission is kept until its timeline value completes: that
         // is what "in flight" means for the idle test.
         self.inflight
@@ -288,7 +310,17 @@ impl ID3D12CommandQueue {
         signals: &[vk::Semaphore],
         commands: &[vk::CommandBuffer],
     ) -> Result<u64> {
-        queue_state(self).submit_with(commands, &[], &[], waits, signals, Vec::new())
+        queue_state(self).submit_with(commands, &[], &[], waits, signals, SubmissionRefs::default())
+    }
+
+    /// Records `code` as this queue's device's first submission failure.
+    ///
+    /// This is the path `ExecuteCommandLists` takes when a submit fails; it
+    /// is public so tests can drive the error path without a driver that
+    /// fails on demand.
+    #[doc(hidden)]
+    pub fn test_record_submit_failure(&self, code: HRESULT) {
+        queue_state(self).note_submit_failure(code);
     }
 
     /// Whether a submission of this queue has completed, without waiting.
@@ -326,7 +358,7 @@ impl ID3D12CommandQueue {
                 .map_err(|_| Error::from_hresult(E_FAIL));
         }
         state
-            .submit(&[], &[(fence_state.timeline.handle(), value)], Vec::new())
+            .submit(&[], &[(fence_state.timeline.handle(), value)], SubmissionRefs { objects: vec![fence_object], recordings: Vec::new() })
             .map_err(|_| Error::from_hresult(E_FAIL))
     }
 
@@ -364,18 +396,27 @@ impl ID3D12CommandQueue {
             std::mem::take(&mut scratch.commands)
         };
         commands.clear();
-        let mut keep = Vec::new();
+        let mut keep = SubmissionRefs::default();
         for list in lists.iter().flatten() {
             let object = list.object_arc();
-            if let Some(buffer) = super::d3d12_list::command_buffer_of(&object) {
+            if let Some((buffer, pool)) = super::d3d12_list::command_buffer_of(&object) {
                 commands.push(buffer);
-                keep.push(object);
+                keep.recordings.push(pool);
+                keep.objects.push(object);
             }
         }
         if commands.is_empty() {
             return;
         }
         if let Err(error) = state.submit(&commands, &[], keep) {
+            // The D3D12 call returns nothing, so the failure is recorded for
+            // `GetDeviceRemovedReason`; the first one is logged once.
+            let code = state
+                .device
+                .submit_failure()
+                .map(super::submit_error_hresult)
+                .unwrap_or(Error::from_hresult(E_FAIL).code());
+            state.note_submit_failure(code);
             let _ = error;
         }
         // Give the vector back for the next submission (the queue is free:

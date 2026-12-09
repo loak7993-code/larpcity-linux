@@ -27,10 +27,9 @@ use crate::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-    D3D12_TEXTURE_LAYOUT_UNKNOWN,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATES,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
 use crate::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use crate::core::{Error, Result};
@@ -216,9 +215,9 @@ impl ResourceState {
                 let pointer = buffer.block().mapped_ptr()?;
                 // The buffer starts at its offset in the heap.
                 // SAFETY: the block mapping covers the whole heap.
-                Some(unsafe { std::ptr::NonNull::new_unchecked(
-                    pointer.as_ptr().add(buffer.offset() as usize),
-                ) })
+                Some(unsafe {
+                    std::ptr::NonNull::new_unchecked(pointer.as_ptr().add(buffer.offset() as usize))
+                })
             }
             Backing::Image(_) => None,
         }
@@ -301,7 +300,11 @@ pub fn is_host_visible(properties: D3D12_HEAP_PROPERTIES) -> bool {
     location(properties) != Location::GpuOnly
 }
 
-fn buffer_usage(_heap: D3D12_HEAP_PROPERTIES, desc: &D3D12_RESOURCE_DESC, bda: bool) -> vk::BufferUsageFlags {
+fn buffer_usage(
+    _heap: D3D12_HEAP_PROPERTIES,
+    desc: &D3D12_RESOURCE_DESC,
+    bda: bool,
+) -> vk::BufferUsageFlags {
     // D3D12 heaps do not restrict what a buffer is bound as (an upload-heap
     // buffer is a constant buffer as often as a readback one is a copy
     // target), so the buffer gets every usage the device may need.
@@ -332,7 +335,10 @@ fn image_usage(desc: &D3D12_RESOURCE_DESC) -> vk::ImageUsageFlags {
     if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
         usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
     }
-    if desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+    if desc
+        .Flags
+        .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+    {
         usage |= vk::ImageUsageFlags::STORAGE;
     }
     // TODO(port): typeless resources are viewed as other formats, which
@@ -437,7 +443,11 @@ pub fn committed(
 ) -> Result<ResourceState> {
     let where_ = location(heap_properties);
     let backing = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        let usage = buffer_usage(heap_properties, &desc, device.features().buffer_device_address);
+        let usage = buffer_usage(
+            heap_properties,
+            &desc,
+            device.features().buffer_device_address,
+        );
         let buffer = Buffer::new(device, name, desc.Width.max(1), usage, where_)
             .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
         Backing::Buffer(BufferBacking::Committed(buffer))
@@ -446,7 +456,14 @@ pub fn committed(
         let image = Image::new(device, &info).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
         Backing::Image(ImageBacking::Committed(image))
     };
-    Ok(make_state(device, desc, heap_properties, heap_flags, backing, initial))
+    Ok(make_state(
+        device,
+        desc,
+        heap_properties,
+        heap_flags,
+        backing,
+        initial,
+    ))
 }
 
 /// Makes a placed resource: a buffer or image bound at `offset` in `block`.
@@ -461,7 +478,11 @@ pub fn placed(
     name: &str,
 ) -> Result<ResourceState> {
     let backing = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        let usage = buffer_usage(heap_properties, &desc, device.features().buffer_device_address);
+        let usage = buffer_usage(
+            heap_properties,
+            &desc,
+            device.features().buffer_device_address,
+        );
         let buffer = PlacedBuffer::new(block, name, desc.Width.max(1), usage, offset)
             .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         Backing::Buffer(BufferBacking::Placed(buffer))
@@ -471,7 +492,14 @@ pub fn placed(
             .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
         Backing::Image(ImageBacking::Placed(image))
     };
-    Ok(make_state(device, desc, heap_properties, heap_flags, backing, initial))
+    Ok(make_state(
+        device,
+        desc,
+        heap_properties,
+        heap_flags,
+        backing,
+        initial,
+    ))
 }
 
 /// Makes a resource for one image of a swapchain.
@@ -495,7 +523,10 @@ pub fn swapchain_image(
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: format,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     };
@@ -673,7 +704,10 @@ impl ID3D12Resource {
         let (pointer, staging) = match state.host_ptr() {
             Some(pointer) => {
                 // SAFETY: the mapping covers the resource.
-                (unsafe { pointer.as_ptr().add(begin as usize) } as usize, None)
+                (
+                    unsafe { pointer.as_ptr().add(begin as usize) } as usize,
+                    None,
+                )
             }
             None => {
                 let staging = Buffer::new(
@@ -718,7 +752,9 @@ impl ID3D12Resource {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         let Some(mapping) = mapping else { return };
-        let Some(staging) = mapping.staging else { return };
+        let Some(staging) = mapping.staging else {
+            return;
+        };
         // SAFETY: the caller passes a range, when it passes one.
         let range = pwrittenrange.and_then(|range| unsafe { range.as_ref() }.copied());
         let (begin, end) = match range.as_ref() {
@@ -736,32 +772,18 @@ impl ID3D12Resource {
         if end <= begin {
             return;
         }
-        let Ok(data) = staging.read(begin - mapping.begin, (end - begin) as usize) else {
-            return;
-        };
         // TODO(port): the upload's barrier is generic; a Map/Unmap does not
         // change the D3D12 tracked state.
-        let _ = upload_into(&state, begin, &data);
+        let region = vk::BufferCopy::default()
+            .src_offset(begin - mapping.begin)
+            .dst_offset(begin)
+            .size(end - begin);
+        let _ = upload_into(state, &staging, region);
     }
 }
 
-/// Copies `data` into the resource's buffer at `offset` through a staging
-/// buffer and an immediate submit, for memory the CPU cannot write.
-fn upload_into(state: &ResourceState, offset: u64, data: &[u8]) -> Result<()> {
+fn upload_into(state: &ResourceState, staging: &Buffer, region: vk::BufferCopy) -> Result<()> {
     let buffer = state.buffer().ok_or_else(|| Error::from_hresult(E_FAIL))?;
-    let staging = Buffer::new(
-        &state.device,
-        "unmap staging",
-        data.len() as u64,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-        Location::CpuToGpu,
-    )
-    .map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-    staging.write(0, data).map_err(|_| Error::from_hresult(E_FAIL))?;
-    let region = vk::BufferCopy::default()
-        .src_offset(0)
-        .dst_offset(offset)
-        .size(data.len() as u64);
     larp_vk::commands::immediate(&state.device, state.device.graphics_queue(), |list| {
         list.full_barrier(
             vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -812,14 +834,22 @@ impl super::ID3D12Device {
             .cloned()
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         // SAFETY: the caller passes valid descriptions.
-        let (Some(heap), Some(desc)) = (unsafe { pheapproperties.as_ref() }, unsafe { pdesc.as_ref() })
-        else {
+        let (Some(heap), Some(desc)) = (unsafe { pheapproperties.as_ref() }, unsafe {
+            pdesc.as_ref()
+        }) else {
             return Err(Error::from_hresult(E_INVALIDARG));
         };
         if result__.is_null() {
             return Err(Error::from_hresult(E_INVALIDARG));
         }
-        let state = committed(&device, *heap, heapflags, *desc, initialresourcestate, "committed resource")?;
+        let state = committed(
+            &device,
+            *heap,
+            heapflags,
+            *desc,
+            initialresourcestate,
+            "committed resource",
+        )?;
         let resource = ID3D12Resource {
             object: std::sync::Arc::new(Object {
                 kind: super::Kind::Resource(state),
@@ -970,6 +1000,98 @@ pub fn format_aspect(format: DXGI_FORMAT) -> vk::ImageAspectFlags {
     aspect(format)
 }
 
+/// The alignment D3D12 requires of a copyable row pitch.
+pub const COPYABLE_ROW_ALIGNMENT: u64 = 256;
+/// The alignment D3D12 requires of each subresource's placement in a buffer.
+pub const COPYABLE_PLACEMENT_ALIGNMENT: u64 = 512;
+
+/// Rounds `value` up to `alignment` (a power of two).
+pub fn align_up(value: u64, alignment: u64) -> u64 {
+    value.div_ceil(alignment) * alignment
+}
+
+/// The mip level and array layer a D3D12 subresource index names.
+///
+/// A 2D/1D texture's subresources are ordered mip-major within each array
+/// slice (`mip + layer * MipLevels`); a 3D texture has one subresource per
+/// mip level and no layers.
+pub fn subresource_levels(desc: &D3D12_RESOURCE_DESC, subresource: u32) -> (u32, u32) {
+    let mips = u32::from(desc.MipLevels.max(1));
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (subresource.min(mips.saturating_sub(1)), 0)
+    } else {
+        (subresource % mips, subresource / mips)
+    }
+}
+
+/// The extent of `mip` of a texture: width, height and depth (1 for arrays).
+pub fn subresource_extent(desc: &D3D12_RESOURCE_DESC, mip: u32) -> (u32, u32, u32) {
+    let width = ((desc.Width.max(1) >> mip).max(1)).min(u32::MAX as u64) as u32;
+    let height = (desc.Height.max(1) >> mip).max(1);
+    let depth = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (desc.DepthOrArraySize.max(1) >> mip).max(1) as u32
+    } else {
+        1
+    };
+    (width, height, depth)
+}
+
+/// The bytes of one row of an uncompressed format, or of one block row of a
+/// block-compressed one, before the 256-byte pitch alignment.
+fn row_bytes(format: DXGI_FORMAT, width: u32) -> (u64, u32) {
+    // Block-compressed formats copy whole 4x4 blocks per row; everything
+    // else is one texel per column.
+    let block = |bytes: u64| (width.div_ceil(4) as u64 * bytes, width.div_ceil(4));
+    match vk_format(format) {
+        vk::Format::BC1_RGBA_UNORM_BLOCK
+        | vk::Format::BC1_RGBA_SRGB_BLOCK
+        | vk::Format::BC1_RGB_UNORM_BLOCK
+        | vk::Format::BC1_RGB_SRGB_BLOCK
+        | vk::Format::BC4_UNORM_BLOCK
+        | vk::Format::BC4_SNORM_BLOCK => block(8),
+        vk::Format::BC2_UNORM_BLOCK
+        | vk::Format::BC2_SRGB_BLOCK
+        | vk::Format::BC3_UNORM_BLOCK
+        | vk::Format::BC3_SRGB_BLOCK
+        | vk::Format::BC5_UNORM_BLOCK
+        | vk::Format::BC5_SNORM_BLOCK
+        | vk::Format::BC6H_UFLOAT_BLOCK
+        | vk::Format::BC6H_SFLOAT_BLOCK
+        | vk::Format::BC7_UNORM_BLOCK
+        | vk::Format::BC7_SRGB_BLOCK => block(16),
+        _ => {
+            let texel = crate::d3d12::d3d12_format::texel_size(format).unwrap_or(4);
+            (width as u64 * texel, width)
+        }
+    }
+}
+
+/// The copyable footprint of a subresource: the row pitch, the number of
+/// rows, and the bytes it occupies.
+///
+/// The row pitch is aligned to D3D12's 256 bytes and the rows are the
+/// subresource's height (the block rows for a compressed format), so a
+/// buffer made with [`copyable_footprint`] can be copied with
+/// `CopyTextureRegion`.
+pub fn copyable_footprint(
+    desc: &D3D12_RESOURCE_DESC,
+    subresource: u32,
+) -> (crate::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT, u32, u64) {
+    let (mip, _) = subresource_levels(desc, subresource);
+    let (width, height, depth) = subresource_extent(desc, mip);
+    let (row, rows_per_slice) = row_bytes(desc.Format, width);
+    let row_pitch = align_up(row, COPYABLE_ROW_ALIGNMENT).max(COPYABLE_ROW_ALIGNMENT);
+    let footprint = crate::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
+        Format: desc.Format,
+        Width: width,
+        Height: height,
+        Depth: depth.max(1),
+        RowPitch: row_pitch.min(u32::MAX as u64) as u32,
+    };
+    let rows = rows_per_slice.saturating_mul(depth.max(1));
+    (footprint, rows.max(1), row_pitch * u64::from(rows.max(1)))
+}
+
 /// The full subresource range of a resource.
 pub fn full_range(state: &ResourceState) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
@@ -977,9 +1099,61 @@ pub fn full_range(state: &ResourceState) -> vk::ImageSubresourceRange {
         .base_mip_level(0)
         .level_count(state.desc.MipLevels.max(1) as u32)
         .base_array_layer(0)
-        .layer_count(if state.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            state.desc.DepthOrArraySize.max(1) as u32
-        })
+        .layer_count(
+            if state.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                state.desc.DepthOrArraySize.max(1) as u32
+            },
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    fn desc() -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 32,
+            Height: 32,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        }
+    }
+
+    /// A copyable row pitch is the texel row rounded up to 256 bytes, and the
+    /// mip's extent shrinks with its level.
+    #[test]
+    fn copyable_footprints_shrink_with_the_mip_and_align_rows() {
+        let desc = desc();
+        let (base, rows, bytes) = copyable_footprint(&desc, 0);
+        assert_eq!((base.Width, base.Height, base.Depth), (32, 32, 1));
+        assert_eq!(base.RowPitch, 256, "32 RGBA texels round up to 256");
+        assert_eq!(rows, 32);
+        assert_eq!(bytes, 256 * 32);
+        // Subresource 1 is mip 1 of layer 0: 16x16, still a 256-byte pitch.
+        let (mip, rows, bytes) = copyable_footprint(&desc, 1);
+        assert_eq!((mip.Width, mip.Height, mip.Depth), (16, 16, 1));
+        assert_eq!(mip.RowPitch, 256);
+        assert_eq!(rows, 16);
+        assert_eq!(bytes, 256 * 16);
+        // Subresource 2 is layer 1's mip 0, the same shape as subresource 0.
+        let (layer, _, _) = copyable_footprint(&desc, 2);
+        assert_eq!((layer.Width, layer.Height), (32, 32));
+        assert_eq!(subresource_levels(&desc, 2), (0, 1));
+    }
+
+    /// The placement alignment D3D12 requires is 512 bytes.
+    #[test]
+    fn placements_round_up_to_512() {
+        assert_eq!(align_up(0, COPYABLE_PLACEMENT_ALIGNMENT), 0);
+        assert_eq!(align_up(1, COPYABLE_PLACEMENT_ALIGNMENT), 512);
+        assert_eq!(align_up(8192, COPYABLE_PLACEMENT_ALIGNMENT), 8192);
+        assert_eq!(align_up(8193, COPYABLE_PLACEMENT_ALIGNMENT), 8704);
+        assert_eq!(align_up(129, COPYABLE_ROW_ALIGNMENT), 256);
+    }
 }

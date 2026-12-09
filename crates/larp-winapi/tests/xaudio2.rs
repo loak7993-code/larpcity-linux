@@ -624,3 +624,209 @@ fn source_voice_controls() {
     release(mastering);
     release(engine);
 }
+
+// ---------------------------------------------------------------------
+// Voice callbacks: a title's IXAudio2VoiceCallback receives one
+// OnBufferEnd per finished buffer and OnStreamEnd after an end-of-stream
+// buffer.
+// ---------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// The callback object a title would implement, with the vtable slots
+/// `IXAudio2VoiceCallback` has.
+#[repr(C)]
+struct FakeCallback {
+    vtable: *const usize,
+    buffer_ends: Mutex<Vec<usize>>,
+    stream_ends: AtomicUsize,
+    pass_ends: AtomicUsize,
+}
+
+unsafe extern "win64" fn cb_query_interface(
+    _this: *mut c_void,
+    _guid: *const GUID,
+    _out: *mut *mut c_void,
+) -> i32 {
+    E_NOINTERFACE
+}
+
+unsafe extern "win64" fn cb_add_ref(_this: *mut c_void) -> u32 {
+    1
+}
+
+unsafe extern "win64" fn cb_release(_this: *mut c_void) -> u32 {
+    1
+}
+
+unsafe extern "win64" fn cb_pass_start(_this: *mut c_void, _bytes: u32) {}
+
+unsafe extern "win64" fn cb_pass_end(this: *mut c_void) {
+    // SAFETY: `this` is the live FakeCallback the test made.
+    let callback = unsafe { &*(this as *const FakeCallback) };
+    callback.pass_ends.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe extern "win64" fn cb_stream_end(this: *mut c_void) {
+    // SAFETY: as above.
+    let callback = unsafe { &*(this as *const FakeCallback) };
+    callback.stream_ends.fetch_add(1, Ordering::SeqCst);
+}
+
+unsafe extern "win64" fn cb_buffer_start(_this: *mut c_void, _context: *mut c_void) {}
+
+unsafe extern "win64" fn cb_buffer_end(this: *mut c_void, context: *mut c_void) {
+    // SAFETY: as above.
+    let callback = unsafe { &*(this as *const FakeCallback) };
+    callback
+        .buffer_ends
+        .lock()
+        .unwrap()
+        .push(context as usize);
+}
+
+unsafe extern "win64" fn cb_loop_end(_this: *mut c_void, _context: *mut c_void) {}
+
+unsafe extern "win64" fn cb_voice_error(
+    _this: *mut c_void,
+    _context: *mut c_void,
+    _error: i32,
+) {
+}
+
+fn fake_vtable() -> &'static [usize; 10] {
+    // Function pointers cannot be cast to integers in a `static` initializer;
+    // the table is built once at run time and lives forever.
+    static VTABLE: std::sync::OnceLock<[usize; 10]> = std::sync::OnceLock::new();
+    VTABLE.get_or_init(|| [
+        cb_query_interface as *const () as usize,
+        cb_add_ref as *const () as usize,
+        cb_release as *const () as usize,
+        cb_pass_start as *const () as usize,
+        cb_pass_end as *const () as usize,
+        cb_stream_end as *const () as usize,
+        cb_buffer_start as *const () as usize,
+        cb_buffer_end as *const () as usize,
+        cb_loop_end as *const () as usize,
+        cb_voice_error as *const () as usize,
+    ])
+}
+
+/// A source voice created with `callback`.
+fn create_source_with_callback(
+    engine: *mut c_void,
+    format: &WAVEFORMATEX,
+    callback: *mut c_void,
+) -> *mut c_void {
+    // SAFETY: the engine pointer is a live IXAudio2.
+    let create: CreateSourceVoice = unsafe { call(engine, ENGINE_CREATE_SOURCE) };
+    let mut voice = ptr::null_mut();
+    // SAFETY: writable out pointer, a valid format and a live callback.
+    let hr = unsafe {
+        create(
+            engine,
+            &mut voice,
+            format,
+            0,
+            2.0,
+            callback,
+            ptr::null(),
+            ptr::null(),
+        )
+    };
+    assert_eq!(hr, S_OK, "CreateSourceVoice with a callback");
+    assert!(!voice.is_null());
+    voice
+}
+
+fn submit_with_flags(
+    voice: *mut c_void,
+    samples: &[f32],
+    context: *mut c_void,
+    flags: u32,
+) -> i32 {
+    let buffer = XAUDIO2_BUFFER {
+        Flags: flags,
+        AudioBytes: (samples.len() * 4) as u32,
+        pAudioData: samples.as_ptr().cast(),
+        PlayBegin: 0,
+        PlayLength: 0,
+        LoopBegin: 0,
+        LoopLength: 0,
+        LoopCount: 0,
+        pContext: context,
+    };
+    let submit: SubmitSourceBuffer = unsafe { call(voice, SOURCE_SUBMIT) };
+    // SAFETY: a valid buffer; the facade copies it before returning.
+    unsafe { submit(voice, &buffer, ptr::null()) }
+}
+
+#[test]
+fn finishing_buffers_invoke_on_buffer_end_and_end_of_stream() {
+    let engine = create_engine();
+    let mastering = create_mastering(engine, 0, 0);
+    let wav = wave_format(1, 48_000, WAVE_FORMAT_IEEE_FLOAT, 32);
+    let callback = Box::into_raw(Box::new(FakeCallback {
+        vtable: fake_vtable().as_ptr(),
+        buffer_ends: Mutex::new(Vec::new()),
+        stream_ends: AtomicUsize::new(0),
+        pass_ends: AtomicUsize::new(0),
+    }));
+    let source = create_source_with_callback(engine, &wav, callback.cast());
+    let first = 0x1111usize as *mut c_void;
+    let second = 0x2222usize as *mut c_void;
+    let samples = vec![0.05f32; 2400];
+    assert_eq!(
+        submit_with_flags(source, &samples, first, 0),
+        S_OK
+    );
+    assert_eq!(
+        submit_with_flags(
+            source,
+            &samples,
+            second,
+            larp_winapi::Win32::Media::Audio::XAudio2::XAUDIO2_END_OF_STREAM,
+        ),
+        S_OK
+    );
+    assert_eq!(start(source), S_OK);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while state(source).BuffersQueued != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state(source).BuffersQueued, 0, "both buffers finished");
+
+    // The mixer calls the callback from its thread; give the last call a
+    // moment to be observed after the state says the buffers are done.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: the callback is alive until the voice releases it below.
+        let callback_ref = unsafe { &*callback };
+        let ends = callback_ref.buffer_ends.lock().unwrap().clone();
+        let stream_ends = callback_ref.stream_ends.load(Ordering::SeqCst);
+        if (ends.len() >= 2 && stream_ends >= 1) || Instant::now() > deadline {
+            assert_eq!(
+                ends,
+                vec![first as usize, second as usize],
+                "one OnBufferEnd per buffer, with the caller's contexts"
+            );
+            assert!(stream_ends >= 1, "OnStreamEnd after the end-of-stream buffer");
+            assert!(
+                callback_ref.pass_ends.load(Ordering::SeqCst) >= 1,
+                "OnVoiceProcessingPassEnd is called for a mixing pass"
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    destroy(source);
+    release(source);
+    destroy(mastering);
+    release(mastering);
+    release(engine);
+    // Drop the callback object: the voice released its reference in destroy.
+    drop(unsafe { Box::from_raw(callback) });
+}

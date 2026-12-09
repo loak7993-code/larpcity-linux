@@ -183,6 +183,97 @@ fn map_imports(
     Ok(())
 }
 
+/// Finds `name` in `dir`: the exact spelling first, then each path
+/// component case-insensitively (Windows' loader is case-insensitive).
+///
+/// The returned path keeps the spelling on disk, which is what the mapped
+/// copy and the registry entry want.
+fn title_dll_path(dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let exact = dir.join(name);
+    if exact.is_file() {
+        return Ok(Some(exact));
+    }
+    let mut parts = Vec::new();
+    for component in Path::new(name).components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_os_string()),
+            // A rooted or parent-relative name is not a title DLL path.
+            std::path::Component::CurDir => {}
+            _ => return Ok(None),
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let mut current = dir.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        let leaf = index + 1 == parts.len();
+        match match_component(&current, part, leaf)? {
+            Some(path) => current = path,
+            None => return Ok(None),
+        }
+    }
+    Ok(current.is_file().then_some(current))
+}
+
+/// One component of a case-insensitive lookup: the exact spelling when the
+/// directory has it, otherwise the only spelling that matches ignoring case.
+fn match_component(dir: &Path, part: &std::ffi::OsStr, leaf: bool) -> Result<Option<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("listing {}", dir.display())),
+    };
+    let mut exact = None;
+    let mut folded = None;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().eq_ignore_ascii_case(part) {
+            continue;
+        }
+        let path = entry.path();
+        if leaf {
+            if !path.is_file() {
+                continue;
+            }
+        } else if !path.is_dir() {
+            continue;
+        }
+        if entry.file_name() == part {
+            exact = Some(path);
+            break;
+        }
+        anyhow::ensure!(
+            folded.is_none(),
+            "ambiguous path component {} in {}",
+            part.to_string_lossy(),
+            dir.display()
+        );
+        folded = Some(path);
+    }
+    Ok(exact.or(folded))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn title_dll_lookup_keeps_the_case_on_disk() {
+    let dir = std::env::temp_dir().join(format!("larp-dll-case-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("SubDir")).unwrap();
+    let dll = dir.join("Example.DLL");
+    std::fs::write(&dll, []).unwrap();
+    let nested = dir.join("SubDir").join("Nested.dll");
+    std::fs::write(&nested, []).unwrap();
+    // The exact spelling wins; otherwise each component is matched ignoring
+    // case and the on-disk spelling is returned.
+    assert_eq!(title_dll_path(&dir, "Example.DLL").unwrap(), Some(dll.clone()));
+    assert_eq!(title_dll_path(&dir, "EXAMPLE.dll").unwrap(), Some(dll));
+    assert_eq!(title_dll_path(&dir, "subdir/NESTED.DLL").unwrap(), Some(nested));
+    assert_eq!(title_dll_path(&dir, "subdir/Missing.dll").unwrap(), None);
+    assert_eq!(title_dll_path(&dir, "missing.dll").unwrap(), None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -190,11 +281,12 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    let key = name.to_ascii_lowercase();
+    if !seen.insert(key.clone()) || !wanted(&key) {
         return Ok(());
     }
+    let Some(path) = title_dll_path(dirs.0, name)? else { return Ok(()) };
+    let name = path.strip_prefix(dirs.0).unwrap_or(&path).to_string_lossy().into_owned();
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;

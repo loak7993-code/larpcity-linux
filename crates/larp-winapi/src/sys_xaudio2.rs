@@ -457,6 +457,12 @@ struct PlayingBuffer {
     position: f64,
 }
 
+/// A buffer the mixer finished, for the voice's callback.
+struct FinishedBuffer {
+    context: usize,
+    end_of_stream: bool,
+}
+
 /// The queue and cursor state of a source voice.
 #[derive(Default)]
 struct BufferState {
@@ -465,6 +471,101 @@ struct BufferState {
     samples_played: u64,
     started: bool,
     exited_loop: bool,
+    /// Buffers that finished since the mixer last invoked callbacks.
+    finished: Vec<FinishedBuffer>,
+}
+
+/// `IXAudio2VoiceCallback`'s vtable slots (an `IUnknown` plus the voice
+/// notifications).
+const CALLBACK_ADD_REF: usize = 1;
+const CALLBACK_RELEASE: usize = 2;
+const CALLBACK_PROCESSING_PASS_START: usize = 3;
+const CALLBACK_PROCESSING_PASS_END: usize = 4;
+const CALLBACK_STREAM_END: usize = 5;
+const CALLBACK_BUFFER_END: usize = 7;
+
+type CallbackVoid = unsafe extern "win64" fn(*mut c_void);
+type CallbackBytes = unsafe extern "win64" fn(*mut c_void, u32);
+type CallbackBuffer = unsafe extern "win64" fn(*mut c_void, *mut c_void);
+
+/// The entry point `index` of a callback object's vtable, when there is one.
+fn callback_entry(callback: usize, index: usize) -> Option<usize> {
+    if callback == 0 {
+        return None;
+    }
+    // SAFETY: a COM object starts with its vtable pointer; the caller made
+    // it and keeps it alive (the voice holds a reference).
+    let vtable = unsafe { *(callback as *const *const usize) };
+    if vtable.is_null() {
+        return None;
+    }
+    // SAFETY: the vtable has at least the entries this file names.
+    let entry = unsafe { *vtable.add(index) };
+    (entry != 0).then_some(entry)
+}
+
+fn callback_function<F: Copy>(pointer: usize, index: usize) -> Option<F> {
+    let entry = callback_entry(pointer, index)?;
+    // SAFETY: `F` is the entry's prototype (a Win64 COM call).
+    Some(unsafe { std::mem::transmute_copy(&entry) })
+}
+
+fn callback_call0(pointer: usize, index: usize) {
+    if let Some(function) = callback_function::<CallbackVoid>(pointer, index) {
+        // SAFETY: the object and its vtable are alive.
+        unsafe { function(pointer as *mut c_void) };
+    }
+}
+
+fn callback_call_buffer(pointer: usize, index: usize, context: usize) {
+    if let Some(function) = callback_function::<CallbackBuffer>(pointer, index) {
+        // SAFETY: as above; the context is the caller's `pContext`.
+        unsafe { function(pointer as *mut c_void, context as *mut c_void) };
+    }
+}
+
+fn callback_call_bytes(pointer: usize, index: usize, bytes: u32) {
+    if let Some(function) = callback_function::<CallbackBytes>(pointer, index) {
+        // SAFETY: as above.
+        unsafe { function(pointer as *mut c_void, bytes) };
+    }
+}
+
+/// The caller's `IXAudio2VoiceCallback` as a voice owns it: a reference
+/// taken at creation and released when the voice goes.
+struct VoiceCallback(std::sync::atomic::AtomicUsize);
+
+impl Default for VoiceCallback {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+}
+
+impl VoiceCallback {
+    fn get(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set(&self, pointer: usize) {
+        self.0.store(pointer, Ordering::Release);
+    }
+}
+
+impl Drop for VoiceCallback {
+    fn drop(&mut self) {
+        let pointer = *self.0.get_mut();
+        if pointer != 0 {
+            if let Some(release) =
+                callback_function::<unsafe extern "win64" fn(*mut c_void) -> u32>(
+                    pointer,
+                    CALLBACK_RELEASE,
+                )
+            {
+                // SAFETY: the voice took a reference at creation.
+                unsafe { release(pointer as *mut c_void) };
+            }
+        }
+    }
 }
 
 /// Pulls one frame (interpolated at `position`) and advances by `step`.
@@ -494,6 +595,10 @@ fn pull_frame(
         };
         if playing.position >= playing.buffer.play_end as f64 {
             let end_of_stream = playing.buffer.end_of_stream;
+            state.finished.push(FinishedBuffer {
+                context: playing.buffer.context,
+                end_of_stream,
+            });
             state.playing = None;
             // A loop exit applies to the loop it was called in, not to the
             // voice's whole life.
@@ -587,6 +692,9 @@ struct VoiceState {
     buffers: Mutex<BufferState>,
     mastering: Option<MasteringState>,
     engine: Option<Arc<Engine>>,
+    /// The caller's `IXAudio2VoiceCallback` (null for a voice without one);
+    /// the voice holds a reference to it while it lives.
+    callback: VoiceCallback,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -618,6 +726,30 @@ impl VoiceState {
             buffers: Mutex::new(BufferState::default()),
             mastering: None,
             engine,
+            callback: VoiceCallback::default(),
+        }
+    }
+
+    /// The caller's `IXAudio2VoiceCallback` pointer, or 0.
+    fn callback_ptr(&self) -> usize {
+        self.callback.get()
+    }
+
+    /// Invokes the voice callback's `OnBufferEnd` for each finished buffer,
+    /// then `OnStreamEnd` after an end-of-stream buffer.
+    ///
+    /// Called from the mixer thread with the buffers lock released: a title
+    /// may submit the next buffer (or destroy the voice) from the callback.
+    fn notify_finished(&self, finished: Vec<FinishedBuffer>) {
+        let callback = self.callback_ptr();
+        if callback == 0 {
+            return;
+        }
+        for buffer in finished {
+            callback_call_buffer(callback, CALLBACK_BUFFER_END, buffer.context);
+            if buffer.end_of_stream {
+                callback_call0(callback, CALLBACK_STREAM_END);
+            }
         }
     }
 
@@ -650,6 +782,7 @@ impl VoiceState {
         volumes: &[f32],
     ) {
         let channels = self.channels as usize;
+        let callback = self.callback_ptr();
         let mut frame = vec![0.0f32; channels.max(1)];
         let mut state = lock(&self.buffers);
         let frames = destinations
@@ -662,6 +795,15 @@ impl VoiceState {
             })
             .max()
             .unwrap_or(0);
+        if callback != 0 && state.started {
+            // `OnVoiceProcessingPassStart` reports the bytes this pass needs
+            // for one destination period.
+            callback_call_bytes(
+                callback,
+                CALLBACK_PROCESSING_PASS_START,
+                (frames * channels.max(1) * 4) as u32,
+            );
+        }
         for frame_index in 0..frames {
             if !pull_frame(&mut state, channels, step, &mut frame) {
                 break;
@@ -692,6 +834,15 @@ impl VoiceState {
                     }
                 }
             }
+        }
+        let finished = std::mem::take(&mut state.finished);
+        let was_started = state.started;
+        drop(state);
+        // The callback may submit buffers or read the voice state, so it
+        // runs with no lock held.
+        self.notify_finished(finished);
+        if callback != 0 && was_started {
+            callback_call0(callback, CALLBACK_PROCESSING_PASS_END);
         }
     }
 }
@@ -1186,7 +1337,7 @@ unsafe extern "win64" fn engine_create_source_voice(
     format: *const WAVEFORMATEX,
     flags: u32,
     max_frequency_ratio: f32,
-    _callback: *mut c_void,
+    callback: *mut c_void,
     sends: *const XAUDIO2_VOICE_SENDS,
     _effects: *const XAUDIO2_EFFECT_CHAIN,
 ) -> HRESULT {
@@ -1217,6 +1368,17 @@ unsafe extern "win64" fn engine_create_source_voice(
     // The format is kept for decoding submitted buffers.
     *lock(&state.format) = Some(wav);
     *lock(&state.max_frequency_ratio) = max_frequency_ratio;
+    // The voice keeps its callback alive (as XAudio2 does) and invokes it
+    // from the mixer thread when buffers finish.
+    if !callback.is_null() {
+        state.callback.set(callback as usize);
+        if let Some(add_ref) =
+            callback_function::<unsafe extern "win64" fn(*mut c_void) -> u32>(callback as usize, CALLBACK_ADD_REF)
+        {
+            // SAFETY: the caller passed a live callback object.
+            unsafe { add_ref(callback) };
+        }
+    }
     // A send list names the destinations; without one the first mastering
     // voice is picked at mix time.
     if !sends.is_null() {
@@ -1308,21 +1470,20 @@ unsafe extern "win64" fn engine_create_mastering_voice(
     } else {
         audio_sink::open(format)
     };
-    let state = Arc::new(VoiceState {
-        mastering: Some(MasteringState {
-            sink: Mutex::new(sink),
-            format,
-            capture,
-            kind,
-        }),
-        ..VoiceState::new(
-            VoiceKind::Mastering,
-            format.channels as u32,
-            format.sample_rate,
-            flags,
-            Some(engine.clone()),
-        )
+    let mut state = VoiceState::new(
+        VoiceKind::Mastering,
+        format.channels as u32,
+        format.sample_rate,
+        flags,
+        Some(engine.clone()),
+    );
+    state.mastering = Some(MasteringState {
+        sink: Mutex::new(sink),
+        format,
+        capture,
+        kind,
     });
+    let state = Arc::new(state);
     engine
         .mastering
         .lock()

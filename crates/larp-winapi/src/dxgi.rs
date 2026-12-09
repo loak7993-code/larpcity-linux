@@ -58,6 +58,9 @@ struct AdapterState {
     device_type: vk::PhysicalDeviceType,
     device_local_bytes: usize,
     luid: LUID,
+    /// The adapter's index in `vkEnumeratePhysicalDevices`, which a device
+    /// made for it uses to pick the same physical device.
+    physical_index: u32,
 }
 
 /// What a factory holds: the instance adapters are enumerated from (made on
@@ -80,6 +83,8 @@ struct SwapchainState {
     list: CommandList,
     /// Each image's Vulkan layout, tracked across acquires and presents.
     layouts: Vec<vk::ImageLayout>,
+    options: SwapchainOptions,
+    flags: DXGI_SWAP_CHAIN_FLAG,
     /// The Vulkan swap chain: images, views and the acquire/present
     /// semaphores.
     swapchain: Swapchain,
@@ -95,7 +100,7 @@ struct SwapchainState {
     vk_format: vk::Format,
     /// The image extent.
     extent: vk::Extent2D,
-    /// The acquired image.
+    /// The logical back buffer, independent of the surface image index.
     current: u32,
     /// The queue timeline value of the last present submission: the list is
     /// only reused after it completes.
@@ -209,6 +214,7 @@ fn ensure_adapters(state: &mut FactoryState) {
                 properties.device_id ^ (properties.vendor_id << 16),
                 properties.vendor_id as i32,
             ),
+            physical_index: index as u32,
         });
     }
 }
@@ -248,6 +254,11 @@ fn adapter_state(adapter: &impl HasObject) -> Option<AdapterState> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .map(|(_, state)| state.clone())
+}
+
+/// The Vulkan physical-device index behind an adapter, for `D3D12CreateDevice`.
+pub fn adapter_physical_index(adapter: &impl HasObject) -> Option<u32> {
+    adapter_state(adapter).map(|state| state.physical_index)
 }
 
 /// `IDXGIFactory1::EnumAdapters1`.
@@ -404,15 +415,12 @@ pub unsafe fn create_swap_chain_for_hwnd(
     let (window_width, window_height) = window.size();
     let width = if desc.Width == 0 { window_width } else { desc.Width };
     let height = if desc.Height == 0 { window_height } else { desc.Height };
-    let mut swapchain = Swapchain::new(
-        &device,
-        surface,
-        SwapchainOptions::new(width.max(1), height.max(1)).format(vk_format(desc.Format)),
-    )
-    .map_err(|_| Error::from_hresult(E_FAIL))?;
-    let Some(current) = swapchain.acquire().map_err(|_| Error::from_hresult(E_FAIL))? else {
-        return Err(Error::from_hresult(DXGI_ERROR_INVALID_CALL));
-    };
+    if desc.BufferCount == 0 || desc.BufferCount > 16 {
+        return Err(Error::from_hresult(E_INVALIDARG));
+    }
+    let mut options = SwapchainOptions::new(width.max(1), height.max(1)).format(vk_format(desc.Format));
+    options.image_count = Some(desc.BufferCount);
+    let swapchain = Swapchain::new(&device, surface, options).map_err(|_| Error::from_hresult(E_FAIL))?;
     let vk_format = swapchain.format().format;
     let extent = swapchain.extent();
     let pool = CommandPool::new(&device, queue.vulkan_queue())
@@ -420,7 +428,9 @@ pub unsafe fn create_swap_chain_for_hwnd(
     let list = pool.one().map_err(|_| Error::from_hresult(E_FAIL))?;
     let images = swapchain.images().len();
     let state = SwapchainState {
-        buffers: vec![None; images],
+        buffers: vec![None; desc.BufferCount as usize],
+        flags: DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32),
+        options,
         list,
         layouts: vec![vk::ImageLayout::UNDEFINED; images],
         swapchain,
@@ -430,7 +440,7 @@ pub unsafe fn create_swap_chain_for_hwnd(
         format: dxgi_format(vk_format),
         vk_format,
         extent,
-        current,
+        current: 0,
         submitted: None,
     };
     let interface: IDXGISwapChain1 = crate::Win32::Graphics::Direct3D12::make_marker()?;
@@ -448,62 +458,52 @@ pub unsafe fn create_swap_chain_for_hwnd(
 impl SwapchainState {
     /// The resource over image `index`, made on first use.
     fn buffer(&mut self, index: u32) -> Result<ID3D12Resource> {
-        let images = self.swapchain.images();
-        if index as usize >= images.len() {
-            return Err(Error::from_hresult(E_INVALIDARG));
-        }
-        let slot = &mut self.buffers[index as usize];
+        let slot = self.buffers.get_mut(index as usize).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         if let Some(resource) = slot {
             return Ok(resource.clone());
         }
-        let resource = crate::d3d12::d3d12_resource::swapchain_image(
-            &self.device,
-            images[index as usize],
-            self.swapchain.views()[index as usize],
-            self.format,
-            self.extent,
-        );
+        // Keep D3D12 back-buffer identities stable when the surface changes present mode.
+        use crate::Win32::Graphics::Direct3D12::*;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: self.extent.width.into(),
+            Height: self.extent.height, DepthOrArraySize: 1, MipLevels: 1, Format: self.format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+        };
+        let mut resource = None;
+        ID3D12Device::from_vulkan(self.device.clone()).CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAGS::default(), &desc, D3D12_RESOURCE_STATE_PRESENT, None, &mut resource)?;
+        let resource: ID3D12Resource = resource.ok_or_else(|| Error::from_hresult(E_FAIL))?;
         *slot = Some(resource.clone());
         Ok(resource)
     }
 
-    /// Acquires the next image; `false` when the swap chain is out of date.
-    fn acquire(&mut self) -> Result<bool> {
-        match self.swapchain.acquire().map_err(|_| Error::from_hresult(E_FAIL))? {
-            Some(index) => {
-                self.current = index;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    }
-
-    /// Recreates the swap chain (after a resize or an out of date present).
-    ///
-    /// As on Windows, the app must have released every back buffer it got
-    /// from `GetBuffer` before this: the old resources are invalidated.
-    fn recreate(&mut self, width: u32, height: u32) -> Result<()> {
-        self.buffers.iter_mut().for_each(|buffer| *buffer = None);
-        let options = SwapchainOptions::new(width.max(1), height.max(1)).format(self.vk_format);
-        self.swapchain
-            .recreate(options)
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
+    fn recreate(&mut self, options: SwapchainOptions) -> Result<()> {
+        self.swapchain.recreate(options).map_err(|_| Error::from_hresult(E_FAIL))?;
+        self.options = options;
+        self.layouts = vec![vk::ImageLayout::UNDEFINED; self.swapchain.images().len()];
         self.submitted = None;
-        let images = self.swapchain.images().len();
-        self.layouts = vec![vk::ImageLayout::UNDEFINED; images];
-        self.extent = self.swapchain.extent();
-        self.vk_format = self.swapchain.format().format;
-        self.format = dxgi_format(self.vk_format);
-        if !self.acquire()? {
-            return Err(Error::from_hresult(E_FAIL));
-        }
         Ok(())
     }
 
-    /// Presents the acquired image: transitions it to `PRESENT_SRC`, submits
-    /// the barrier with the acquire/present semaphores, presents, and
-    /// acquires the next image.
-    fn present(&mut self, _sync_interval: u32, _flags: DXGI_PRESENT) -> Result<()> {
+    fn present(&mut self, sync_interval: u32, flags: DXGI_PRESENT) -> Result<()> {
+        if flags.0 == 1 { return Ok(()); } // DXGI_PRESENT_TEST
+        let tearing = flags.0 & DXGI_PRESENT_ALLOW_TEARING.0 != 0;
+        if sync_interval > 1 || flags.0 & !DXGI_PRESENT_ALLOW_TEARING.0 != 0 ||
+            (tearing && (sync_interval != 0 || self.flags.0 & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 == 0)) {
+            return Err(Error::from_hresult(DXGI_ERROR_UNSUPPORTED));
+        }
+        let mode = if tearing && self.swapchain.supports_present_mode(vk::PresentModeKHR::IMMEDIATE) {
+            vk::PresentModeKHR::IMMEDIATE
+        } else if sync_interval == 0 && self.swapchain.supports_present_mode(vk::PresentModeKHR::MAILBOX) {
+            vk::PresentModeKHR::MAILBOX
+        } else {
+            vk::PresentModeKHR::FIFO
+        };
+        if mode != self.options.present_mode {
+            self.recreate(self.options.present_mode(mode))?;
+        }
         // The barrier list is only reused after its submission finished.
         // The previous present is normally long done by the time the next
         // frame is recorded (the swap chain's acquire paces us), so this is
@@ -515,7 +515,16 @@ impl SwapchainState {
             return Err(Error::from_hresult(E_FAIL));
         }
         self.submitted = None;
-        let index = self.current as usize;
+        let index = match self.swapchain.acquire().map_err(|_| Error::from_hresult(E_FAIL))? {
+            Some(index) => index,
+            None => {
+                self.recreate(self.options)?;
+                self.swapchain.acquire().map_err(|_| Error::from_hresult(E_FAIL))?
+                    .ok_or_else(|| Error::from_hresult(E_FAIL))?
+            }
+        } as usize;
+        let source = self.buffer(self.current)?;
+        let source_image = source.image().ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let image = self.swapchain.images()[index];
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -525,16 +534,29 @@ impl SwapchainState {
             .layer_count(1);
         self.list.reset().map_err(|_| Error::from_hresult(E_FAIL))?;
         self.list.begin(true).map_err(|_| Error::from_hresult(E_FAIL))?;
-        self.list.image_barrier_raw(
-            image,
-            range,
-            self.layouts[index],
-            vk::ImageLayout::PRESENT_SRC_KHR,
-            vk::PipelineStageFlags2::ALL_COMMANDS,
-            vk::AccessFlags2::MEMORY_WRITE,
-            vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
-            vk::AccessFlags2::empty(),
-        );
+        let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+        let transfer = vk::PipelineStageFlags2::TRANSFER;
+        self.list.image_barrier_raw(source_image, range, source.layout(), vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            all, vk::AccessFlags2::MEMORY_WRITE, transfer, vk::AccessFlags2::TRANSFER_READ);
+        self.list.image_barrier_raw(image, range, self.layouts[index], vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            all, vk::AccessFlags2::empty(), transfer, vk::AccessFlags2::TRANSFER_WRITE);
+        let layers = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+        let surface_extent = self.swapchain.extent();
+        if self.extent == surface_extent && self.vk_format == self.swapchain.format().format {
+            let copy = vk::ImageCopy::default().src_subresource(layers).dst_subresource(layers)
+                .extent(vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 });
+            self.list.copy_image_raw(source_image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[copy]);
+        } else {
+            let offsets = |size: vk::Extent2D| [vk::Offset3D::default(), vk::Offset3D { x: size.width as i32, y: size.height as i32, z: 1 }];
+            let blit = vk::ImageBlit::default().src_subresource(layers).src_offsets(offsets(self.extent))
+                .dst_subresource(layers).dst_offsets(offsets(surface_extent));
+            unsafe { self.device.raw().cmd_blit_image(self.list.handle(), source_image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL, image, vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[blit], vk::Filter::NEAREST) };
+        }
+        self.list.image_barrier_raw(image, range, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR,
+            transfer, vk::AccessFlags2::TRANSFER_WRITE, all, vk::AccessFlags2::empty());
         self.list.end().map_err(|_| Error::from_hresult(E_FAIL))?;
         let value = self.queue.submit_binary(
             &[self.swapchain.acquire_semaphore()],
@@ -542,22 +564,14 @@ impl SwapchainState {
             &[self.list.handle()],
         )?;
         self.layouts[index] = vk::ImageLayout::PRESENT_SRC_KHR;
-        // Keep the back buffer resource's own tracking in step: its image is
-        // in PRESENT_SRC now, whatever the command lists left it in.
-        if let Some(resource) = &self.buffers[index] {
-            resource.set_tracked(
-                D3D12_RESOURCE_STATE_PRESENT,
-                vk::ImageLayout::PRESENT_SRC_KHR,
-            );
-        }
+        source.set_tracked(D3D12_RESOURCE_STATE_PRESENT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         self.submitted = Some(value);
         let recreate = self
             .swapchain
             .present()
             .map_err(|_| Error::from_hresult(E_FAIL))?;
-        if recreate || !self.acquire()? {
-            self.recreate(self.extent.width, self.extent.height)?;
-        }
+        if recreate { self.recreate(self.options)?; }
+        self.current = (self.current + 1) % self.buffers.len() as u32;
         Ok(())
     }
 }
@@ -598,17 +612,27 @@ pub fn swapchain_resize(
     new_format: DXGI_FORMAT,
     flags: DXGI_SWAP_CHAIN_FLAG,
 ) -> Result<()> {
-    let _ = (buffer_count, flags);
+    if buffer_count > 16 { return Err(Error::from_hresult(E_INVALIDARG)); }
     let result = with_swapchain(swapchain, |state| {
         let (width, height) = if width == 0 || height == 0 {
             state.window.size()
         } else {
             (width, height)
         };
-        if new_format.0 != 0 {
-            state.vk_format = vk_format(new_format);
-        }
-        state.recreate(width, height)
+        let count = if buffer_count == 0 { state.buffers.len() as u32 } else { buffer_count };
+        let mut options = state.options;
+        options.width = width.max(1);
+        options.height = height.max(1);
+        options.image_count = Some(count);
+        if new_format.0 != 0 { options.format = Some(vk_format(new_format)); }
+        state.recreate(options)?;
+        state.extent = vk::Extent2D { width: options.width, height: options.height };
+        state.vk_format = state.swapchain.format().format;
+        state.format = dxgi_format(state.vk_format);
+        state.flags = flags;
+        state.buffers = vec![None; count as usize];
+        state.current = 0;
+        Ok(())
     });
     result.unwrap_or_else(|| Err(Error::from_hresult(E_INVALIDARG)))
 }
@@ -619,8 +643,18 @@ pub fn swapchain_color_space(
     swapchain: &IDXGISwapChain3,
     color_space: DXGI_COLOR_SPACE_TYPE,
 ) -> Result<()> {
-    let _ = color_space;
-    with_swapchain(swapchain, |_| ()).ok_or_else(|| Error::from_hresult(E_INVALIDARG))
+    let space = match color_space {
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 => vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 => vk::ColorSpaceKHR::HDR10_ST2084_EXT,
+        _ => return Err(Error::from_hresult(DXGI_ERROR_UNSUPPORTED)),
+    };
+    with_swapchain(swapchain, |state| {
+        if state.swapchain.format().color_space == space { return Ok(()); }
+        if !state.swapchain.supports_format(state.vk_format, space) { return Err(Error::from_hresult(DXGI_ERROR_UNSUPPORTED)); }
+        let mut options = state.options.format(state.vk_format);
+        options.color_space = Some(space);
+        state.recreate(options)
+    }).unwrap_or_else(|| Err(Error::from_hresult(E_INVALIDARG)))
 }
 
 /// The DXGI format of a Vulkan format (the swap chain's, for the back

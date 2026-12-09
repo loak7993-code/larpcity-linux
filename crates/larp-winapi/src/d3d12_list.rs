@@ -11,11 +11,10 @@
 //! are the matching Vulkan commands. Root parameter binds are recorded and
 //! flushed at draw/dispatch as push descriptors and push constants.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
-use ash::vk::Handle as _;
 
 use larp_vk::commands::{CommandList, CommandPool, RenderingAttachment};
 use larp_vk::descriptors::PushWrites;
@@ -133,9 +132,8 @@ enum FlushedParam {
     Constants(Vec<u32>),
     /// A root buffer descriptor.
     Address { address: u64, kind: RootKind },
-    /// A descriptor table: its GPU handle and the descriptors' generation
-    /// in the bound heaps when it was materialized.
-    Table { gpu: u64, heaps: u64 },
+    /// The table and heap revision last pushed at this parameter.
+    Table { gpu: u64, heap_base: u64, generation: u64 },
 }
 
 impl FlushedRoot {
@@ -149,6 +147,7 @@ impl FlushedRoot {
 /// The recorded state of one command list.
 pub struct ListInner {
     pub vk: CommandList,
+    recording_pool: Arc<CommandPool>,
     pub allocator: Option<Arc<Object>>,
     pub pso: Option<Arc<Object>>,
     pub graphics_root: Option<Arc<Object>>,
@@ -166,6 +165,9 @@ pub struct ListInner {
     pub index_buffer: Option<D3D12_INDEX_BUFFER_VIEW>,
     pub blend_factor: [f32; 4],
     pub stencil_ref: u32,
+    pipeline_dirty: bool,
+    dynamic_state_dirty: bool,
+    vertex_input_dirty: bool,
     /// Whether a dynamic rendering instance is open.
     pub rendering: bool,
     /// The root values last pushed, per bind point (graphics, compute).
@@ -182,11 +184,7 @@ pub struct ListState {
     /// and GPU addresses.
     pub device_object: Arc<Object>,
     pub kind: D3D12_COMMAND_LIST_TYPE,
-    pub pool: CommandPool,
     pub open: AtomicBool,
-    /// The raw handle of the list's command buffer (it never changes), so a
-    /// submission does not take the inner lock to read it.
-    pub vk_handle: AtomicU64,
     pub inner: Mutex<ListInner>,
 }
 
@@ -199,19 +197,11 @@ impl std::fmt::Debug for ListState {
     }
 }
 
-/// The command buffer of a command list object, when it is closed.
-pub fn command_buffer_of(object: &Arc<Object>) -> Option<vk::CommandBuffer> {
-    match &object.kind {
-        Kind::GraphicsCommandList(state) => {
-            if state.open.load(Ordering::Acquire) {
-                return None;
-            }
-            // SAFETY: the handle was stored from this list's live command
-            // buffer, which the list keeps until it is dropped.
-            Some(unsafe { vk::CommandBuffer::from_raw(state.vk_handle.load(Ordering::Acquire)) })
-        }
-        _ => None,
-    }
+/// Pins the recorded buffer and its pool while the queue uses the handle.
+pub fn command_buffer_of(object: &Object) -> Option<(vk::CommandBuffer, Arc<CommandPool>)> {
+    let Kind::GraphicsCommandList(state) = &object.kind else { return None };
+    let inner = state.inner();
+    (!state.is_open()).then(|| (inner.vk.handle(), Arc::clone(&inner.recording_pool)))
 }
 
 /// The Vulkan layout and synchronization of a D3D12 resource state.
@@ -471,7 +461,26 @@ impl ID3D12GraphicsCommandList {
             _ => unreachable!("the interface kind matches the object"),
         });
         let mut inner = state.inner();
-        inner.vk.reset().map_err(|_| Error::from_hresult(E_FAIL))?;
+        if state.is_open() || allocator_object.as_ref().is_none_or(|a| {
+            !matches!(&a.kind, Kind::CommandAllocator(alloc) if alloc.kind == state.kind && alloc.device.raw().handle() == state.device.raw().handle())
+        }) {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        if Arc::strong_count(&inner.recording_pool) > 1 {
+            // The queue owns the old recording until its timeline completes.
+            let queue = if state.kind == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                state.device.compute_queue()
+            } else if state.kind == D3D12_COMMAND_LIST_TYPE_COPY {
+                state.device.transfer_queue()
+            } else {
+                state.device.graphics_queue()
+            };
+            let pool = CommandPool::new(&state.device, queue).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+            inner.vk = pool.one().map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+            inner.recording_pool = Arc::new(pool);
+        } else {
+            inner.vk.reset().map_err(|_| Error::from_hresult(E_FAIL))?;
+        }
         inner
             .vk
             .begin(false)
@@ -492,6 +501,9 @@ impl ID3D12GraphicsCommandList {
         inner.index_buffer = None;
         inner.blend_factor = [0.0; 4];
         inner.stencil_ref = 0;
+        inner.pipeline_dirty = true;
+        inner.dynamic_state_dirty = true;
+        inner.vertex_input_dirty = true;
         inner.rendering = false;
         inner.flushed[0].invalidate();
         inner.flushed[1].invalidate();
@@ -524,7 +536,13 @@ impl ID3D12GraphicsCommandList {
         };
         let state = list_state(self);
         let mut inner = state.inner();
-        inner.pso = Some(pso.object_arc());
+        let pso = pso.object_arc();
+        if inner.pso.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, &pso)) {
+            return;
+        }
+        inner.pso = Some(pso);
+        inner.pipeline_dirty = true;
+        inner.dynamic_state_dirty = true;
         // Another pipeline may have been made with another layout: what was
         // pushed for the old one is pushed again on the next draw.
         inner.flushed[0].invalidate();
@@ -761,21 +779,24 @@ impl ID3D12GraphicsCommandList {
         end_rendering(&mut inner);
         transition(src, &mut inner.vk, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
         transition(dst, &mut inner.vk, D3D12_RESOURCE_STATE_RESOLVE_DEST);
-        let extent = vk::Extent3D {
-            width: dst.desc.Width.min(u32::MAX as u64) as u32,
-            height: dst.desc.Height.max(1),
-            depth: 1,
-        };
+        let (src_mip, src_layer) = resource::subresource_levels(&src.desc, srcsubresource);
+        let (dst_mip, dst_layer) = resource::subresource_levels(&dst.desc, dstsubresource);
+        let (width, height, depth) = resource::subresource_extent(&dst.desc, dst_mip);
+        let extent = vk::Extent3D { width, height, depth };
         let region = vk::ImageResolve::default()
             .src_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(aspect(format))
-                    .mip_level(srcsubresource),
+                    .mip_level(src_mip)
+                    .base_array_layer(src_layer)
+                    .layer_count(1),
             )
             .dst_subresource(
                 vk::ImageSubresourceLayers::default()
                     .aspect_mask(aspect(format))
-                    .mip_level(dstsubresource),
+                    .mip_level(dst_mip)
+                    .base_array_layer(dst_layer)
+                    .layer_count(1),
             )
             .extent(extent);
         inner.vk.resolve_image_raw(
@@ -924,6 +945,7 @@ impl ID3D12GraphicsCommandList {
         let state = list_state(self);
         let mut inner = state.inner();
         if let Some(viewport) = pviewports.first() {
+            inner.dynamic_state_dirty = true;
             inner.viewport = Some(
                 vk::Viewport::default()
                     .x(viewport.TopLeftX)
@@ -941,6 +963,7 @@ impl ID3D12GraphicsCommandList {
         let state = list_state(self);
         let mut inner = state.inner();
         if let Some(rect) = prects.first() {
+            inner.dynamic_state_dirty = true;
             inner.scissor = Some(vk::Rect2D {
                 offset: vk::Offset2D {
                     x: rect.left,
@@ -968,7 +991,6 @@ impl ID3D12GraphicsCommandList {
         let Some(views) = pviews else { return };
         for (i, view) in views.iter().enumerate() {
             let slot = startslot + i as u32;
-            // Kept sorted by slot: a draw binds them straight through.
             let at = inner
                 .vertex_buffers
                 .partition_point(|(existing, _)| *existing < slot);
@@ -977,9 +999,13 @@ impl ID3D12GraphicsCommandList {
                 .get(at)
                 .is_some_and(|(existing, _)| *existing == slot)
             {
-                inner.vertex_buffers[at].1 = *view;
+                if inner.vertex_buffers[at].1 != *view {
+                    inner.vertex_buffers[at].1 = *view;
+                    inner.vertex_input_dirty = true;
+                }
             } else {
                 inner.vertex_buffers.insert(at, (slot, *view));
+                inner.vertex_input_dirty = true;
             }
         }
     }
@@ -989,7 +1015,11 @@ impl ID3D12GraphicsCommandList {
         let state = list_state(self);
         let mut inner = state.inner();
         // SAFETY: the caller passes a valid view.
-        inner.index_buffer = unsafe { pview.and_then(|view| view.as_ref().copied()) };
+        let view = unsafe { pview.and_then(|view| view.as_ref().copied()) };
+        if inner.index_buffer != view {
+            inner.index_buffer = view;
+            inner.vertex_input_dirty = true;
+        }
     }
 
     /// Sets the blend factor.
@@ -998,6 +1028,7 @@ impl ID3D12GraphicsCommandList {
         let mut inner = state.inner();
         if let Some(factor) = blendfactor {
             inner.blend_factor = *factor;
+            inner.dynamic_state_dirty = true;
         }
     }
 
@@ -1006,6 +1037,7 @@ impl ID3D12GraphicsCommandList {
         let state = list_state(self);
         let mut inner = state.inner();
         inner.stencil_ref = stencilref;
+        inner.dynamic_state_dirty = true;
     }
 
     /// Records a draw.
@@ -1018,23 +1050,9 @@ impl ID3D12GraphicsCommandList {
     ) {
         let state = list_state(self);
         let mut inner = state.inner();
-        let pipeline = match inner.pso.as_ref().map(|pso| &pso.kind) {
-            Some(Kind::PipelineState(pso)) if pso.is_graphics() => pipeline_of(pso),
-            _ => return,
-        };
-        if !ensure_rendering(&state.device_object, &mut inner) {
+        if !prepare_draw(&state.device_object, &mut inner) {
             return;
         }
-        if let Some(pipeline) = pipeline {
-            inner.vk.bind_graphics_pipeline(pipeline);
-        }
-        flush_roots(
-            &mut inner,
-            vk::PipelineBindPoint::GRAPHICS,
-            &state.device_object,
-        );
-        bind_vertex_input(&state.device_object, &mut inner);
-        set_dynamic_state(&mut inner);
         inner.vk.draw(
             vertexcountperinstance,
             instancecount,
@@ -1054,23 +1072,9 @@ impl ID3D12GraphicsCommandList {
     ) {
         let state = list_state(self);
         let mut inner = state.inner();
-        let pipeline = match inner.pso.as_ref().map(|pso| &pso.kind) {
-            Some(Kind::PipelineState(pso)) if pso.is_graphics() => pipeline_of(pso),
-            _ => return,
-        };
-        if !ensure_rendering(&state.device_object, &mut inner) {
+        if !prepare_draw(&state.device_object, &mut inner) {
             return;
         }
-        if let Some(pipeline) = pipeline {
-            inner.vk.bind_graphics_pipeline(pipeline);
-        }
-        flush_roots(
-            &mut inner,
-            vk::PipelineBindPoint::GRAPHICS,
-            &state.device_object,
-        );
-        bind_vertex_input(&state.device_object, &mut inner);
-        set_dynamic_state(&mut inner);
         inner.vk.draw_indexed(
             indexcountperinstance,
             instancecount,
@@ -1088,8 +1092,9 @@ impl ID3D12GraphicsCommandList {
             Some(Kind::PipelineState(pso)) if pso.is_compute() => pipeline_of(pso),
             _ => return,
         };
-        if let Some(pipeline) = pipeline {
+        if inner.pipeline_dirty && let Some(pipeline) = pipeline {
             inner.vk.bind_compute_pipeline(pipeline);
+            inner.pipeline_dirty = false;
         }
         flush_roots(
             &mut inner,
@@ -1221,38 +1226,116 @@ impl ID3D12GraphicsCommandList {
         let Kind::CommandSignature(signature) = &signature.object.kind else {
             return;
         };
+        // A signature with several arguments would need each one recorded in
+        // turn; only the single-command signatures are translated.
+        let argument = match signature.arguments.as_slice() {
+            [argument] => *argument,
+            arguments => {
+                eprintln!(
+                    "ExecuteIndirect: a {}-argument command signature is not supported; \
+                     the call is ignored",
+                    arguments.len()
+                );
+                return;
+            }
+        };
         let arguments = resource_state(&arguments);
         let Some(buffer) = arguments.buffer() else {
             return;
         };
-        let _ = pcountbuffer;
-        let _ = countbufferoffset;
         let state = list_state(self);
         let mut inner = state.inner();
-        end_rendering(&mut inner);
+        // An indirect draw is a draw: the render targets, pipeline, vertex
+        // input and root parameters must be in place before it is recorded.
+        // An indirect dispatch instead ends any open rendering.
+        if matches!(argument, 0 | 1) {
+            if !prepare_draw(&state.device_object, &mut inner) {
+                return;
+            }
+        } else {
+            end_rendering(&mut inner);
+        }
         transition(
             arguments,
             &mut inner.vk,
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
         );
-        // TODO(port): the count buffer needs drawIndirectCount; a signature
-        // with several arguments needs each recorded in turn.
-        match signature.arguments.as_slice() {
-            [0] => inner.vk.draw_indirect(
-                buffer,
-                argumentbufferoffset,
-                maxcommandcount,
-                signature.byte_stride,
-            ),
-            [1] => inner.vk.draw_indexed_indirect(
-                buffer,
-                argumentbufferoffset,
-                maxcommandcount,
-                signature.byte_stride,
-            ),
-            [2] => inner.vk.dispatch_indirect(buffer, argumentbufferoffset),
-            _ => {
-                // TODO(port): a multi-argument command signature.
+        // The count buffer limits how many commands run; without one,
+        // `maxcommandcount` commands are the limit.
+        let count_resource = pcountbuffer.param();
+        let count = count_resource
+            .as_ref()
+            .map(resource_state)
+            .map(|state| (state, state.buffer()))
+            .and_then(|(state, buffer)| buffer.map(|buffer| (state, buffer)));
+        if let Some((count_state, count_buffer)) = count {
+            transition(
+                count_state,
+                &mut inner.vk,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            match argument {
+                0 => {
+                    // SAFETY: the count buffer and arguments are in the
+                    // indirect-argument state, and the list is recording.
+                    unsafe {
+                        inner.vk.device().raw().cmd_draw_indirect_count(
+                            inner.vk.handle(),
+                            buffer,
+                            argumentbufferoffset,
+                            count_buffer,
+                            countbufferoffset,
+                            maxcommandcount,
+                            signature.byte_stride,
+                        )
+                    };
+                }
+                1 => {
+                    // SAFETY: as above.
+                    unsafe {
+                        inner
+                            .vk
+                            .device()
+                            .raw()
+                            .cmd_draw_indexed_indirect_count(
+                                inner.vk.handle(),
+                                buffer,
+                                argumentbufferoffset,
+                                count_buffer,
+                                countbufferoffset,
+                                maxcommandcount,
+                                signature.byte_stride,
+                            )
+                    };
+                }
+                _ => {
+                    // Vulkan's vkCmdDispatchIndirect has no count variant.
+                    // Read the count on the CPU when the buffer is
+                    // host-visible and issue that many dispatches; otherwise
+                    // the maximum is used.
+                    let limit = dispatch_count(count_state, countbufferoffset)
+                        .unwrap_or(maxcommandcount)
+                        .min(maxcommandcount);
+                    for _ in 0..limit {
+                        inner.vk.dispatch_indirect(buffer, argumentbufferoffset);
+                    }
+                }
+            }
+        } else {
+            match argument {
+                0 => inner.vk.draw_indirect(
+                    buffer,
+                    argumentbufferoffset,
+                    maxcommandcount,
+                    signature.byte_stride,
+                ),
+                1 => inner.vk.draw_indexed_indirect(
+                    buffer,
+                    argumentbufferoffset,
+                    maxcommandcount,
+                    signature.byte_stride,
+                ),
+                _ => inner.vk.dispatch_indirect(buffer, argumentbufferoffset),
             }
         }
     }
@@ -1351,28 +1434,55 @@ fn copy_texture_region(
             let (Some(src_image), Some(dst_image)) = (src_state.image(), dst_state.image()) else {
                 return;
             };
+            // A subresource index names a mip and an array layer; the box
+            // is in that subresource's texel coordinates.
+            let (src_mip, src_layer) = resource::subresource_levels(&src_state.desc, src_index);
+            let (dst_mip, dst_layer) = resource::subresource_levels(&dst_state.desc, dst_index);
+            let (src_width, src_height, src_depth) =
+                resource::subresource_extent(&src_state.desc, src_mip);
+            let (dst_width, dst_height, dst_depth) =
+                resource::subresource_extent(&dst_state.desc, dst_mip);
+            let (src_offset, wanted) = match source_box {
+                Some(region) => (
+                    [region.left, region.top, region.front],
+                    [
+                        region.right.saturating_sub(region.left).max(1),
+                        region.bottom.saturating_sub(region.top).max(1),
+                        region.back.saturating_sub(region.front).max(1),
+                    ],
+                ),
+                None => ([0, 0, 0], [src_width, src_height, src_depth]),
+            };
             let extent = vk::Extent3D {
-                width: src_state.desc.Width as u32,
-                height: src_state.desc.Height.max(1),
-                depth: 1,
+                width: wanted[0]
+                    .min(src_width.saturating_sub(src_offset[0]).max(1))
+                    .min(dst_width.saturating_sub(dst_at[0]).max(1)),
+                height: wanted[1]
+                    .min(src_height.saturating_sub(src_offset[1]).max(1))
+                    .min(dst_height.saturating_sub(dst_at[1]).max(1)),
+                depth: wanted[2]
+                    .min(src_depth.saturating_sub(src_offset[2]).max(1))
+                    .min(dst_depth.saturating_sub(dst_at[2]).max(1)),
             };
             let region = vk::ImageCopy::default()
                 .src_subresource(
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(aspect(src_state.desc.Format))
-                        .mip_level(src_index)
+                        .mip_level(src_mip)
+                        .base_array_layer(src_layer)
                         .layer_count(1),
                 )
                 .dst_subresource(
                     vk::ImageSubresourceLayers::default()
                         .aspect_mask(aspect(dst_state.desc.Format))
-                        .mip_level(dst_index)
+                        .mip_level(dst_mip)
+                        .base_array_layer(dst_layer)
                         .layer_count(1),
                 )
                 .src_offset(vk::Offset3D {
-                    x: source_box.map(|b| b.left).unwrap_or(0) as i32,
-                    y: source_box.map(|b| b.top).unwrap_or(0) as i32,
-                    z: source_box.map(|b| b.front).unwrap_or(0) as i32,
+                    x: src_offset[0] as i32,
+                    y: src_offset[1] as i32,
+                    z: src_offset[2] as i32,
                 })
                 .dst_offset(vk::Offset3D {
                     x: dst_at[0] as i32,
@@ -1402,7 +1512,9 @@ fn copy_texture_region(
                 footprint.Offset,
                 // SAFETY: a subresource index for the destination.
                 unsafe { dst.Anonymous.SubresourceIndex },
+                &dst_state.desc,
                 dst_at,
+                None,
             );
             list.copy_buffer_to_image_raw(
                 src_buffer,
@@ -1425,7 +1537,9 @@ fn copy_texture_region(
                 footprint.Offset,
                 // SAFETY: a subresource index for the source.
                 unsafe { src.Anonymous.SubresourceIndex },
+                &src_state.desc,
                 [0, 0, 0],
+                source_box,
             );
             list.copy_image_to_buffer_raw(
                 src_image,
@@ -1460,32 +1574,67 @@ fn copy_texture_region(
 }
 
 /// One buffer-to-image copy region from a D3D12 footprint.
+///
+/// `subresource` names the texture side; `box_` is the source box of an
+/// image-to-buffer copy (the buffer side starts at the footprint).
 fn footprint_region(
     footprint: crate::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT,
     offset: u64,
     subresource: u32,
+    desc: &crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     at: [u32; 3],
+    box_: Option<D3D12_BOX>,
 ) -> vk::BufferImageCopy {
+    let (mip, layer) = resource::subresource_levels(desc, subresource);
+    let (mip_width, mip_height, mip_depth) = resource::subresource_extent(desc, mip);
+    let (start, extent) = match box_ {
+        Some(region) => (
+            [region.left, region.top, region.front],
+            vk::Extent3D {
+                width: region
+                    .right
+                    .saturating_sub(region.left)
+                    .max(1)
+                    .min(mip_width.saturating_sub(region.left).max(1)),
+                height: region
+                    .bottom
+                    .saturating_sub(region.top)
+                    .max(1)
+                    .min(mip_height.saturating_sub(region.top).max(1)),
+                depth: region
+                    .back
+                    .saturating_sub(region.front)
+                    .max(1)
+                    .min(mip_depth.saturating_sub(region.front).max(1)),
+            },
+        ),
+        None => (
+            at,
+            vk::Extent3D {
+                width: footprint.Width,
+                height: footprint.Height,
+                depth: footprint.Depth.max(1),
+            },
+        ),
+    };
+    let texel = footprint_texel(footprint.Format).max(1);
     vk::BufferImageCopy::default()
         .buffer_offset(offset)
-        .buffer_row_length(footprint.RowPitch / footprint_texel(footprint.Format))
-        .buffer_image_height(footprint.Height)
+        .buffer_row_length((footprint.RowPitch / texel).max(extent.width))
+        .buffer_image_height(extent.height)
         .image_subresource(
             vk::ImageSubresourceLayers::default()
                 .aspect_mask(aspect(footprint.Format))
-                .mip_level(subresource)
+                .mip_level(mip)
+                .base_array_layer(layer)
                 .layer_count(1),
         )
         .image_offset(vk::Offset3D {
-            x: at[0] as i32,
-            y: at[1] as i32,
-            z: at[2] as i32,
+            x: start[0] as i32,
+            y: start[1] as i32,
+            z: start[2] as i32,
         })
-        .image_extent(vk::Extent3D {
-            width: footprint.Width,
-            height: footprint.Height,
-            depth: footprint.Depth.max(1),
-        })
+        .image_extent(extent)
 }
 
 fn footprint_texel(format: DXGI_FORMAT) -> u32 {
@@ -1572,6 +1721,29 @@ fn view_of_cpu_handle(
     state.image_view(index)
 }
 
+fn prepare_draw(device_object: &Arc<Object>, inner: &mut ListInner) -> bool {
+    let pipeline = match inner.pso.as_ref().map(|pso| &pso.kind) {
+        Some(Kind::PipelineState(pso)) if pso.is_graphics() => pipeline_of(pso),
+        _ => return false,
+    };
+    if !ensure_rendering(device_object, inner) {
+        return false;
+    }
+    if inner.pipeline_dirty && let Some(pipeline) = pipeline {
+        inner.vk.bind_graphics_pipeline(pipeline);
+        inner.pipeline_dirty = false;
+    }
+    flush_roots(inner, vk::PipelineBindPoint::GRAPHICS, device_object);
+    if inner.vertex_input_dirty {
+        bind_vertex_input(device_object, inner);
+    }
+    if inner.dynamic_state_dirty {
+        set_dynamic_state(inner);
+        inner.dynamic_state_dirty = false;
+    }
+    true
+}
+
 /// Records the viewport and scissor the pipeline expects to be dynamic.
 fn set_dynamic_state(inner: &mut ListInner) {
     if let Some(viewport) = inner.viewport {
@@ -1605,9 +1777,6 @@ fn bind_vertex_input(device_object: &Arc<Object>, inner: &mut ListInner) {
     } = inner;
     vb_buffers.clear();
     vb_offsets.clear();
-    // The vertex buffers are kept sorted by slot, so the first is the first
-    // binding.
-    let first = vertex_buffers.first().map(|(slot, _)| *slot).unwrap_or(0);
     for (_, view) in vertex_buffers.iter() {
         match address_buffer(device_object, view.BufferLocation) {
             Some((buffer, offset)) => {
@@ -1617,8 +1786,11 @@ fn bind_vertex_input(device_object: &Arc<Object>, inner: &mut ListInner) {
             None => return,
         }
     }
-    if !vb_buffers.is_empty() {
-        vk.bind_vertex_buffers(first, vb_buffers, vb_offsets);
+    let mut start = 0;
+    for run in vertex_buffers.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+        let end = start + run.len();
+        vk.bind_vertex_buffers(run[0].0, &vb_buffers[start..end], &vb_offsets[start..end]);
+        start = end;
     }
     if let Some(index) = *index_buffer {
         let ty = if index.Format == crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT {
@@ -1626,15 +1798,51 @@ fn bind_vertex_input(device_object: &Arc<Object>, inner: &mut ListInner) {
         } else {
             vk::IndexType::UINT16
         };
-        if let Some((buffer, offset)) = address_buffer(device_object, index.BufferLocation) {
-            vk.bind_index_buffer(buffer, offset, ty);
-        }
+        let Some((buffer, offset)) = address_buffer(device_object, index.BufferLocation) else {
+            return;
+        };
+        vk.bind_index_buffer(buffer, offset, ty);
     }
+    inner.vertex_input_dirty = false;
 }
 
 /// The buffer and offset of a GPU address.
 fn address_buffer(device_object: &Arc<Object>, address: u64) -> Option<(vk::Buffer, u64)> {
     buffer_at(device_object, address).map(|(buffer, offset, _)| (buffer, offset))
+}
+
+/// The Vulkan descriptor type a table entry becomes.
+///
+/// The root range's type decides the class (SRV, UAV, CBV, sampler) and the
+/// view decides whether it is a buffer or an image, which Vulkan spells as
+/// different descriptor types: a buffer SRV/UAV is a storage buffer (the
+/// shader reads it as a `readonly`/`writeable` block), a texture SRV is a
+/// sampled image, a texture UAV a storage image.
+fn table_descriptor_type(
+    range_type: i32,
+    view: &super::d3d12_desc::View,
+) -> Option<vk::DescriptorType> {
+    descriptor_type_for_class(range_type, view.kind(), view.buffer_range().is_some())
+}
+
+/// [`table_descriptor_type`] on the view's class alone (so it is testable
+/// without live resources).
+fn descriptor_type_for_class(
+    range_type: i32,
+    kind: super::d3d12_desc::ViewKind,
+    is_buffer: bool,
+) -> Option<vk::DescriptorType> {
+    use super::d3d12_desc::ViewKind;
+    use vk::DescriptorType as T;
+    match (range_type, kind) {
+        (2, ViewKind::Cbv) => Some(T::UNIFORM_BUFFER),
+        (3, ViewKind::Sampler) => Some(T::SAMPLER),
+        // 0 is SRV, 1 is UAV: both spell a buffer as a storage buffer.
+        (0 | 1, ViewKind::Srv | ViewKind::Uav) if is_buffer => Some(T::STORAGE_BUFFER),
+        (0, ViewKind::Srv) => Some(T::SAMPLED_IMAGE),
+        (1, ViewKind::Uav) => Some(T::STORAGE_IMAGE),
+        _ => None,
+    }
 }
 
 /// Pushes the bound root parameters into the list, only what changed since
@@ -1679,11 +1887,10 @@ fn flush_roots(
     if flushed.params.len() < root.params.len() {
         flushed.params.resize_with(root.params.len(), || None);
     }
-    let heaps_fingerprint = heaps_fingerprint(heaps);
 
     let mut writes = PushWrites::new();
     for (param_index, param) in root.params.iter().enumerate() {
-        match param {
+        match &param.kind {
             super::d3d12_root::RootParam::Constants { .. } => {
                 let Some(Bound::Constants(words)) =
                     params.get(param_index).and_then(|bound| bound.as_ref())
@@ -1771,95 +1978,81 @@ fn flush_roots(
                     continue;
                 };
                 let cache = &mut flushed.params[param_index];
-                if let Some(FlushedParam::Table {
-                    gpu: pushed,
-                    heaps: pushed_heaps,
-                }) = cache
-                    && *pushed == gpu.ptr
-                    && *pushed_heaps == heaps_fingerprint
-                {
+                let Some((heap, base)) = super::d3d12_desc::heap_of_gpu(heaps, *gpu) else {
+                    continue;
+                };
+                let since = match cache {
+                    Some(FlushedParam::Table { gpu: pushed, heap_base, generation })
+                        if *pushed == gpu.ptr && *heap_base == heap.gpu_base => Some(*generation),
+                    _ => None,
+                };
+                if since == Some(heap.generation()) {
                     continue;
                 }
-                let Some((heap_object, base)) = super::d3d12_desc::heap_of_gpu(heaps, *gpu) else {
-                    continue;
-                };
-                let Kind::DescriptorHeap(heap) = &heap_object.kind else {
-                    continue;
-                };
+                let mut slots = heap.lock_slots();
+                let generation = heap.generation();
+                let mut next_offset = 0u32;
                 for (range_index, range) in ranges.iter().enumerate() {
+                    let offset = if range.offset == u32::MAX { next_offset } else { range.offset };
+                    next_offset = offset.saturating_add(range.count);
+                    let base = base.saturating_add(offset);
                     let Some(binding) = root.binding(param_index as u32, range_index as u32) else {
                         continue;
                     };
-                    let count = if range.count == u32::MAX {
-                        heap.capacity().saturating_sub(base)
-                    } else {
-                        range.count.min(heap.capacity().saturating_sub(base))
-                    };
-                    for i in 0..count {
-                        heap.with_view(base + i, |view| {
-                            let Some(view) = view else { return };
-                            match view {
-                                super::d3d12_desc::View::Cbv { location, size } => {
-                                    if let Some((buffer, offset, _)) =
-                                        buffer_at(device_object, *location)
-                                    {
-                                        writes.buffer(
-                                            binding,
-                                            vk::DescriptorType::UNIFORM_BUFFER,
-                                            buffer,
-                                            offset,
-                                            *size as u64,
-                                        );
-                                    }
-                                }
-                                _ => {
-                                    if let Some((buffer, offset, range)) = view.buffer_range() {
-                                        writes.buffer(
-                                            binding,
-                                            vk::DescriptorType::STORAGE_BUFFER,
-                                            buffer,
-                                            offset,
-                                            range,
-                                        );
-                                    } else if let Some(image) = view.image_view() {
-                                        let ty = match view.kind() {
-                                            super::d3d12_desc::ViewKind::Uav => {
-                                                vk::DescriptorType::STORAGE_IMAGE
-                                            }
-                                            _ => vk::DescriptorType::SAMPLED_IMAGE,
-                                        };
-                                        let image_layout =
-                                            if ty == vk::DescriptorType::STORAGE_IMAGE {
-                                                vk::ImageLayout::GENERAL
-                                            } else {
-                                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                                            };
-                                        writes.image(
-                                            binding,
-                                            ty,
-                                            image,
-                                            vk::Sampler::null(),
-                                            image_layout,
-                                        );
-                                    } else if let super::d3d12_desc::View::Sampler { sampler } =
-                                        view
-                                    {
-                                        writes.image(
-                                            binding,
-                                            vk::DescriptorType::SAMPLER,
-                                            vk::ImageView::null(),
-                                            *sampler,
-                                            vk::ImageLayout::UNDEFINED,
-                                        );
-                                    }
+                    slots.visit_table_range(base, range.count, since, generation, |i, view| {
+                        let Some(ty) = table_descriptor_type(range.range_type, view) else {
+                            return;
+                        };
+                        match view {
+                            super::d3d12_desc::View::Cbv { location, size } => {
+                                if let Some((buffer, offset, _)) =
+                                    buffer_at(device_object, *location)
+                                {
+                                    writes.buffer(
+                                        binding,
+                                        vk::DescriptorType::UNIFORM_BUFFER,
+                                        buffer,
+                                        offset,
+                                        *size as u64,
+                                    ).element(i);
                                 }
                             }
-                        });
-                    }
+                            super::d3d12_desc::View::Sampler { sampler } => {
+                                writes.image(
+                                    binding,
+                                    vk::DescriptorType::SAMPLER,
+                                    vk::ImageView::null(),
+                                    *sampler,
+                                    vk::ImageLayout::UNDEFINED,
+                                ).element(i);
+                            }
+                            _ => {
+                                if let Some((buffer, offset, range)) = view.buffer_range() {
+                                    writes.buffer(binding, ty, buffer, offset, range)
+                                        .element(i);
+                                } else if let Some(image) = view.image_view() {
+                                    let image_layout =
+                                        if ty == vk::DescriptorType::STORAGE_IMAGE {
+                                            vk::ImageLayout::GENERAL
+                                        } else {
+                                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                        };
+                                    writes.image(
+                                        binding,
+                                        ty,
+                                        image,
+                                        vk::Sampler::null(),
+                                        image_layout,
+                                    ).element(i);
+                                }
+                            }
+                        }
+                    });
                 }
                 *cache = Some(FlushedParam::Table {
                     gpu: gpu.ptr,
-                    heaps: heaps_fingerprint,
+                    heap_base: heap.gpu_base,
+                    generation,
                 });
             }
         }
@@ -1874,15 +2067,21 @@ fn flush_roots(
     }
 }
 
-/// A value that changes whenever a descriptor in one of `heaps` is written.
-fn heaps_fingerprint(heaps: &[Arc<Object>]) -> u64 {
-    let mut fingerprint = 0u64;
-    for heap in heaps {
-        if let Kind::DescriptorHeap(state) = &heap.kind {
-            fingerprint = fingerprint.rotate_left(17) ^ state.generation();
-        }
+/// The count an indirect-call buffer holds, when its memory is host-visible.
+///
+/// `vkCmdDispatchIndirect` has no counted variant, so a compute signature
+/// with a count buffer is dispatched by reading the count on the CPU (the
+/// buffer is normally in an upload heap for that).
+fn dispatch_count(state: &ResourceState, offset: u64) -> Option<u32> {
+    let pointer = state.host_ptr()?;
+    if offset.checked_add(4)? > state.size() {
+        return None;
     }
-    fingerprint
+    // SAFETY: the host mapping covers the whole resource, and the read is
+    // unaligned because `offset` is the caller's.
+    Some(unsafe {
+        std::ptr::read_unaligned(pointer.as_ptr().add(offset as usize).cast::<u32>())
+    })
 }
 
 /// The buffer, offset and remaining range of a GPU address, found through
@@ -2067,11 +2266,11 @@ impl super::ID3D12Device {
         let pool =
             CommandPool::new(&device, queue).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
         let mut vk = pool.one().map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
-        let vk_handle = vk.handle().as_raw();
         if open {
             vk.begin(false).map_err(|_| Error::from_hresult(E_FAIL))?;
         }
         let inner = ListInner {
+            recording_pool: Arc::new(pool),
             vk,
             allocator: allocator.map(|allocator| allocator.object_arc()),
             pso: pso.map(|pso| pso.object_arc()),
@@ -2089,6 +2288,9 @@ impl super::ID3D12Device {
             index_buffer: None,
             blend_factor: [0.0; 4],
             stencil_ref: 0,
+            pipeline_dirty: true,
+            dynamic_state_dirty: true,
+            vertex_input_dirty: true,
             rendering: false,
             flushed: [FlushedRoot::default(), FlushedRoot::default()],
             vb_buffers: Vec::new(),
@@ -2100,9 +2302,7 @@ impl super::ID3D12Device {
                     device,
                     device_object: self.object_arc(),
                     kind: r#type,
-                    pool,
                     open: AtomicBool::new(open),
-                    vk_handle: AtomicU64::new(vk_handle),
                     inner: Mutex::new(inner),
                 }),
             }),
@@ -2342,5 +2542,70 @@ impl ID3D12GraphicsCommandList {
         inner.compute_params[rootparameterindex as usize] = Some(Bound::Table {
             gpu: basedescriptor,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::d3d12_desc::ViewKind;
+    use super::*;
+
+    /// The range's type picks the descriptor class and the view picks the
+    /// buffer/image spelling: a buffer SRV must not be written into a
+    /// sampled-image binding (the old flush wrote every buffer as a storage
+    /// buffer, whatever the range said).
+    #[test]
+    fn a_table_range_picks_the_descriptor_type_from_its_range_and_view() {
+        use vk::DescriptorType as T;
+        // SRV (0): a texture is sampled, a buffer is a storage buffer.
+        assert_eq!(
+            descriptor_type_for_class(0, ViewKind::Srv, false),
+            Some(T::SAMPLED_IMAGE)
+        );
+        assert_eq!(
+            descriptor_type_for_class(0, ViewKind::Srv, true),
+            Some(T::STORAGE_BUFFER)
+        );
+        // UAV (1): a texture is a storage image, a buffer a storage buffer.
+        assert_eq!(
+            descriptor_type_for_class(1, ViewKind::Uav, false),
+            Some(T::STORAGE_IMAGE)
+        );
+        assert_eq!(
+            descriptor_type_for_class(1, ViewKind::Uav, true),
+            Some(T::STORAGE_BUFFER)
+        );
+        // CBV (2) and sampler (3).
+        assert_eq!(
+            descriptor_type_for_class(2, ViewKind::Cbv, true),
+            Some(T::UNIFORM_BUFFER)
+        );
+        assert_eq!(
+            descriptor_type_for_class(3, ViewKind::Sampler, false),
+            Some(T::SAMPLER)
+        );
+        // A view whose class the range does not describe is not written.
+        assert_eq!(descriptor_type_for_class(3, ViewKind::Srv, false), None);
+        assert_eq!(descriptor_type_for_class(0, ViewKind::Sampler, false), None);
+    }
+
+    /// The subresource index of a 2-mip, 2-layer texture names mip-major
+    /// layers: 0/1 are layer 0's mips, 2/3 are layer 1's.
+    #[test]
+    fn a_subresource_names_a_mip_and_a_layer() {
+        let desc = crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC {
+            Dimension: crate::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 32,
+            DepthOrArraySize: 2,
+            MipLevels: 2,
+            ..Default::default()
+        };
+        assert_eq!(resource::subresource_levels(&desc, 0), (0, 0));
+        assert_eq!(resource::subresource_levels(&desc, 1), (1, 0));
+        assert_eq!(resource::subresource_levels(&desc, 2), (0, 1));
+        assert_eq!(resource::subresource_levels(&desc, 3), (1, 1));
+        assert_eq!(resource::subresource_extent(&desc, 0), (64, 32, 1));
+        assert_eq!(resource::subresource_extent(&desc, 1), (32, 16, 1));
     }
 }

@@ -515,6 +515,7 @@ enum PushInfo {
 }
 
 struct PushEntry {
+    element: u32,
     binding: u32,
     ty: vk::DescriptorType,
     info: PushInfo,
@@ -573,6 +574,7 @@ impl PushWrites {
         layout: vk::ImageLayout,
     ) -> &mut Self {
         self.entries.push(PushEntry {
+            element: 0,
             binding,
             ty,
             info: PushInfo::Image(
@@ -595,6 +597,7 @@ impl PushWrites {
         size: u64,
     ) -> &mut Self {
         self.entries.push(PushEntry {
+            element: 0,
             binding,
             ty,
             info: PushInfo::Buffer(
@@ -607,6 +610,14 @@ impl PushWrites {
         self
     }
 
+    /// Sets the destination array element of the write just appended.
+    pub fn element(&mut self, element: u32) -> &mut Self {
+        if let Some(entry) = self.entries.last_mut() {
+            entry.element = element;
+        }
+        self
+    }
+
     /// The write for one entry.
     fn write_at<'a>(
         &'a self,
@@ -616,6 +627,7 @@ impl PushWrites {
         let write = vk::WriteDescriptorSet::default()
             .dst_set(set)
             .dst_binding(entry.binding)
+            .dst_array_element(entry.element)
             .descriptor_type(entry.ty);
         match &entry.info {
             PushInfo::Image(info) => write.image_info(std::slice::from_ref(info)),

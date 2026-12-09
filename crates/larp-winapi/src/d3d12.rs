@@ -15,8 +15,8 @@ use larp_vk::instance::{Instance, InstanceOptions};
 use larp_vk::sync::TimelineSemaphore;
 
 use crate::Win32::Foundation::{
-    BOOL, FALSE, GetLastError, HANDLE, HRESULT, LUID, SetLastError, TRUE, E_FAIL, ERROR_INVALID_HANDLE,
-    ERROR_NOT_ENOUGH_MEMORY, S_OK,
+    BOOL, E_FAIL, E_OUTOFMEMORY, ERROR_INVALID_HANDLE, ERROR_NOT_ENOUGH_MEMORY, FALSE, GetLastError, HANDLE,
+    HRESULT, LUID, S_OK, SetLastError, TRUE,
 };
 use crate::core::{Error, GUID, Interface, Result};
 
@@ -39,8 +39,6 @@ pub use crate::d3d_types::{
 pub fn make_marker<T: ObjectInterface>() -> Result<T> {
     T::from_object(Arc::new(Object { kind: Kind::Other }))
 }
-
-
 
 /// A command queue description.
 #[repr(C)]
@@ -80,6 +78,11 @@ pub(crate) struct DeviceState {
     pub(crate) descriptor_heaps: Mutex<Vec<Weak<Object>>>,
     /// Every resource made on the device, for resolving GPU addresses.
     pub(crate) resources: Mutex<Vec<Weak<Object>>>,
+    /// The first submission failure this device saw, as `GetDeviceRemovedReason`
+    /// reports it.
+    pub(crate) submit_error: Mutex<Option<HRESULT>>,
+    /// Whether that failure was logged (once, not per submission).
+    submit_error_logged: std::sync::atomic::AtomicBool,
 }
 
 impl DeviceState {
@@ -89,6 +92,41 @@ impl DeviceState {
 
     pub(crate) fn resources(&self) -> &Mutex<Vec<Weak<Object>>> {
         &self.resources
+    }
+
+    /// Remembers the first submission failure, logging it once.
+    pub(crate) fn note_submit_failure(&self, code: HRESULT) {
+        let mut slot = self
+            .submit_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(code);
+            if !self
+                .submit_error_logged
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                eprintln!("D3D12 queue submission failed: HRESULT {:#010x}", code.0);
+            }
+        }
+    }
+
+    /// The first submission failure, if there was one.
+    pub(crate) fn submit_error(&self) -> Option<HRESULT> {
+        *self
+            .submit_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// The D3D12 `HRESULT` a Vulkan submission failure is surfaced as.
+pub(crate) fn submit_error_hresult(error: ash::vk::Result) -> HRESULT {
+    use ash::vk::Result as R;
+    match error {
+        R::ERROR_DEVICE_LOST => HRESULT(0x887A_0005u32 as i32),
+        R::ERROR_OUT_OF_DEVICE_MEMORY | R::ERROR_OUT_OF_HOST_MEMORY => E_OUTOFMEMORY,
+        _ => E_FAIL,
     }
 }
 
@@ -210,7 +248,6 @@ macro_rules! object_interface {
         impl crate::core::CanInto<$name> for $name {}
     };
 }
-
 
 /// Interfaces that exist by name for the host layer to hold, but whose
 /// methods are not implemented yet. Casting between markers succeeds;
@@ -341,10 +378,18 @@ impl ID3D12Device {
     /// already compiled. A blob the driver refuses costs only itself, not
     /// the device.
     pub fn new() -> Result<Self> {
-        let instance = Instance::new(&InstanceOptions::from_env())
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
+        Self::new_with_adapter(None)
+    }
+
+    /// Makes a device on the Vulkan physical device at `adapter` (its index
+    /// in the DXGI factory's adapter list), or on the best device when no
+    /// adapter was asked for.
+    pub fn new_with_adapter(adapter: Option<u32>) -> Result<Self> {
+        let instance =
+            Instance::new(&InstanceOptions::from_env()).map_err(|_| Error::from_hresult(E_FAIL))?;
         let options = DeviceOptions {
             prefer_nvidia: true,
+            adapter_index: adapter,
             pipeline_cache: d3d12_pso::d3d12_cache::load_pipeline_cache(&instance),
             ..Default::default()
         };
@@ -354,6 +399,7 @@ impl ID3D12Device {
                 &instance,
                 &DeviceOptions {
                     prefer_nvidia: true,
+                    adapter_index: adapter,
                     ..Default::default()
                 },
             )
@@ -366,6 +412,8 @@ impl ID3D12Device {
                     device,
                     descriptor_heaps: Mutex::new(Vec::new()),
                     resources: Mutex::new(Vec::new()),
+                    submit_error: Mutex::new(None),
+                    submit_error_logged: std::sync::atomic::AtomicBool::new(false),
                 }),
             }),
         })
@@ -380,6 +428,8 @@ impl ID3D12Device {
                     device,
                     descriptor_heaps: Mutex::new(Vec::new()),
                     resources: Mutex::new(Vec::new()),
+                    submit_error: Mutex::new(None),
+                    submit_error_logged: std::sync::atomic::AtomicBool::new(false),
                 }),
             }),
         }
@@ -410,7 +460,7 @@ impl ID3D12Device {
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let queue = ID3D12CommandQueue {
             object: Arc::new(Object {
-                kind: Kind::Queue(d3d12_submit::QueueState::new(device, desc.Type)?),
+                kind: Kind::Queue(d3d12_submit::QueueState::new(device, desc.Type, self.object_arc())?),
             }),
         };
         T::try_from_object(queue.as_raw().cast())
@@ -450,9 +500,19 @@ impl ID3D12Device {
         }
     }
 
-    /// Whether the device was removed (never, for now).
+    /// The first submission failure observed on this device.
+    ///
+    /// A failed `ExecuteCommandLists` records its `HRESULT` here (and this
+    /// is what `GetDeviceRemovedReason` reports); a Vulkan-level submission
+    /// failure that never reached a D3D12 call is mapped the same way.
     pub fn GetDeviceRemovedReason(&self) -> crate::core::Result<()> {
-        crate::core::hresult(S_OK)
+        if let Some(code) = self.device_state().submit_error() {
+            return Err(Error::from_hresult(code));
+        }
+        match self.vulkan().and_then(|device| device.submit_failure()) {
+            Some(error) => Err(Error::from_hresult(submit_error_hresult(error))),
+            None => Ok(()),
+        }
     }
 
     /// The descriptor increment size for a heap type.
@@ -485,7 +545,10 @@ impl ID3D12Fence {
     /// for tests and immediate work).
     pub fn Signal(&self, value: u64) -> crate::core::Result<()> {
         match &self.object.kind {
-            Kind::Fence(state) => state.timeline.signal(value).map_err(|_| Error::from_hresult(E_FAIL)),
+            Kind::Fence(state) => state
+                .timeline
+                .signal(value)
+                .map_err(|_| Error::from_hresult(E_FAIL)),
             _ => Err(Error::from_hresult(E_FAIL)),
         }
     }
@@ -529,7 +592,6 @@ impl ID3D12Fence {
 pub fn last_error_result() -> (BOOL, u32) {
     (FALSE, GetLastError())
 }
-
 
 marker_interface!(
     IUnknown,
@@ -621,26 +683,25 @@ impl crate::core::CanInto<crate::core::IUnknown> for ID3D12RootSignature {}
 impl crate::core::CanInto<crate::core::IUnknown> for ID3D12PipelineState {}
 impl crate::core::CanInto<crate::core::IUnknown> for ID3DBlob {}
 
-
 // The Vulkan-backed implementations, one module per D3D12 object family.
+#[path = "d3d12_desc.rs"]
+pub(crate) mod d3d12_desc;
 #[path = "d3d12_barrier.rs"]
 pub(crate) mod d3d12_barrier;
 #[path = "d3d12_caps.rs"]
 pub(crate) mod d3d12_caps;
 #[path = "d3d12_format.rs"]
 pub(crate) mod d3d12_format;
-#[path = "d3d12_resource.rs"]
-pub(crate) mod d3d12_resource;
 #[path = "d3d12_heap.rs"]
 pub(crate) mod d3d12_heap;
-#[path = "d3d12_desc.rs"]
-pub(crate) mod d3d12_desc;
-#[path = "d3d12_root.rs"]
-pub(crate) mod d3d12_root;
-#[path = "d3d12_pso.rs"]
-pub(crate) mod d3d12_pso;
 #[path = "d3d12_list.rs"]
 pub(crate) mod d3d12_list;
+#[path = "d3d12_pso.rs"]
+pub(crate) mod d3d12_pso;
+#[path = "d3d12_resource.rs"]
+pub(crate) mod d3d12_resource;
+#[path = "d3d12_root.rs"]
+pub(crate) mod d3d12_root;
 #[path = "d3d12_submit.rs"]
 pub(crate) mod d3d12_submit;
 
@@ -667,11 +728,17 @@ where
     P0: crate::core::Param<crate::core::IUnknown>,
     T: crate::core::FromObject,
 {
-    let _ = (padapter, minimumfeaturelevel);
+    let _ = minimumfeaturelevel;
     if result__.is_null() {
         return Err(Error::from_hresult(crate::Win32::Foundation::E_INVALIDARG));
     }
-    let device = ID3D12Device::new()?;
+    // The adapter the caller chose decides which Vulkan physical device the
+    // device runs on; without one the best device is picked.
+    let adapter_index = padapter
+        .param()
+        .and_then(|unknown| unknown.cast::<IDXGIAdapter1>().ok())
+        .and_then(|adapter| crate::dxgi::adapter_physical_index(&adapter));
+    let device = ID3D12Device::new_with_adapter(adapter_index)?;
     let made = <T as crate::core::FromObject>::try_from_object(device.object_ptr().cast())?;
     // SAFETY: the caller's out pointer (checked above).
     unsafe { *result__ = Some(made) };

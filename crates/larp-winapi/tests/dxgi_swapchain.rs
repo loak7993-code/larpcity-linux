@@ -431,3 +431,164 @@ fn the_default_device_presents_to_a_window() {
     unsafe { DestroyWindow(hwnd) };
 }
 
+
+/// Copies the current back buffer into a fresh readback buffer and returns
+/// its first four bytes: what the D3D12 side still sees in `GetBuffer`.
+fn read_back_buffer(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    fence: &ID3D12Fence,
+    swapchain: &IDXGISwapChain3,
+    index: u32,
+    fence_value: u64,
+) -> [u8; 4] {
+    let back: ID3D12Resource = unsafe { swapchain.GetBuffer(index) }.expect("back buffer");
+    let desc = back.GetDesc();
+    let (width, height) = (desc.Width as u32, desc.Height.max(1));
+    let pitch = (width * 4).div_ceil(256) * 256;
+    let readback = committed(
+        device,
+        D3D12_HEAP_TYPE_READBACK,
+        buffer_desc(pitch as u64 * height as u64),
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let (allocator, list) = allocator_and_list(device);
+    unsafe {
+        list.ResourceBarrier(&[transition(
+            &back,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        let mut destination = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(readback.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: desc.Format,
+                        Width: width,
+                        Height: height,
+                        Depth: 1,
+                        RowPitch: pitch,
+                    },
+                },
+            },
+        };
+        let mut source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(back.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+        ManuallyDrop::drop(&mut source.pResource);
+        ManuallyDrop::drop(&mut destination.pResource);
+        list.Close().expect("Close");
+    }
+    let command_list: ID3D12CommandList = list.cast().expect("command list");
+    unsafe { queue.ExecuteCommandLists(&[Some(command_list)]) };
+    wait_for(queue, fence, fence_value);
+    map_read(&readback, 4).try_into().expect("four bytes")
+}
+
+#[test]
+fn a_presented_back_buffer_still_holds_the_frame_after_present() {
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("larp-swapchain-present"),
+            w!("larp swap chain present readback"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            320,
+            240,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .expect("window");
+    let extensions = instance_extensions(hwnd);
+    if extensions.is_empty() {
+        eprintln!("skipping: no X display");
+        return;
+    }
+    let mut options = InstanceOptions::from_env();
+    for extension in extensions {
+        options = options.extension(extension);
+    }
+    let Ok(instance) = Instance::new(&options) else {
+        eprintln!("skipping: no Vulkan instance");
+        return;
+    };
+    let Some(surface) = create_surface(hwnd, &instance) else {
+        eprintln!("skipping: no Vulkan surface");
+        return;
+    };
+    let device = match Device::new(
+        &instance,
+        &DeviceOptions {
+            prefer_nvidia: true,
+            surface: Some(surface.handle()),
+            ..Default::default()
+        },
+    ) {
+        Ok(device) => device,
+        Err(error) => {
+            eprintln!("skipping: no Vulkan device ({error})");
+            return;
+        }
+    };
+    drop(surface);
+    let device = ID3D12Device::from_vulkan(device);
+    let queue: ID3D12CommandQueue = device
+        .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+        .expect("queue");
+    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+    let factory: IDXGIFactory2 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .expect("factory");
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: 320,
+        Height: 240,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        ..Default::default()
+    };
+    let swapchain: IDXGISwapChain1 = unsafe {
+        factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+    }
+    .expect("swap chain");
+    let swapchain: IDXGISwapChain3 = swapchain.cast().expect("swap chain 3");
+
+    // The drawn frame, read before Present...
+    let color = [0.25f32, 0.75, 0.5, 1.0];
+    let index = unsafe { swapchain.GetCurrentBackBufferIndex() };
+    let back: ID3D12Resource = unsafe { swapchain.GetBuffer(index) }.expect("back buffer");
+    let format = back.GetDesc().Format;
+    drop(back);
+    let before = frame(&device, &queue, &fence, &swapchain, 1, color);
+    let expected = expected_pixel(format, color);
+    for (got, want) in before.iter().zip(expected) {
+        assert!(got.abs_diff(want) <= 1, "pixel before Present {before:?}");
+    }
+    // ...and the same content after Present. The acquire happened inside
+    // Present, after the drawing list ran, so if the ordering is wrong this
+    // readback is a different (often blank) image.
+    let after = read_back_buffer(&device, &queue, &fence, &swapchain, index, 2);
+    for (got, want) in after.iter().zip(expected) {
+        assert!(
+            got.abs_diff(want) <= 1,
+            "the presented frame is gone after Present: {after:?}, wanted about {expected:?}"
+        );
+    }
+    unsafe { DestroyWindow(hwnd) };
+}
