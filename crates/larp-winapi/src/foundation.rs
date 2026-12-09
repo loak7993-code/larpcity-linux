@@ -208,8 +208,9 @@ impl Event {
     /// Waits up to `timeout_ms` (`u32::MAX` forever). Returns whether the
     /// event was signalled; an automatic-reset event is lowered by the wait.
     pub fn wait(&self, timeout_ms: u32) -> bool {
-        let deadline = (timeout_ms != u32::MAX)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64));
+        let deadline = (timeout_ms != u32::MAX).then(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64)
+        });
         let mut signaled = self.signaled.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if *signaled {
@@ -247,6 +248,9 @@ impl Event {
 /// What a handle points at.
 pub(crate) enum Object {
     Event(Arc<Event>),
+    /// A thread (`kernel32!CreateThread`): waiting on it waits for its exit.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Thread(Arc<crate::threading::thread_table::ThreadObject>),
 }
 
 /// The process handle table.
@@ -275,16 +279,23 @@ pub(crate) fn event(handle: HANDLE) -> Option<Arc<Event>> {
     let objects = objects().lock().unwrap_or_else(|e| e.into_inner());
     match objects.get(&(handle as usize)) {
         Some(Object::Event(event)) => Some(event.clone()),
-        None => None,
+        _ => None,
+    }
+}
+
+/// Looks a thread up by handle.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn thread(handle: HANDLE) -> Option<Arc<crate::threading::thread_table::ThreadObject>> {
+    let objects = objects().lock().unwrap_or_else(|e| e.into_inner());
+    match objects.get(&(handle as usize)) {
+        Some(Object::Thread(thread)) => Some(thread.clone()),
+        _ => None,
     }
 }
 
 /// How many handles are open (tests use it to see leaks).
 pub fn handle_table_len() -> usize {
-    objects()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .len()
+    objects().lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// Closes a handle.

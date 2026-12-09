@@ -404,6 +404,7 @@ dependencies = [
  "ash",
  "larp-shader",
  "larp-vk",
+ "larp-win64",
  "larp-window",
  "windows",
  "windows-sys",

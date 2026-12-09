@@ -2562,4 +2562,37 @@ pub fn export(name: &str) -> Option<usize> {
         "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z" => fiopen_narrow,
         "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z" => fiopen_wide,
     })
+    .or_else(|| thread_export(name))
+}
+
+/// `kernel32` threads, from [`crate::threading::sys_kernel32_thread`]: the
+/// runtime larp-hle's title `CreateThread` lands on.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn thread_export(name: &str) -> Option<usize> {
+    use crate::threading::sys_kernel32_thread as thread;
+    match name {
+        "CreateThread" => Some(thread::CreateThread as *const () as usize),
+        "ResumeThread" => Some(thread::ResumeThread as *const () as usize),
+        "SuspendThread" => Some(thread::SuspendThread as *const () as usize),
+        "ExitThread" => Some(thread::ExitThread as *const () as usize),
+        "GetExitCodeThread" => Some(thread::GetExitCodeThread as *const () as usize),
+        "GetCurrentThread" => Some(thread::GetCurrentThread as *const () as usize),
+        "GetCurrentThreadId" => Some(thread::GetCurrentThreadId as *const () as usize),
+        "GetProcessIdOfThread" => Some(thread::GetProcessIdOfThread as *const () as usize),
+        "SetThreadAffinityMask" => Some(thread::SetThreadAffinityMask as *const () as usize),
+        "SetThreadGroupAffinity" => Some(thread::SetThreadGroupAffinity as *const () as usize),
+        "GetThreadPriority" => Some(thread::GetThreadPriority as *const () as usize),
+        "SetThreadPriority" => Some(thread::SetThreadPriority as *const () as usize),
+        "SetThreadDescription" => Some(thread::SetThreadDescription as *const () as usize),
+        "GetThreadDescription" => Some(thread::GetThreadDescription as *const () as usize),
+        "Sleep" => Some(thread::Sleep as *const () as usize),
+        "SwitchToThread" => Some(thread::SwitchToThread as *const () as usize),
+        _ => None,
+    }
+}
+
+/// No thread runtime outside Linux x86-64.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn thread_export(_name: &str) -> Option<usize> {
+    None
 }
