@@ -118,10 +118,15 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
             path: PathBuf::from(prepared.file_name()),
             info: prepared.info.clone(),
         };
-        // The Windows loader assigns static TLS and an index, which
-        // `crate::tls::redirect` rewrites loads for. On Linux there is no TEB
-        // or TLS array yet (see larp-win64's module docs), so that must not
-        // run: title code reading gs:[0x58] would crash.
+        // The main image is what PEB.ImageBaseAddress names (a title DLL is
+        // not).
+        if !loaded.info.is_dll() {
+            larp_win64::teb::set_main_image_base(loaded.base());
+        }
+        // Static TLS and the .pdata exception table of the mapped image.
+        larp_win64::tls::register_image(loaded.base(), &loaded.info)
+            .with_context(|| format!("registering the TLS of {}", prepared.file_name()))?;
+        larp_win64::seh::register_image(loaded.base(), &loaded.info);
         tracing::debug!(
             base = format_args!("{:#x}", loaded.base()),
             preferred = format_args!("{:#x}", loaded.info.image_base),
@@ -481,6 +486,19 @@ impl LoadedImage {
     /// See [`Self::run_tls_callbacks`].
     unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
         let Some(tls) = &self.info.tls else { return };
+        #[cfg(not(windows))]
+        {
+            // The thread's static-TLS block for this image must exist before
+            // its callbacks read gs:[0x58][index] (a DLL attached after the
+            // thread started has none yet).
+            if let Err(error) = larp_win64::tls::attach_for_current_thread(self.base()) {
+                tracing::warn!(
+                    base = format_args!("{:#x}", self.base()),
+                    %error,
+                    "static TLS could not be attached to this thread"
+                );
+            }
+        }
         for &rva in &tls.callback_rvas {
             // SAFETY: the RVA came from the image's own TLS directory.
             let callback: TitleTlsCallback =
@@ -565,6 +583,15 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                // The Windows execution environment of this thread: a TEB
+                // (GS), the process's PEB, static TLS for every mapped image,
+                // and the signal bridge for SEH.
+                #[cfg(not(windows))]
+                let _environment = larp_win64::teb::install_main()
+                    .context("installing the Windows thread environment")?;
+                #[cfg(not(windows))]
+                let _alt_stack = larp_win64::seh::install_for_thread()
+                    .context("installing the exception bridge")?;
                 on_start();
                 #[cfg(all(feature = "diagnostics", windows))]
                 crate::tls_watch::arm_this_thread();
@@ -599,6 +626,8 @@ impl LoadedImage {
         #[cfg(not(windows))]
         // SAFETY: guaranteed by the caller.
         unsafe {
+            larp_win64::tls::unregister_image(self.base());
+            larp_win64::seh::unregister_image(self.base());
             larp_win64::unmap(self.base())
         };
     }

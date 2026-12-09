@@ -15,29 +15,28 @@
 //!   declare title-facing exports as `extern "win64"` functions forwarding
 //!   to Rust implementations, plus the ABI types of entry points, `DllMain`
 //!   and TLS callbacks.
+//! * [`mod@teb`] is the Windows thread/process environment on Linux: a TEB
+//!   per thread (installed as the GS base), the process's PEB, and the
+//!   client id, stack bounds and TLS slots title code reads.
+//! * [`mod@tls`] is static TLS: an index and a per-thread block for every
+//!   mapped image with a TLS directory, with the image's TLS callbacks run on
+//!   thread attach/detach.
+//! * [`mod@seh`] is exception handling: the Windows x64 `CONTEXT` and
+//!   `EXCEPTION_RECORD`, `.pdata`/`UNWIND_INFO` virtual unwinding, and a
+//!   signal bridge that turns `SIGSEGV`/`SIGBUS`/`SIGILL`/`SIGFPE` into
+//!   Windows exceptions dispatched to vectored handlers and the unhandled
+//!   filter.
 //!
 //! # What still stands between this and running title code
 //!
-//! The mapping and the ABI are the foundation; a title also needs:
+//! The mapping, ABI and execution environment are the foundation; a title
+//! also needs:
 //!
-//! * **TEB/GS setup.** Title code reads `gs:[0x58]`
-//!   (`TEB.ThreadLocalStoragePointer`) and `gs:[0x60]`
-//!   (`TEB.ProcessEnvironmentBlock`), and often `gs:[0x30]` (`TEB.Self`).
-//!   On Linux the GS base is per-thread (`arch_prctl(ARCH_SET_GS)`), so a
-//!   TEB, a PEB and the TLS array must be allocated per thread and the GS
-//!   base pointed at them. The mapper does not allocate static TLS or run
-//!   TLS callbacks.
-//! * **SEH unwinding.** The `.pdata` exception directory holds
-//!   `RUNTIME_FUNCTION` tables that the Windows unwinder walks; on Linux the
-//!   equivalent is Rust/LLVM unwinding over signals, which needs a bridge
-//!   that understands the title's unwind info.
-//! * **Stack argument passing for HLE functions.** Four arguments (the
-//!   register ones) are handled by `extern "win64"`; a function with more
-//!   arguments, floats or an aggregate return must be declared with its
-//!   real prototype (`win64_export!`) so rustc lays out the stack and
-//!   registers as Windows does.
-//! * **TLS callbacks.** The image's TLS directory names callbacks that must
-//!   run at attach/detach, with a working static-TLS block behind them.
+//! * **Thread notices for title-created threads.** Threads the title creates
+//!   itself run title code without a TEB unless their entry point installs
+//!   one with [`teb::install_thread`] (and then their TLS callbacks get
+//!   `DLL_THREAD_ATTACH`/`DLL_THREAD_DETACH`). The Win32 `CreateThread` path
+//!   in the runtime is the place to do that.
 //! * **The HLE export table.** `larp-hle`'s implementations must be turned
 //!   into named exports (through the macros here) and registered in the
 //!   module registry, so the title's imports bind to them.
@@ -46,6 +45,13 @@
 //! `extern "win64"`, which rustc accepts on that architecture alone.
 
 pub mod abi;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod seh;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod teb;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod tls;
 
 #[cfg(unix)]
 mod mapping;

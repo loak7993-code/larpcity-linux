@@ -24,6 +24,12 @@
 //! On Windows the source says `windows_sys` and gets the real Win32. On Linux
 //! it gets `larp-winsys`, which provides the same paths over POSIX. The alias
 //! keeps every call site unchanged.
+//!
+//! On Linux the native path also supplies the Windows execution environment
+//! the Windows loader would: each mapped image registers its static TLS and
+//! `.pdata`, the title thread installs a TEB (GS base) and the process's PEB
+//! before title code runs, and faults are bridged to the Win32 exception
+//! shape (see `larp-win64`).
 
 #[cfg(windows)]
 extern crate windows_sys;
