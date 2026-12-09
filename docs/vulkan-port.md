@@ -166,14 +166,22 @@ tested.
 - [x] **7a. Native PE mapping and the Win64 ABI** (`crates/larp-win64`):
   mmap mapping with relocations, export registry, `extern "win64"`
   thunks; a synthetic PE executes under the win64 convention.
-- [x] **7b. Windows thread environment**: TEB/GS, static TLS, SEH
-  unwinding - in progress (agent).
+- [x] **7b. Windows thread environment**: TEB/PEB with the offsets title
+  code hardcodes (`gs:[0x30]`, `gs:[0x58]`, `gs:[0x60]`), per-thread GS
+  base, static TLS with `DLL_THREAD_ATTACH/DETACH` callbacks, and SEH:
+  `.pdata` lookup, `UNWIND_INFO` unwinding and a signal bridge with
+  vectored handlers and an unhandled filter. Verified by a synthetic-PE
+  fault that is resumed past and returns.
 - [x] **7c. Files**: native `kernel32`/CRT file and path exports behind
   the host-DLL mechanism (UTF-16 paths, case-insensitive open, find
   wildcards, attributes, move/copy).
 - [x] **7d. Input**: evdev keyboard, mouse and gamepad behind the input
   seam, with capture semantics and rumble (13 mapping tests).
-- [ ] **7e. Audio**: native XAudio2 over ALSA - in progress (agent).
+- [x] **7e. Audio**: native XAudio2 2.9 with win64 COM vtables over ALSA
+  (falling back to a null sink), with real refcounting, source/mastering
+  voices, a mixer thread, linear resampling and PCM/float formats.
+  Measured on a real ALSA device: a 1 kHz sine at peak 1.0, RMS 0.707;
+  two voices mixed at their volumes; buffer-completion state.
 - [x] **7f. HLE exports are win64-callable** on Linux: the registry hands
   title code win64 entry points, so title calls land in the HLE with the
   Windows convention.
