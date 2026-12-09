@@ -189,6 +189,51 @@ pub unsafe fn LoadLibraryExW(
     unsafe { LoadLibraryW(lplibfilename) }
 }
 
+/// [`LoadLibraryExW`] with a narrow name.
+///
+/// # Safety
+/// As Win32: `lplibfilename` must be a NUL-terminated string.
+pub unsafe fn LoadLibraryExA(
+    lplibfilename: PCSTR,
+    hfile: HANDLE,
+    dwflags: LOAD_LIBRARY_FLAGS,
+) -> HMODULE {
+    let _ = (hfile, dwflags);
+    unsafe { LoadLibraryA(lplibfilename) }
+}
+
+/// A module's file name, as narrow text (UTF-8 on Linux).
+///
+/// # Safety
+/// As Win32: `lpfilename` must be writable for `nsize` bytes.
+pub unsafe fn GetModuleFileNameA(hmodule: HMODULE, lpfilename: *mut u8, nsize: u32) -> u32 {
+    if lpfilename.is_null() || nsize == 0 {
+        set_last_error(crate::Win32::Foundation::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let Some(path) = module_path(hmodule) else {
+        set_last_error(ERROR_MODULE_NOT_FOUND);
+        return 0;
+    };
+    let bytes = path.as_bytes();
+    let room = nsize as usize;
+    let len = bytes.len().min(room - 1);
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), lpfilename, len);
+        lpfilename.add(len).write(0);
+    }
+    len as u32
+}
+
+/// Thread attach/detach notices for DLLs are a Windows loader feature;
+/// there is nothing to disable here, so this succeeds.
+///
+/// # Safety
+/// As Win32: `hmod` is ignored.
+pub unsafe fn DisableThreadLibraryCalls(_hmod: HMODULE) -> BOOL {
+    TRUE
+}
+
 /// Finds an exported symbol.
 ///
 /// # Safety

@@ -26,7 +26,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::fs::FileExt;
+#[cfg(windows)]
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -155,11 +155,27 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         return from_win32(&error);
     }
     tracing::debug!(path = name, iid = iid_text(iid), "dstorage: file opened");
-    // SAFETY: a handle we just opened and nobody else owns.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let Some(file) = file_from_handle(handle) else {
+        tracing::warn!(path = name, "dstorage: opening files is not supported on this platform");
+        return E_NOTIMPL;
+    };
     let id = store::FileId::of(&name, &file);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
     put(out, file)
+}
+
+/// The file behind a Win32 handle, if this host can make one: on Windows
+/// the handle is a real file handle; on Linux the guest's `CreateFileW` has
+/// no host implementation, so there is none.
+#[cfg(windows)]
+fn file_from_handle(handle: *mut c_void) -> Option<std::fs::File> {
+    // SAFETY: a handle we just opened and nobody else owns.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+#[cfg(not(windows))]
+fn file_from_handle(_handle: *mut c_void) -> Option<std::fs::File> {
+    None
 }
 
 /// `(capacity, name, iid, out)`.
@@ -1327,7 +1343,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match crate::osfile::read_at(file, &mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),

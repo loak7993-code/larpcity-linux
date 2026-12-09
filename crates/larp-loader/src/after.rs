@@ -50,10 +50,14 @@ extern "C" fn leave() -> usize {
     back
 }
 
+#[cfg(windows)]
 unsafe extern "C" {
     fn larp_after_thunk();
 }
 
+/// The thunk is Win64 assembly (COFF/SEH directives in its directives), so it
+/// exists only on Windows; [`call_after`] fails on Linux instead below.
+#[cfg(windows)]
 std::arch::global_asm!(
     "
     .globl larp_after_thunk
@@ -109,6 +113,7 @@ larp_after_thunk:
 /// `target` is a call instruction of mapped title code with the bytes
 /// `old`; the function it names returns to its caller (no jump out past
 /// it, no exception through it); no title code runs yet.
+#[cfg(windows)]
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
@@ -137,4 +142,19 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
         call_site(target, old, stub)
     }
+}
+
+/// Windows-only: the after-call thunk is Win64 assembly. On Linux this
+/// documents the failure and leaves the call site untouched.
+///
+/// # Safety
+/// As the Windows `call_after`: nothing is written on Linux.
+#[cfg(not(windows))]
+pub unsafe fn call_after(
+    target: usize,
+    _old: &[u8; 5],
+    _after: fn(usize, usize),
+    _cookie: usize,
+) -> Result<(), DetourError> {
+    Err(DetourError::OtherCode(target))
 }

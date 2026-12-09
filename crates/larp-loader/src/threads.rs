@@ -5,6 +5,7 @@
 //! runtime), passes each notice on to every attached image: its TLS
 //! callbacks, then a DLL's `DllMain`.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,7 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
 
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
+    #[cfg(windows)]
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
     let image = Arc::new(image.clone());
     let mut images = images();
@@ -158,6 +160,13 @@ fn end_process() {
 /// the system's thread-pool workers, which `TerminateThread` refuses (the
 /// process fails fast) and which run no title code (no title image uses
 /// that pool).
+/// Windows-only: it walks the process's threads with ToolHelp and ends them
+/// with `TerminateThread`. On Linux the detach watchdog's `end_process` is
+/// the fallback, so this does nothing.
+#[cfg(not(windows))]
+fn end_other_threads(_keep: &[u32]) {}
+
+#[cfg(windows)]
 fn end_other_threads(keep: &[u32]) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -233,10 +242,15 @@ pub fn disable_thread_calls(base: usize) -> Option<bool> {
 /// Windows calls every pointer between the CRT's markers `.CRT$XLA` and
 /// `.CRT$XLZ`; `XLAV` sorts ahead of the usual `XLB`, so ours runs before
 /// any other callback linked into the exe.
+///
+/// Windows-only: it is the MSVC CRT's thread-callback mechanism, with the
+/// TEB read through `gs`; on Linux nothing installs it.
+#[cfg(windows)]
 #[used]
 #[unsafe(link_section = ".CRT$XLAV")]
 static ON_THREAD: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = on_thread;
 
+#[cfg(windows)]
 unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void) {
     if reason != DLL_THREAD_ATTACH && reason != DLL_THREAD_DETACH {
         return;
@@ -280,6 +294,7 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
 
 /// Our own image's static TLS block on this thread (Rust's std keeps its
 /// per-thread state there), as copied before title code ran.
+#[cfg(windows)]
 struct OwnTls {
     block: *mut u8,
     saved: Vec<u8>,
@@ -287,6 +302,7 @@ struct OwnTls {
 
 /// The TLS directory the linker emits for our image (the CRT's symbol).
 #[repr(C)]
+#[cfg(windows)]
 struct TlsDirectory {
     start: usize,
     end: usize,
@@ -296,10 +312,12 @@ struct TlsDirectory {
     characteristics: u32,
 }
 
+#[cfg(windows)]
 unsafe extern "C" {
     static _tls_used: TlsDirectory;
 }
 
+#[cfg(windows)]
 impl OwnTls {
     fn save() -> OwnTls {
         let array: *const *mut u8;
@@ -326,6 +344,7 @@ impl OwnTls {
 /// Whether Rust's std started this thread (its start routine is in our
 /// exe): the title's main thread and our runtime's workers, which run
 /// title callbacks.
+#[cfg(windows)]
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
     starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
@@ -333,6 +352,7 @@ fn started_by_rust() -> bool {
 
 /// Whether `thread`'s start routine lies in the module named `module`
 /// (empty: our exe).
+#[cfg(windows)]
 fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,

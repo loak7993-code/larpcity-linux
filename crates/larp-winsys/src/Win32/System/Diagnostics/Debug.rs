@@ -11,6 +11,56 @@ use crate::Win32::Foundation::{
     TRUE, set_last_error,
 };
 
+// The exception shapes the `windows`-shaped face already defines (its
+// CONTEXT is the subset larp reads), so both faces name the same types.
+pub use larp_winapi::Win32::info::debug::{
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_CONTINUE_EXECUTION,
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, EXCEPTION_RECORD,
+    PVECTORED_EXCEPTION_HANDLER, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+};
+
+/// A top-level (unhandled) exception filter.
+pub type LPTOP_LEVEL_EXCEPTION_FILTER =
+    Option<unsafe extern "system" fn(exceptioninfo: *const EXCEPTION_POINTERS) -> i32>;
+
+/// Installs the last-chance filter.
+///
+/// Stub on Linux: faults are signals, not an exception chain, so nothing is
+/// registered; null (no previous filter) is returned.
+///
+/// # Safety
+/// As Win32: the filter must outlive the registration.
+pub unsafe fn SetUnhandledExceptionFilter(
+    _filter: LPTOP_LEVEL_EXCEPTION_FILTER,
+) -> LPTOP_LEVEL_EXCEPTION_FILTER {
+    None
+}
+
+/// Breaks into a debugger, as `int3` would: a trap that a debugger catches
+/// and that otherwise ends the process. On Linux: `raise(SIGTRAP)`.
+///
+/// # Safety
+/// As Win32: always callable.
+pub unsafe fn DebugBreak() {
+    // SAFETY: raises a signal in this process; no memory is touched.
+    unsafe { libc::raise(libc::SIGTRAP) };
+}
+
+/// Whether a debugger is tracing this process. On Linux, read from
+/// `/proc/self/status`'s `TracerPid` (0 when none).
+///
+/// # Safety
+/// As Win32: always callable.
+pub unsafe fn IsDebuggerPresent() -> BOOL {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let traced = status
+        .lines()
+        .find_map(|l| l.strip_prefix("TracerPid:"))
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|pid| pid != 0);
+    traced as BOOL
+}
+
 /// A PE runtime function entry (exception/unwind data).
 #[repr(C)]
 #[derive(Clone, Copy)]

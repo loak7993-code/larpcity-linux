@@ -20,6 +20,15 @@
 //! 5. initialise the title's DLLs, then run TLS callbacks and the entry
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
+//!
+//! On Windows the source says `windows_sys` and gets the real Win32. On Linux
+//! it gets `larp-winsys`, which provides the same paths over POSIX. The alias
+//! keeps every call site unchanged.
+
+#[cfg(windows)]
+extern crate windows_sys;
+#[cfg(not(windows))]
+extern crate larp_winsys as windows_sys;
 
 mod console_insn;
 mod crash;
@@ -36,7 +45,7 @@ mod stacks;
 mod threads;
 mod thunks;
 mod tls;
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", windows))]
 mod tls_watch;
 pub mod vehicle_notch;
 mod windows;
@@ -55,7 +64,7 @@ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;
 pub use thunks::UnimplementedPolicy;
 pub use tls::title_tls_index;
-#[cfg(feature = "diagnostics")]
+#[cfg(all(feature = "diagnostics", windows))]
 pub use tls_watch::{TlsWatchCounts, tls_watch_counts};
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,

@@ -10,6 +10,19 @@
 //!
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+//!
+//! On Windows the source says `windows`/`windows_sys` and gets the real
+//! Win32. On Linux it gets `larp-winapi`/`larp-winsys`, which provide the
+//! same paths over POSIX. The aliases keep every call site unchanged.
+
+#[cfg(windows)]
+extern crate windows;
+#[cfg(not(windows))]
+extern crate larp_winapi as windows;
+#[cfg(windows)]
+extern crate windows_sys;
+#[cfg(not(windows))]
+extern crate larp_winsys as windows_sys;
 
 /// Asserts a struct's size and field offsets against the Xbox console ABI.
 #[cfg(test)]
@@ -30,6 +43,7 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
+mod osfile;
 pub mod mousehook;
 pub mod modules;
 pub mod inputnames;

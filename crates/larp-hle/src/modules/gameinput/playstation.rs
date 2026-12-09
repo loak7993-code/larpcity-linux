@@ -1053,6 +1053,21 @@ pub(super) fn release_report(
 #[cfg(windows)]
 pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
 
+// The HID reader is Windows-only (it opens devices with Win32 HID calls):
+// on Linux no PlayStation pad is seen, so nothing is listed, read or rumbled.
+#[cfg(not(windows))]
+pub(super) fn hid_paths() -> Vec<Vec<u16>> {
+    Vec::new()
+}
+#[cfg(not(windows))]
+pub(super) fn pads_into(_out: &mut Vec<(u64, PadState)>) {}
+#[cfg(not(windows))]
+pub(super) fn rumble(_id: u64, _low: u16, _high: u16) {}
+#[cfg(not(windows))]
+pub(super) fn stop_rumble() -> bool {
+    false
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Off,
@@ -1080,6 +1095,11 @@ fn parse_dualsense_mode(raw: Option<&str>) -> Mode {
 /// `LARP_DUALSENSE`, named before the DualShock 4 was read and kept for
 /// both: 0 reads no PlayStation pad, 1 reads them beside XInput's pads, and
 /// anything else only while XInput lists none.
+#[cfg(not(windows))]
+pub(super) fn mode() -> Mode {
+    Mode::Off
+}
+
 #[cfg(windows)]
 pub(super) fn mode() -> Mode {
     static MODE: std::sync::LazyLock<Mode> = std::sync::LazyLock::new(|| {
@@ -1106,6 +1126,11 @@ pub(crate) fn touchpad_map_enabled() -> bool {
 /// the runner draws PlayStation prompts at the start when it is (unless
 /// `LARP_PROMPTS=xbox`).
 /// None with `LARP_DUALSENSE=0`, which reads no PlayStation pad.
+#[cfg(not(windows))]
+pub(super) fn present() -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub(super) fn present() -> bool {
     mode() != Mode::Off && hid_paths().iter().any(|path| in_path(&String::from_utf16_lossy(path)).is_some())

@@ -121,6 +121,123 @@ pub unsafe fn WaitForMultipleObjects(
     )
 }
 
+/// Ends a process, as Win32. On Linux only the calling process can be
+/// ended: its handle (the pseudo handle or a handle equal to the process
+/// id) exits immediately with `uexitcode` through `_exit`, which runs no
+/// exit handlers, as `TerminateProcess` runs none. Any other handle fails
+/// with [`ERROR_INVALID_HANDLE`](crate::Win32::Foundation::ERROR_INVALID_HANDLE).
+///
+/// # Safety
+/// As Win32: ends a process; the caller must mean it.
+pub unsafe fn TerminateProcess(hprocess: HANDLE, uexitcode: u32) -> BOOL {
+    let current = unsafe { GetCurrentProcess() };
+    if hprocess == current || hprocess as usize == std::process::id() as usize {
+        // SAFETY: ends this process; no Rust destructors run, as Win32
+        // promises none either.
+        unsafe { libc::_exit(uexitcode as i32) };
+    }
+    set_last_error(crate::Win32::Foundation::ERROR_INVALID_HANDLE);
+    FALSE
+}
+
+/// Waits for one object as [`WaitForSingleObject`]. No user-mode APCs are
+/// queued on Linux, so `balertable` changes nothing.
+///
+/// # Safety
+/// As Win32: `hhandle` must be a waitable handle.
+pub unsafe fn WaitForSingleObjectEx(
+    hhandle: HANDLE,
+    dwmilliseconds: u32,
+    _balertable: BOOL,
+) -> WAIT_EVENT {
+    unsafe { WaitForSingleObject(hhandle, dwmilliseconds) }
+}
+
+/// Why a power request was made.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct REASON_CONTEXT {
+    pub Version: u32,
+    pub Flags: POWER_REQUEST_CONTEXT_FLAGS,
+    pub Reason: REASON_CONTEXT_0,
+}
+
+impl Default for REASON_CONTEXT {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union REASON_CONTEXT_0 {
+    pub Detailed: REASON_CONTEXT_0_0,
+    pub SimpleReasonString: PWSTR,
+}
+
+impl Default for REASON_CONTEXT_0 {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct REASON_CONTEXT_0_0 {
+    pub LocalizedReasonModule: crate::Win32::Foundation::HMODULE,
+    pub LocalizedReasonId: u32,
+    pub ReasonStringCount: u32,
+    pub ReasonStrings: *mut PWSTR,
+}
+
+impl Default for REASON_CONTEXT_0_0 {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// `REASON_CONTEXT::Flags` type.
+pub type POWER_REQUEST_CONTEXT_FLAGS = u32;
+/// The reason is [`REASON_CONTEXT_0::SimpleReasonString`].
+pub const POWER_REQUEST_CONTEXT_SIMPLE_STRING: POWER_REQUEST_CONTEXT_FLAGS = 0x1;
+/// The reason is [`REASON_CONTEXT_0::Detailed`].
+pub const POWER_REQUEST_CONTEXT_DETAILED_STRING: POWER_REQUEST_CONTEXT_FLAGS = 0x2;
+
+/// A process information class for [`SetProcessInformation`].
+pub type PROCESS_INFORMATION_CLASS = i32;
+/// Power throttling settings ([`PROCESS_POWER_THROTTLING_STATE`]).
+pub const ProcessPowerThrottling: PROCESS_INFORMATION_CLASS = 4;
+pub const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+pub const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+pub const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+/// The process's power-throttling state.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESS_POWER_THROTTLING_STATE {
+    pub Version: u32,
+    pub ControlMask: u32,
+    pub StateMask: u32,
+}
+
+/// Sets process-wide information.
+///
+/// Stubbed on Linux: power throttling is a Windows scheduler policy; it
+/// reports failure with `ERROR_CALL_NOT_IMPLEMENTED` and changes nothing.
+///
+/// # Safety
+/// As Win32: `processinformation` must point at `processinformationsize`
+/// readable bytes.
+pub unsafe fn SetProcessInformation(
+    _hprocess: HANDLE,
+    _processinformationclass: PROCESS_INFORMATION_CLASS,
+    _processinformation: *const core::ffi::c_void,
+    _processinformationsize: u32,
+) -> BOOL {
+    set_last_error(crate::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED);
+    FALSE
+}
+
 /// The calling process's pseudo handle, `(HANDLE)-1` as on Windows.
 ///
 /// # Safety

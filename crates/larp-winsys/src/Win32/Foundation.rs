@@ -14,6 +14,8 @@ use core::ffi::c_void;
 pub type HANDLE = *mut c_void;
 /// A window handle.
 pub type HWND = *mut c_void;
+/// A menu handle.
+pub type HMENU = HANDLE;
 /// A loaded module handle.
 pub type HMODULE = *mut c_void;
 /// A module instance handle.
@@ -61,6 +63,16 @@ pub const ERROR_CALL_NOT_IMPLEMENTED: WIN32_ERROR = 120;
 pub const ERROR_INVALID_ADDRESS: WIN32_ERROR = 487;
 pub const ERROR_TIMEOUT: WIN32_ERROR = 1460;
 
+/// The value a failed file or mapping call returns.
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+/// A file operation is under way and completes later (overlapped I/O).
+pub const ERROR_IO_PENDING: WIN32_ERROR = 997;
+/// `DuplicateHandle` with the same access as the source.
+pub const DUPLICATE_SAME_ACCESS: DUPLICATE_HANDLE_OPTIONS = 0x2;
+/// A process hit its commit limit.
+pub const ERROR_COMMITMENT_LIMIT: WIN32_ERROR = 1455;
+
 pub const WAIT_OBJECT_0: WAIT_EVENT = 0;
 pub const WAIT_TIMEOUT: WAIT_EVENT = 258;
 pub const WAIT_FAILED: WAIT_EVENT = 0xFFFF_FFFF;
@@ -78,6 +90,14 @@ pub const EXCEPTION_IN_PAGE_ERROR: NTSTATUS = 0xC000_0006_u32 as i32;
 pub struct LUID {
     pub LowPart: u32,
     pub HighPart: i32,
+}
+
+/// A point.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
 }
 
 /// A rectangle.

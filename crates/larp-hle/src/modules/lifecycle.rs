@@ -298,9 +298,15 @@ fn detach_ime(hwnd: HWND) {
     if !enabled || hwnd.is_null() {
         return;
     }
+    #[cfg(windows)]
     #[link(name = "imm32")]
     unsafe extern "system" {
         fn ImmAssociateContextEx(hwnd: HWND, himc: *mut c_void, flags: u32) -> i32;
+    }
+    // Linux has no IME to detach from the window: nothing to do.
+    #[cfg(not(windows))]
+    unsafe fn ImmAssociateContextEx(_hwnd: HWND, _himc: *mut c_void, _flags: u32) -> i32 {
+        1
     }
     // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
     // HIMC with flags=0 detaches the IME only from this window.

@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -58,7 +59,15 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     let path = dir.join(prepared.file_name());
     write_if_changed(&path, &prepared.bytes)?;
 
+    #[cfg(windows)]
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    #[cfg(not(windows))]
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
     // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
     // and no imports, so loading it runs no title code.
     let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
@@ -488,7 +497,7 @@ impl LoadedImage {
             .stack_size(stack)
             .spawn(move || {
                 on_start();
-                #[cfg(feature = "diagnostics")]
+                #[cfg(all(feature = "diagnostics", windows))]
                 crate::tls_watch::arm_this_thread();
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.

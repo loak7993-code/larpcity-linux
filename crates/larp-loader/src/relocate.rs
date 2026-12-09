@@ -73,6 +73,10 @@ pub enum MoveError {
     Reach(u32),
     #[error("the code at title+{0:#x} cannot be made writable")]
     Protect(u32),
+    /// Only the Linux port: title-data moves need Windows' image and
+    /// executable-memory machinery.
+    #[error("moving title data is available only on Windows")]
+    Unsupported,
 }
 
 /// What the image's headers say that the search needs.
@@ -387,6 +391,16 @@ pub unsafe fn move_data(base: usize, moved: &[Moved]) -> Result<Vec<usize>, Move
     }
     tracing::debug!(ranges = moved.len(), references = aimed.len(), block = format_args!("{block:#x}"), bytes = total, "title data: moved");
     Ok(homes)
+}
+
+/// Windows-only: the Linux port keeps the title's arrays where the image
+/// put them (the caller warns and goes on without the extra threads).
+///
+/// # Safety
+/// As the Windows one; nothing is written on Linux.
+#[cfg(not(windows))]
+pub unsafe fn move_data(_base: usize, _moved: &[Moved]) -> Result<Vec<usize>, MoveError> {
+    Err(MoveError::Unsupported)
 }
 
 /// The end of each function of `starts` (offsets in the image), from the

@@ -83,12 +83,20 @@ struct Entry {
 }
 
 /// The calling thread's block of the title's static TLS.
+#[cfg(windows)]
 fn block() -> usize {
     let array: usize;
     // SAFETY: reads the TEB's pointer to the calling thread's TLS array.
     unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
     // SAFETY: the array has a slot for every TLS index of the process.
     unsafe { ((array + TLS_SLOT.load(Ordering::Relaxed)) as *const usize).read() }
+}
+
+/// The title's TLS block is reachable only through the TEB on Linux too, but
+/// no title runs there; the thunk that calls this does not exist.
+#[cfg(not(windows))]
+fn block() -> usize {
+    0
 }
 
 /// Called by the thunk with the flag 0, before the function's first run:
@@ -201,6 +209,11 @@ macro_rules! run {
 // In: r11 = the function's `Entry`; everything else as the function's
 // caller left it. rax and r11 carry nothing between functions in the
 // title's calling convention.
+//
+// The thunk is Win64 assembly that reads the TEB through `gs` and carries
+// COFF/SEH directives, so it exists only on Windows; on Linux
+// [`replay_install`] fails without installing anything.
+#[cfg(windows)]
 std::arch::global_asm!(
     concat!(
         "
@@ -291,6 +304,7 @@ std::arch::global_asm!(
     end = sym end,
 );
 
+#[cfg(windows)]
 unsafe extern "C" {
     fn larp_replay_thunk();
 }
@@ -399,6 +413,7 @@ pub fn replayed() -> usize {
 /// # Safety
 /// Each range is a whole function of mapped title code; no title code runs
 /// yet.
+#[cfg(windows)]
 pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
     // One stub per function: `mov r11, entry; mov rax, thunk; jmp rax`.
     const STUB: usize = 24;
@@ -467,4 +482,18 @@ mod tests {
         assert_eq!(captured, 2);
         assert_eq!(slots, [Some(0), Some(1), Some(2), None]);
     }
+}
+
+/// Windows-only: the replay thunk is Win64 assembly that reads the TEB
+/// through `gs`. On Linux nothing is installed and every function is
+/// reported as failed.
+///
+/// # Safety
+/// As the Windows `replay_install`: nothing is written on Linux.
+#[cfg(not(windows))]
+pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, DetourError)> {
+    functions
+        .iter()
+        .map(|&(target, ..)| (target, DetourError::OtherCode(target)))
+        .collect()
 }

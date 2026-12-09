@@ -12,7 +12,6 @@ larp-core.workspace = true
 larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true
-larp-shader = { workspace = true, features = ["host"] }
 larp-game.workspace = true
 # Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
 larp-gpu.workspace = true
@@ -25,7 +24,15 @@ clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
 tracing.workspace = true
+[target.'cfg(windows)'.dependencies]
+# `host` needs the real Windows backend (larp-shader's `windows` dependency).
+larp-shader = { workspace = true, features = ["host"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
+
+# The raw Win32 surface, implemented natively on Linux (see larp-winsys).
+[target.'cfg(not(windows))'.dependencies]
+larp-shader.workspace = true
+larp-winsys = { path = "../../crates/larp-winsys" }
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

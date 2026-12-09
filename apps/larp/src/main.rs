@@ -2,6 +2,15 @@
 //!
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
+//!
+//! On Windows the source says `windows_sys` and gets the real Win32. On Linux
+//! it gets `larp-winsys`, which provides the same paths over POSIX. The alias
+//! keeps every call site unchanged.
+
+#[cfg(windows)]
+extern crate windows_sys;
+#[cfg(not(windows))]
+extern crate larp_winsys as windows_sys;
 
 mod advisor;
 mod agility;

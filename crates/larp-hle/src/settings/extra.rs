@@ -553,6 +553,7 @@ pub(super) fn asked() -> Option<u32> {
     *ASKED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(windows)]
 #[link(name = "shell32")]
 unsafe extern "system" {
     fn ShellExecuteW(
@@ -563,6 +564,23 @@ unsafe extern "system" {
         dir: *const u16,
         show: i32,
     ) -> isize;
+}
+
+/// Linux has no `ShellExecuteW`: the caller treats a return of 32 or less as
+/// failure and shows the path instead.
+///
+/// TODO(port): open with `xdg-open` behind this name.
+#[cfg(not(windows))]
+unsafe fn ShellExecuteW(
+    _hwnd: *mut std::ffi::c_void,
+    _verb: *const u16,
+    _file: *const u16,
+    _params: *const u16,
+    _directory: *const u16,
+    _show: i32,
+) -> isize {
+    // `SE_ERR_NOASSOC` (31), a failure.
+    31
 }
 
 /// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)

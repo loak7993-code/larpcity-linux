@@ -14,7 +14,6 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::ffi::{CStr, c_char, c_void};
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -110,7 +109,7 @@ pub fn mount_at(letter: char, root: &Path) {
 /// keeps its own).
 fn root_wide(root: &Path) -> Vec<u16> {
     let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
-    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let mut wide: Vec<u16> = crate::osfile::wide_no_nul(root.as_os_str());
     while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
         wide.pop();
     }

@@ -31,7 +31,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
-use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
@@ -67,8 +66,6 @@ const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
 const INDEX_CHUNK_RECORDS: usize = 910;
 
-const FILE_SHARE_READ: u32 = 1;
-const FILE_SHARE_WRITE: u32 = 2;
 
 /// Not opened yet, being read, serving, or failed to open (nothing served
 /// or stored).
@@ -231,7 +228,7 @@ struct Files {
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match crate::osfile::read_at(file, out, at)? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -244,7 +241,7 @@ fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io
 
 fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
     while !bytes.is_empty() {
-        match file.seek_write(bytes, at)? {
+        match crate::osfile::write_at(file, bytes, at)? {
             0 => return Err(std::io::ErrorKind::WriteZero.into()),
             n => {
                 bytes = &bytes[n..];
@@ -259,14 +256,10 @@ fn write_all_at(file: &std::fs::File, mut bytes: &[u8], mut at: u64) -> std::io:
 /// the index.
 fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let open = |name: &str| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            // A second process does not write the same store.
-            .share_mode(FILE_SHARE_READ)
-            .open(dir.join(name))
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        // A second process does not write the same store.
+        crate::osfile::shared(&mut opts, false).open(dir.join(name))
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
     let mut header = [0u8; HEADER as usize];
@@ -497,8 +490,8 @@ impl FileId {
         Some(FileId {
             path_hash: fnv(path.as_bytes()),
             path,
-            size: meta.file_size(),
-            time: meta.last_write_time(),
+            size: crate::osfile::file_size(&meta),
+            time: crate::osfile::last_write_time(&meta),
         })
     }
 }
@@ -586,9 +579,9 @@ impl Reader {
     fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
         let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
         if !matches {
-            self.open = OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            self.open = crate::osfile::shared(&mut opts, true)
                 .open(path)
                 .ok()
                 .map(|file| (path.to_path_buf(), file));

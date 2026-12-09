@@ -1022,6 +1022,7 @@ struct GdiSize {
     cy: i32,
 }
 
+#[cfg(windows)]
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
@@ -1059,6 +1060,88 @@ unsafe extern "system" {
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
     fn GdiFlush() -> i32;
 }
+
+/// The same GDI entry points on Linux, where the F10 menu's picture is not
+/// painted: every call fails the way an unavailable DC does, and
+/// [`Canvas::new`] answers `None` (the menu still works, its picture is
+/// missing).
+///
+/// TODO(port): rasterize the menu with a font stack (FreeType/fontconfig)
+/// behind the same canvas.
+#[cfg(not(windows))]
+mod gdi_absent {
+    use std::ffi::c_void;
+
+    pub(super) unsafe fn CreateCompatibleDC(_hdc: *mut c_void) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub(super) unsafe fn DeleteDC(_hdc: *mut c_void) -> i32 {
+        0
+    }
+    pub(super) unsafe fn CreateDIBSection(
+        _hdc: *mut c_void,
+        _info: *const super::BitmapInfo,
+        _usage: u32,
+        _bits: *mut *mut c_void,
+        _section: *mut c_void,
+        _offset: u32,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub(super) unsafe fn SelectObject(_hdc: *mut c_void, _object: *mut c_void) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub(super) unsafe fn DeleteObject(_object: *mut c_void) -> i32 {
+        0
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn CreateFontW(
+        _height: i32,
+        _width: i32,
+        _escapement: i32,
+        _orientation: i32,
+        _weight: i32,
+        _italic: u32,
+        _underline: u32,
+        _strikeout: u32,
+        _charset: u32,
+        _out_precision: u32,
+        _clip_precision: u32,
+        _quality: u32,
+        _pitch_and_family: u32,
+        _face: *const u16,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub(super) unsafe fn SetBkMode(_hdc: *mut c_void, _mode: i32) -> i32 {
+        0
+    }
+    pub(super) unsafe fn SetTextColor(_hdc: *mut c_void, _color: u32) -> u32 {
+        0
+    }
+    pub(super) unsafe fn TextOutW(
+        _hdc: *mut c_void,
+        _x: i32,
+        _y: i32,
+        _text: *const u16,
+        _count: i32,
+    ) -> i32 {
+        0
+    }
+    pub(super) unsafe fn GetTextExtentPoint32W(
+        _hdc: *mut c_void,
+        _text: *const u16,
+        _count: i32,
+        _size: *mut super::GdiSize,
+    ) -> i32 {
+        0
+    }
+    pub(super) unsafe fn GdiFlush() -> i32 {
+        0
+    }
+}
+#[cfg(not(windows))]
+use gdi_absent::*;
 
 const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;

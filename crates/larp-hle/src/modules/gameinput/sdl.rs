@@ -23,7 +23,6 @@
 //! windows lists.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -153,7 +152,7 @@ impl Api {
                 .unwrap_or_default(),
         };
         let path = folder.join("SDL3.dll");
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let wide: Vec<u16> = crate::osfile::wide_no_nul(path.as_os_str()).into_iter().chain([0]).collect();
         // SAFETY: a terminated path.
         let module = unsafe { LoadLibraryW(wide.as_ptr()) };
         if module.is_null() {

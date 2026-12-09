@@ -31,6 +31,19 @@ fn wants_dark(mode: Mode, apps_use_light_theme: Option<u32>) -> Option<bool> {
 #[cfg(windows)]
 pub(crate) use imp::{apply, apply_for_setting};
 
+// The title bar is a Windows window's: on Linux there is nothing to theme.
+#[cfg(not(windows))]
+pub(crate) use imp_linux::{apply, apply_for_setting};
+
+#[cfg(not(windows))]
+mod imp_linux {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+
+    pub(crate) fn apply(_hwnd: HWND) {}
+
+    pub(crate) fn apply_for_setting(_hwnd: HWND, _lparam: LPARAM) {}
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;

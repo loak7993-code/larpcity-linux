@@ -20,6 +20,7 @@ blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 # File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
+[target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
@@ -55,6 +56,11 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input_XboxController",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The Windows surface, implemented natively on Linux (see larp-winapi).
+[target.'cfg(not(windows))'.dependencies]
+larp-winapi = { path = "../larp-winapi" }
+larp-winsys = { path = "../larp-winsys" }
 
 [features]
 # Debugging switches (scripted keys and the like).

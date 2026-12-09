@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
+#[cfg(windows)]
 use larp_shader::emit::host::{self, Host};
 use larp_shader::emit::{self, validator::Validator};
 use larp_shader::structure::{self, Atom, LaneExit};
@@ -164,6 +165,9 @@ impl Tally {
 /// The optional checks after emission, one set per thread.
 struct Checks {
     validator: Option<Validator>,
+    /// The host pipeline check needs larp-shader's `host` backend, which is
+    /// only built on Windows (it calls the real D3D12 validator/compiler).
+    #[cfg(windows)]
     host: Option<(Host, emit::HostShader)>,
 }
 
@@ -192,7 +196,10 @@ pub fn run(
         );
     }
     if pipelines {
+        #[cfg(windows)]
         Host::new().map_err(anyhow::Error::msg)?;
+        #[cfg(not(windows))]
+        println!("pipelines    unavailable on this platform (the host shader backend is Windows-only)");
     }
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -227,6 +234,7 @@ pub fn run(
                             validator: validate
                                 .then(|| Validator::load(dll.as_deref()).ok())
                                 .flatten(),
+                            #[cfg(windows)]
                             host: pipelines
                                 .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
@@ -587,6 +595,7 @@ fn check(
             &shader.dxil,
         );
     }
+    #[cfg(windows)]
     if let Some((h, stub_ps)) = &checks.host {
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),

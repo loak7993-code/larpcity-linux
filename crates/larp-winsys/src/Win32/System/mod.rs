@@ -5,6 +5,7 @@ pub mod Diagnostics;
 pub mod LibraryLoader;
 pub mod Memory;
 pub mod Performance;
+pub mod Power;
 pub mod ProcessStatus;
 pub mod Registry;
 pub mod SystemInformation;

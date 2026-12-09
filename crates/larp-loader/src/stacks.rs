@@ -2,29 +2,39 @@
 //! each thread's unwound stack as `module+rva` that many seconds after
 //! [`dump_stacks_on_schedule`], to find what a title waits on.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 
+#[cfg(windows)]
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
     SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
+#[cfg(windows)]
 use crate::crash::{MAX_FRAMES, locate, unwind_copy};
 
 /// The most of a stack copied for a walk ([`frames_of`]), and the zeros after.
+#[cfg(windows)]
 const COPY_BYTES: usize = 512 << 10;
+#[cfg(windows)]
 const COPY_SLACK: usize = 64 << 10;
 
+#[cfg(windows)]
 thread_local! {
     /// A walking thread's copy of the stack it walks, made before any suspend.
     static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
@@ -72,6 +82,7 @@ fn parse_times(list: &str) -> Vec<std::time::Duration> {
 }
 
 /// `THREAD_BASIC_INFORMATION` (ntddk).
+#[cfg(windows)]
 #[repr(C)]
 struct BasicInfo {
     exit_status: i32,
@@ -84,11 +95,13 @@ struct BasicInfo {
 
 /// `GetThreadContext` wants a 16-byte aligned context.
 #[repr(C, align(16))]
+#[cfg(windows)]
 struct Aligned(CONTEXT);
 
 /// Prints every other thread's stack to stderr. Each thread is suspended
 /// only while its context is read and unwound into a buffer allocated
 /// beforehand (it may hold the heap lock).
+#[cfg(windows)]
 pub fn dump_stacks() {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
@@ -144,6 +157,14 @@ pub fn dump_stacks() {
 }
 
 /// The thread's frames and its current and base scheduling priority (0-31).
+/// Windows-only: walking other threads needs their TEBs, CONTEXTs and
+/// suspend/resume. On Linux nothing is printed.
+#[cfg(not(windows))]
+pub fn dump_stacks() {
+    eprintln!("larp: stack dumps are available only on Windows");
+}
+
+#[cfg(windows)]
 fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     let mut frames = Vec::with_capacity(MAX_FRAMES);
     // The copy's buffer is made now, before the suspend below (a suspended
@@ -216,6 +237,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     (frames, (info.priority, info.base_priority))
 }
 
+#[cfg(windows)]
 fn start_of(thread: HANDLE) -> usize {
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
@@ -231,6 +253,7 @@ fn start_of(thread: HANDLE) -> usize {
     start
 }
 
+#[cfg(windows)]
 fn name_of(thread: HANDLE) -> String {
     let mut name = std::ptr::null_mut();
     // SAFETY: the system allocates the string; we free it with LocalFree.

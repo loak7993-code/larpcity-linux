@@ -16,6 +16,7 @@ tracing.workspace = true
 larp-tracy.workspace = true
 blake3.workspace = true
 iced-x86.workspace = true
+[target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
@@ -27,6 +28,10 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+
+# The raw Win32 surface, implemented natively on Linux (see larp-winsys).
+[target.'cfg(not(windows))'.dependencies]
+larp-winsys = { path = "../larp-winsys" }
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).

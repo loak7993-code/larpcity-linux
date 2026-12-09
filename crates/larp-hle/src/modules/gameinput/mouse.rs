@@ -2541,6 +2541,18 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// Windows-only: raw input, capture and cursor hiding are Win32 window
+/// messages. On Linux nothing is handled.
+#[cfg(not(windows))]
+pub fn handle_window_message(
+    _hwnd: windows_sys::Win32::Foundation::HWND,
+    _message: u32,
+    _wparam: usize,
+    _lparam: isize,
+) -> bool {
+    false
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,

@@ -169,9 +169,17 @@ pub fn run(
             }
             
             if let Some(b) = build {
+                // The prompt hook rewrites the title's icon movie through
+                // the Windows loader's mapped image; on Linux it is not built.
+                #[cfg(windows)]
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (b, style);
+                    println!("prompts        {label}: not hooked on this platform");
                 }
             }
         }

@@ -694,6 +694,184 @@ pub unsafe fn DiscardVirtualMemory(virtualaddress: *mut c_void, size: usize) -> 
     }
 }
 
+/// With `MEM_RELEASE` of `VirtualFree`: keep a placeholder behind.
+pub const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+/// A reservation that a view can replace (`MapViewOfFile3`).
+pub const MEM_REPLACE_PLACEHOLDER: VIRTUAL_ALLOCATION_TYPE = 0x4000;
+/// A reservation that can be split and have views mapped into it.
+pub const MEM_RESERVE_PLACEHOLDER: VIRTUAL_ALLOCATION_TYPE = 0x40000;
+
+/// A file mapping's pages are committed up front.
+pub const SEC_COMMIT: PAGE_PROTECTION_FLAGS = 0x0800_0000;
+/// A file mapping's pages are reserved, committed on demand.
+pub const SEC_RESERVE: PAGE_PROTECTION_FLAGS = 0x0400_0000;
+
+/// A `MEM_EXTENDED_PARAMETER`'s kind.
+pub type MEM_EXTENDED_PARAMETER_TYPE = i32;
+/// The parameter is a `*mut MEM_ADDRESS_REQUIREMENTS`.
+pub const MemExtendedParameterAddressRequirements: MEM_EXTENDED_PARAMETER_TYPE = 1;
+
+/// What address the allocation wants.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MEM_ADDRESS_REQUIREMENTS {
+    pub LowestStartingAddress: *mut c_void,
+    pub HighestEndingAddress: *mut c_void,
+    pub Alignment: usize,
+}
+
+impl Default for MEM_ADDRESS_REQUIREMENTS {
+    fn default() -> Self {
+        // SAFETY: all fields are plain data and zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// An extra argument to `VirtualAlloc2`/`MapViewOfFile3`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MEM_EXTENDED_PARAMETER {
+    pub Anonymous1: MEM_EXTENDED_PARAMETER_0,
+    pub Anonymous2: MEM_EXTENDED_PARAMETER_1,
+}
+
+impl Default for MEM_EXTENDED_PARAMETER {
+    fn default() -> Self {
+        // SAFETY: all fields are plain data and zero is valid.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// The parameter's kind and flags, packed as Win32 packs them.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MEM_EXTENDED_PARAMETER_0 {
+    pub _bitfield: u64,
+}
+
+/// The parameter's value.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union MEM_EXTENDED_PARAMETER_1 {
+    pub ULong64: u64,
+    pub Pointer: *mut c_void,
+    pub Size: usize,
+    pub Handle: crate::Win32::Foundation::HANDLE,
+    pub ULong: u32,
+}
+
+impl Default for MEM_EXTENDED_PARAMETER_1 {
+    fn default() -> Self {
+        // SAFETY: the union is all plain data.
+        unsafe { core::mem::zeroed() }
+    }
+}
+
+/// A mapped view, as `MapViewOfFile3` returns it.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MEMORY_MAPPED_VIEW_ADDRESS {
+    pub Value: *mut c_void,
+}
+
+/// `VirtualAlloc` with extended parameters.
+///
+/// Real on Linux for the allocation itself: the address requirements (a
+/// preferred/required base and alignment) are not honoured - the parameters
+/// are ignored and [`VirtualAlloc`] decides. Documented TODO: honour the
+/// alignment by over-allocating and trimming, with the region table told.
+///
+/// # Safety
+/// As [`VirtualAlloc`].
+pub unsafe fn VirtualAlloc2(
+    process: crate::Win32::Foundation::HANDLE,
+    baseaddress: *const c_void,
+    size: usize,
+    allocationtype: VIRTUAL_ALLOCATION_TYPE,
+    pageprotection: u32,
+    _extendedparameters: *mut MEM_EXTENDED_PARAMETER,
+    _parametercount: u32,
+) -> *mut c_void {
+    if process != unsafe { crate::Win32::System::Threading::GetCurrentProcess() } {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return core::ptr::null_mut();
+    }
+    unsafe { VirtualAlloc(baseaddress, size, allocationtype, pageprotection) }
+}
+
+/// [`VirtualQuery`] for this process; another process has no address space
+/// here and reports 0.
+///
+/// # Safety
+/// As [`VirtualQuery`].
+pub unsafe fn VirtualQueryEx(
+    hprocess: crate::Win32::Foundation::HANDLE,
+    lpaddress: *const c_void,
+    lpbuffer: *mut MEMORY_BASIC_INFORMATION,
+    dwlength: usize,
+) -> usize {
+    if hprocess != unsafe { crate::Win32::System::Threading::GetCurrentProcess() } {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsafe { VirtualQuery(lpaddress, lpbuffer, dwlength) }
+}
+
+/// Creates a file mapping object. Stubbed on Linux: the section-object
+/// machinery is Windows' (`CreateFileMappingW`'s pages are then mapped with
+/// `MapViewOfFile3`); fails with `ERROR_CALL_NOT_IMPLEMENTED` and returns
+/// null.
+///
+/// # Safety
+/// As Win32: the handle and attributes must be valid.
+pub unsafe fn CreateFileMappingW(
+    _hfile: crate::Win32::Foundation::HANDLE,
+    _lpfilemappingattributes: *const c_void,
+    _flprotect: PAGE_PROTECTION_FLAGS,
+    _dwmaximumsizehigh: u32,
+    _dwmaximumsizelow: u32,
+    _lpname: crate::Win32::Foundation::PCWSTR,
+) -> crate::Win32::Foundation::HANDLE {
+    set_last_error(crate::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED);
+    core::ptr::null_mut()
+}
+
+/// Maps a view of a file mapping at a chosen address. Stubbed on Linux: no
+/// section object exists (see [`CreateFileMappingW`]); fails with
+/// `ERROR_CALL_NOT_IMPLEMENTED` and returns a null view.
+///
+/// # Safety
+/// As Win32: the handles and parameters must be valid.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn MapViewOfFile3(
+    _filemapping: crate::Win32::Foundation::HANDLE,
+    _process: crate::Win32::Foundation::HANDLE,
+    _baseaddress: *const c_void,
+    _offset: u64,
+    _viewsize: usize,
+    _allocationtype: VIRTUAL_ALLOCATION_TYPE,
+    _pageprotection: u32,
+    _extendedparameters: *mut MEM_EXTENDED_PARAMETER,
+    _parametercount: u32,
+) -> MEMORY_MAPPED_VIEW_ADDRESS {
+    set_last_error(crate::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED);
+    MEMORY_MAPPED_VIEW_ADDRESS::default()
+}
+
+/// Unmaps a view of a file mapping. Stubbed on Linux: nothing was mapped
+/// (see [`MapViewOfFile3`]); fails with `ERROR_CALL_NOT_IMPLEMENTED`.
+///
+/// # Safety
+/// As Win32: `baseaddress` must be a view.
+pub unsafe fn UnmapViewOfFile2(
+    _process: crate::Win32::Foundation::HANDLE,
+    _baseaddress: MEMORY_MAPPED_VIEW_ADDRESS,
+    _unmapflags: u32,
+) -> crate::Win32::Foundation::BOOL {
+    set_last_error(crate::Win32::Foundation::ERROR_CALL_NOT_IMPLEMENTED);
+    crate::Win32::Foundation::FALSE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

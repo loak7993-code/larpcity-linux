@@ -10,22 +10,32 @@
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
 
+#[cfg(windows)]
 use std::ptr::null_mut;
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
 };
 
+#[cfg(windows)]
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
     RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
+// The exception-pointer shape the Linux `report_unhandled` stub takes.
+#[cfg(not(windows))]
+use larp_winsys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
+
+#[cfg(windows)]
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
@@ -97,24 +107,31 @@ fn title_output() -> String {
 }
 
 /// Installs the handlers; call once before running title code.
+///
+/// Windows-only: the handlers are SEH's. On Linux faults are signals, and
+/// the host's own crash reporting sees them; nothing is installed.
 pub fn report_crashes() {
-    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
-        // SAFETY: the system passes the exception being dispatched.
-        unsafe { report_unhandled(info) };
-        EXCEPTION_CONTINUE_SEARCH
+    #[cfg(windows)]
+    {
+        unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system passes the exception being dispatched.
+            unsafe { report_unhandled(info) };
+            EXCEPTION_CONTINUE_SEARCH
+        }
+        // SAFETY: registers handlers that only read the exception they are
+        // given; the title's own filter, once it sets one, takes the place of
+        // ours and calls `report_unhandled` first.
+        unsafe {
+            AddVectoredExceptionHandler(0, Some(handler));
+            SetUnhandledExceptionFilter(Some(filter));
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::tls_watch::install();
     }
-    // SAFETY: registers handlers that only read the exception they are
-    // given; the title's own filter, once it sets one, takes the place of
-    // ours and calls `report_unhandled` first.
-    unsafe {
-        AddVectoredExceptionHandler(0, Some(handler));
-        SetUnhandledExceptionFilter(Some(filter));
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::tls_watch::install();
 }
 
 /// What the vectored handler reports as it happens.
+#[cfg(windows)]
 const FATAL: [i32; 6] = [
     EXCEPTION_ACCESS_VIOLATION,
     EXCEPTION_ILLEGAL_INSTRUCTION,
@@ -128,6 +145,7 @@ const FATAL: [i32; 6] = [
 /// lack. Does their job instead: `clzero` (`0f 01 fc`) zeroes the 64-byte
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
 /// a spin loop around them works with mwaitx as a yield.
+#[cfg(windows)]
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
     // SAFETY: the system passes valid exception pointers; the faulting
     // instruction's bytes are readable, as the CPU just fetched them.
@@ -184,6 +202,7 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
 /// Ice Lake lack: its length, or `None` for any other instruction.
+#[cfg(windows)]
 fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
     if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
@@ -222,6 +241,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
 /// An exception costs about a microsecond and the title writes back whole
 /// buffers this way while it loads, so the loop is done in one: `clwb` has
 /// nothing to do on the PC, `base` ends past `limit` as the last pass leaves it.
+#[cfg(windows)]
 struct ClwbLoop {
     base: u8,
     limit: u8,
@@ -229,6 +249,7 @@ struct ClwbLoop {
     len: usize,
 }
 
+#[cfg(windows)]
 fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
     // clwb [base]: 66 [40|41] 0f ae, ModRM mod 00, reg 6, no SIB or displacement.
     let (rex, at) = match code.get(1)? {
@@ -268,6 +289,7 @@ fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
 }
 
 /// The general register numbered `n` as instructions encode it.
+#[cfg(windows)]
 fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
     match n & 15 {
         0 => &mut context.Rax,
@@ -290,6 +312,7 @@ fn gpr(context: &mut CONTEXT, n: u8) -> &mut u64 {
 }
 
 /// The status flags `cmp a, b` leaves (CF, PF, AF, ZF, SF, OF) as `EFLAGS` bits.
+#[cfg(windows)]
 fn cmp_flags(a: u64, b: u64) -> u32 {
     let r = a.wrapping_sub(b);
     u32::from(a < b)
@@ -299,10 +322,12 @@ fn cmp_flags(a: u64, b: u64) -> u32 {
         | ((r >> 63) as u32) << 7
         | ((((a ^ b) & (a ^ r)) >> 63) as u32) << 11
 }
+#[cfg(windows)]
 const CMP_FLAGS: u32 = 0x8d5;
 
 /// SSE4a's `extrq`/`insertq` (register forms, the only ones there are) on
 /// the saved XMM registers; returns the instruction's length.
+#[cfg(windows)]
 unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     // SAFETY: the caller's code bytes are readable up to the instruction's end.
     let b = |i: usize| unsafe { code.add(i).read() };
@@ -346,6 +371,7 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -384,6 +410,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// A write to address 0: how the title kills itself on purpose. Its
 /// watchdog (`hooks::HEARTBEAT`) writes there 30 s after the frame loop
 /// stops (`+0x23cf683`).
+#[cfg(windows)]
 fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
     record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         && record.NumberParameters >= 2
@@ -393,6 +420,7 @@ fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTIO
 
 /// `LARP_STACKS_AT_KILL=1`: on the first such write, every other thread's
 /// stack, to name what the frame loop was stuck in.
+#[cfg(windows)]
 fn stacks_at_kill() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -405,10 +433,19 @@ fn stacks_at_kill() -> bool {
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
+#[cfg(windows)]
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }
+
+/// Windows-only: there is no SEH on Linux, so no exception pointers ever
+/// reach this. It accepts the same shape and does nothing.
+///
+/// # Safety
+/// As the Windows one; `info` is not read on Linux.
+#[cfg(not(windows))]
+pub unsafe fn report_unhandled(_info: *const EXCEPTION_POINTERS) {}
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
 /// but none past the end of `at`'s page: the next page may not be mapped.
@@ -417,6 +454,7 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 ///
 /// # Safety
 /// `at`'s page is readable.
+#[cfg(windows)]
 unsafe fn instruction_bytes(at: usize) -> String {
     let n = (0x1000 - (at & 0xfff)).min(15);
     // SAFETY: `n` bytes from `at` stay inside its page, which the caller
@@ -427,7 +465,9 @@ unsafe fn instruction_bytes(at: usize) -> String {
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
+#[cfg(windows)]
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
+#[cfg(windows)]
 const CPP_MAGIC: usize = 0x1993_0520;
 
 /// What a C++ throw threw: the decorated name of its type, then its value
@@ -436,6 +476,7 @@ const CPP_MAGIC: usize = 0x1993_0520;
 ///
 /// # Safety
 /// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
+#[cfg(windows)]
 unsafe fn thrown(p: &[usize]) -> Option<String> {
     if p.len() < 4 || p[0] != CPP_MAGIC || p[2] == 0 || p[3] == 0 {
         return None;
@@ -505,6 +546,7 @@ unsafe fn thrown(p: &[usize]) -> Option<String> {
     Some(format!("{first}{value}"))
 }
 
+#[cfg(windows)]
 fn access_violation_detail(
     record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
 ) -> String {
@@ -526,6 +568,7 @@ fn access_violation_detail(
 
 /// # Safety
 /// See [`report_unhandled`].
+#[cfg(windows)]
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if info.is_null() {
         let text = format!("larp: {what}: null exception pointers\n");
@@ -636,6 +679,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
 /// thunks, leaf functions) is taken to have its return address at `rsp`.
+#[cfg(windows)]
 pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
@@ -647,11 +691,13 @@ pub(crate) fn unwind(context: CONTEXT) -> Vec<u64> {
 
 /// A `CONTEXT` at the 16-byte alignment the unwind and capture functions need.
 #[repr(C, align(16))]
+#[cfg(windows)]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
+#[cfg(windows)]
 pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
@@ -714,6 +760,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 }
 
 /// The general register an unwind code numbers `n` (0 rax .. 15 r15).
+#[cfg(windows)]
 fn register(context: &CONTEXT, n: u8) -> u64 {
     match n {
         1 => context.Rcx,
@@ -742,6 +789,7 @@ fn register(context: &CONTEXT, n: u8) -> u64 {
 /// left (walking live threads read reserved stack pages and faulted).
 /// Registers that point into the copied range are moved into the copy; a
 /// frame register that points elsewhere ends the walk.
+#[cfg(windows)]
 pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
     let mut aligned = Aligned16(context);
     let context = &mut aligned.0;
@@ -830,10 +878,44 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
 }
 
 /// `module+rva`, or the bare address.
+#[cfg(windows)]
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
+/// `module+rva`, or the bare address.
+///
+/// On Linux the module and its base come from `/proc/self/maps`; an address
+/// in a mapping without a path (the heap, a stack) is shown bare.
+#[cfg(not(windows))]
+pub fn locate(address: usize) -> String {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return format!("{address:#x}");
+    };
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(range) = fields.next() else { continue };
+        let Some((start, end)) = range.split_once('-') else { continue };
+        let (Ok(start), Ok(end)) = (
+            usize::from_str_radix(start, 16),
+            usize::from_str_radix(end, 16),
+        ) else {
+            continue;
+        };
+        if !(start..end).contains(&address) {
+            continue;
+        }
+        let path = line.split_whitespace().nth(5).unwrap_or("");
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.is_empty() {
+            return format!("{address:#x}");
+        }
+        return format!("{name}+{:#x}", address - start);
+    }
+    format!("{address:#x}")
+}
+
+#[cfg(windows)]
 fn module_of(address: usize) -> Option<String> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
@@ -860,6 +942,7 @@ fn module_of(address: usize) -> Option<String> {
 /// broke (with the module, for an image's pages). Each points at a different
 /// cause: a wild pointer, an allocation whose commit failed, a stack
 /// overrun, a write to code or constants.
+#[cfg(windows)]
 fn memory_at(address: usize) -> String {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
@@ -897,7 +980,7 @@ fn memory_at(address: usize) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
@@ -974,7 +1057,7 @@ mod tests {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod handler_tests {
     use super::*;
 
@@ -988,7 +1071,7 @@ mod handler_tests {
 }
 
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod handler_record_tests {
     use super::*;
 
@@ -1019,7 +1102,7 @@ mod handler_record_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod clwb_loop_tests {
     use super::*;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
