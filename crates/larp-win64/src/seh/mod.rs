@@ -24,8 +24,8 @@ pub use context::{
 pub use dispatch::{
     AltStack, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_EXECUTE_HANDLER,
     SehError, UnhandledExceptionFilter, VectoredHandler, add_vectored_exception_handler,
-    clear_unhandled_exception_filter, install_for_thread, install_process_handlers,
-    remove_vectored_exception_handler, set_unhandled_exception_filter,
+    clear_unhandled_exception_filter, dispatch_software_exception, install_for_thread,
+    install_process_handlers, remove_vectored_exception_handler, set_unhandled_exception_filter,
 };
 pub use unwind::{
     RuntimeFunction, UnwindError, caller_context, lookup_function, register_image,

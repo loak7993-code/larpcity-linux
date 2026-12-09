@@ -345,12 +345,7 @@ unsafe fn handle(signal: libc::c_int, info: *mut libc::siginfo_t, ucontext: *mut
             break;
         }
     }
-    let filter = match UNHANDLED.try_lock() {
-        Ok(slot) => *slot,
-        Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-    };
-    if let Some(filter) = filter {
+    if let Some(filter) = snapshot_filter() {
         let mut filtered = original;
         let mut pointers = ExceptionPointers {
             exception_record: &mut record,
@@ -369,6 +364,87 @@ unsafe fn handle(signal: libc::c_int, info: *mut libc::siginfo_t, ucontext: *mut
     unsafe {
         libc::signal(signal, libc::SIG_DFL);
         libc::raise(signal);
+    }
+}
+
+/// The unhandled filter to consult now, if any. From a signal handler the
+/// lock may be held by the faulting thread itself, so it is skipped rather
+/// than deadlocked.
+fn snapshot_filter() -> Option<UnhandledExceptionFilter> {
+    match UNHANDLED.try_lock() {
+        Ok(slot) => *slot,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => *poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Dispatches an exception record built by a caller (a software raise:
+/// `RaiseException`, `RtlRaiseException` or a C++ `throw`) through the same
+/// vectored handlers and unhandled filter the signal bridge uses.
+///
+/// The context offered to the handlers is this thread's context at the raise
+/// site, and the frame walk proceeds only while it is inside an image
+/// registered with [`crate::seh::unwind::register_image`]. Changes a
+/// searching handler makes to it are ignored, as on Windows. A handler
+/// returning [`EXCEPTION_CONTINUE_EXECUTION`] ends the search and makes this
+/// return `true`: there is no signal frame to resume, so the caller returns
+/// normally from the raise (a context change has no effect here). If no
+/// handler or filter takes the exception it returns `false` and the caller
+/// decides how the process dies (Windows runs its default action).
+pub fn dispatch_software_exception(record: &mut ExceptionRecord) -> bool {
+    // SAFETY: `getcontext` fills a fresh ucontext; handlers are called with a
+    // live exception record and context, and the context is written back only
+    // when a handler resumes.
+    unsafe {
+        let mut uc: libc::ucontext_t = std::mem::zeroed();
+        if libc::getcontext(&mut uc) != 0 {
+            return false;
+        }
+        let original = Context::from_ucontext(&uc);
+        if record.exception_address.is_null() {
+            record.exception_address = original.rip as *mut c_void;
+        }
+        let mut current = original;
+        for _ in 0..MAX_FRAMES {
+            let before = current;
+            let mut pointers = ExceptionPointers {
+                exception_record: record,
+                context_record: &mut current,
+            };
+            let mut resumed = false;
+            for handler in snapshot_handlers() {
+                // SAFETY: the handler has the vectored exception signature and
+                // gets the live exception and context.
+                if handler(&mut pointers) == EXCEPTION_CONTINUE_EXECUTION {
+                    resumed = true;
+                    break;
+                }
+            }
+            if resumed {
+                current.write_ucontext(&mut uc);
+                return true;
+            }
+            current = before;
+            if crate::seh::unwind::image_containing(current.rip as usize).is_none() {
+                break;
+            }
+            if unwind_frame(&mut current).is_err() {
+                break;
+            }
+        }
+        if let Some(filter) = snapshot_filter() {
+            let mut filtered = original;
+            let mut pointers = ExceptionPointers {
+                exception_record: record,
+                context_record: &mut filtered,
+            };
+            // SAFETY: the filter has the unhandled-filter signature.
+            if filter(&mut pointers) == EXCEPTION_CONTINUE_EXECUTION {
+                filtered.write_ucontext(&mut uc);
+                return true;
+            }
+        }
+        false
     }
 }
 
