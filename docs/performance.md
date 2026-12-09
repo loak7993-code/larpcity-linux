@@ -69,8 +69,26 @@ Shader and pipeline caches (`0c19b2b`):
 | pipeline creation, warm pipeline cache | 94 us (43x) |
 | same-device pipeline rebuild | 11 us |
 
+D3D12 facade recording (`e958364`), release, same machine:
+
+| Workload | Before | After | Change |
+|---|---:|---:|---:|
+| compute root UAV + dispatch + barrier, per draw | 1348 ns | 1245 ns | -7.6% |
+| 64-entry descriptor table + draw | 3429 ns | 439 ns | **-87% (7.8x)** |
+| address resolution among 2048 buffers | 9304 ns | 745 ns | **-92% (12.5x)** |
+| frame loop, 100 draws, depth 1 | 40.6 us | 33.4 us | -17.7% |
+| frame loop, 100 draws, depth 3 | 40.9 us | 31.3 us | -23.5% |
+| submit, 32 empty lists | 5.0 us | 4.3 us | -14.8% |
+
+Mechanisms: the device's resource registry became a GPU-address interval
+index (the old code scanned it under a mutex on every root bind), root
+parameters are pushed only when changed (diffed constants, cached buffer
+descriptors and table binds keyed by heap generation), and submission
+reuses scratch and reaps the in-flight table every 32 submissions. The
+copy and barrier paths already allocated nothing.
+
 The present loop is vsync-bound (acquire ~12.5 ms/frame at FIFO); host
-recording is ~41 us/frame, so the CPU side is far from the limit.
+recording is ~33-41 us/frame, so the CPU side is far from the limit.
 
 ## What is left for the title run
 
