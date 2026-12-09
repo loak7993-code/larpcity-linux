@@ -184,7 +184,17 @@ tested.
   two voices mixed at their volumes; buffer-completion state.
 - [x] **7f. HLE exports are win64-callable** on Linux: the registry hands
   title code win64 entry points, so title calls land in the HLE with the
-  Windows convention.
+  Windows convention (144 exports; 6-arg, float and sret calls tested).
+- [x] **7g. Windows threads**: `CreateThread` installs a TEB, an SEH
+  alt-stack and runs TLS callbacks, with a win64 entry; suspend/resume,
+  exit codes and thread handles into `WaitForSingleObject`.
+- [x] **7h. Sections and placeholders**: `CreateFileMappingW` over a sparse
+  memfd, `MapViewOfFile3`/`UnmapViewOfFile2`, `VirtualAlloc2` placeholders
+  and `VirtualFree(MEM_PRESERVE_PLACEHOLDER)` splitting/joining; xmem's
+  alias pool and physical pages work, and its 13 tests pass.
+- [x] **7i. Test suites**: `larp-hle` 300/300 on Linux, `larp-winapi` 48,
+  `larp-win64` 23, `larp-vk` 14, `larp-shader` 73, `larp-winsys` 17,
+  `larp-window` 2 - all on the RTX 3060.
 - [ ] **8. Parity and performance**: validation clean, visual parity,
   frame-time comparison, no fence stalls.
 

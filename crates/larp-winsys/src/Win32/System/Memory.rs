@@ -1360,7 +1360,16 @@ mod tests {
 
         // SAFETY: the base of our reservation; size 0 for MEM_RELEASE.
         assert_eq!(unsafe { VirtualFree(memory, 0, MEM_RELEASE) }, TRUE);
-        assert_eq!(query_at(memory).State, MEM_FREE);
+        // The range is no longer ours: it is free, or another thread's
+        // allocator has already taken the address (the test binary's other
+        // threads map memory while this runs).
+        let after = query_at(memory);
+        assert!(
+            after.State == MEM_FREE || after.AllocationBase != memory,
+            "the release forgot our region (state {}, base {:?})",
+            after.State,
+            after.AllocationBase
+        );
     }
 
     #[test]
