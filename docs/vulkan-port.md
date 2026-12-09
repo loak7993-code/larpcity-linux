@@ -103,12 +103,18 @@ tested.
   --target x86_64-unknown-linux-gnu` passes with 0 errors. The Windows
   build still passes (`--target x86_64-pc-windows-gnu`), proving the
   `cfg`-gated Linux sides did not change Windows behavior.
-- [ ] **3d. Backend coverage**: replace the stubs with Vulkan-backed
-  implementations (resources, heaps, descriptor heaps, command lists,
-  PSOs, root signatures, swapchain, queries) - in progress.
-- [ ] **3e. Whole workspace**: `cargo check --workspace
-  --target x86_64-unknown-linux-gnu` to zero (loader/hle/app still depend
-  on the real `windows` crate) - in progress.
+- [x] **3d. Backend coverage**: D3D12 resources (committed and placed),
+  heaps, descriptor heaps and views, command allocators and lists
+  (barriers, copies, clears, draws, dispatches, queries), root signatures
+  (serialization, push descriptors), compute and graphics pipelines from
+  SPIR-V, and queue submission with timeline fences. Verified by tests on
+  the RTX 3060: a compute dispatch through a root-signature UAV and a
+  graphics draw into a render target.
+- [x] **3e. Whole workspace**: `cargo check --workspace
+  --target x86_64-unknown-linux-gnu` passes, and
+  `cargo build -p larp --target x86_64-unknown-linux-gnu` links and runs
+  a native binary. The Windows cross-check
+  (`--target x86_64-pc-windows-gnu`) still passes.
 - [x] **4a. SPIR-V assembler** in `larp-shader::spirv`: encoding, deduped
   types/constants, structured-function builder; validated by `spirv-val`.
 - [ ] **4b. IR -> SPIR-V lowering** (vertex/fragment first) - in progress.
