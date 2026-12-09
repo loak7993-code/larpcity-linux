@@ -69,7 +69,6 @@ static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
-#[cfg(windows)]
 static CAPTURE_STATE_LOCK: Mutex<()> = Mutex::new(());
 static STORE_INIT: AtomicBool = AtomicBool::new(false);
 static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -2059,7 +2058,6 @@ pub fn look_invert_y() -> bool {
     INVERT_Y.load(Ordering::Relaxed)
 }
 
-#[cfg(any(windows, test))]
 fn needs_raw_input_registration(current_target: usize, hwnd: usize, force_retarget: bool) -> bool {
     if hwnd == 0 || current_target == hwnd {
         return false;
@@ -2067,12 +2065,10 @@ fn needs_raw_input_registration(current_target: usize, hwnd: usize, force_retarg
     force_retarget || current_target == 0
 }
 
-#[cfg(any(windows, test))]
 fn active_capture_matches(captured: bool, capture_hwnd: usize, hwnd: usize) -> bool {
     captured && hwnd != 0 && capture_hwnd == hwnd
 }
 
-#[cfg(any(windows, test))]
 fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) -> bool {
     if hwnd == 0 {
         return false;
@@ -2083,12 +2079,10 @@ fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) ->
     raw_input_hwnd == 0 || raw_input_hwnd == hwnd
 }
 
-#[cfg(windows)]
 thread_local! {
     static THREAD_HIDDEN_BY_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(windows)]
 fn thread_hidden_by_hwnd() -> usize {
     THREAD_HIDDEN_BY_HWND.with(std::cell::Cell::get)
 }
@@ -2098,27 +2092,22 @@ fn set_thread_hidden_by_hwnd_for_test(hwnd: usize) {
     THREAD_HIDDEN_BY_HWND.with(|cell| cell.set(hwnd));
 }
 
-#[cfg(windows)]
 fn is_captured() -> bool {
     CAPTURED.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
 fn capture_hwnd() -> usize {
     CAPTURE_HWND.load(Ordering::Acquire)
 }
 
-#[cfg(windows)]
 fn raw_input_hwnd() -> usize {
     *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(windows)]
 fn owns_capture(hwnd: usize) -> bool {
     active_capture_matches(is_captured(), capture_hwnd(), hwnd)
 }
 
-#[cfg(windows)]
 fn hide_cursor_on_this_thread(hwnd: usize) {
     if hwnd == 0 {
         return;
@@ -2133,14 +2122,12 @@ fn hide_cursor_on_this_thread(hwnd: usize) {
     }
 }
 
-#[cfg(windows)]
 fn show_cursor_on_this_thread() {
     if THREAD_HIDDEN_BY_HWND.with(|cell| cell.replace(0)) != 0 {
         os_show_cursor();
     }
 }
 
-#[cfg(windows)]
 fn reconcile_thread_cursor() {
     let hidden_for = thread_hidden_by_hwnd();
     if hidden_for != 0 && !owns_capture(hidden_for) {
@@ -2311,22 +2298,49 @@ fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     Some((m.lLastX, m.lLastY))
 }
 
-#[cfg(windows)]
+// Linux has no Win32 window input to register for, clip the cursor to, or
+// hide it from: the evdev source (`super::evdev`) reads the devices directly
+// and feeds the layer through `evdev_motion` / `evdev_button` / `evdev_wheel`
+// below. These no-ops keep the capture state machine above working, so its
+// bookkeeping (which window owns the pointer, when the menu or the map lets it
+// go) is the same on both systems.
+#[cfg(not(windows))]
+fn os_register_raw_mouse(_hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    true
+}
+
+#[cfg(not(windows))]
+fn os_clip_center(_hwnd: windows_sys::Win32::Foundation::HWND) {}
+
+#[cfg(not(windows))]
+fn os_hide_cursor() {}
+
+#[cfg(not(windows))]
+fn os_show_cursor() {}
+
+#[cfg(not(windows))]
+fn os_unclip() {}
+
+#[cfg(not(windows))]
+fn os_post_cursor_sync(_hwnd: usize) {}
+
+#[cfg(not(windows))]
+fn os_raw_mouse_delta(_lparam: isize) -> Option<(i32, i32)> {
+    None
+}
+
 pub fn register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) {
     let _ = register_raw_mouse_if_unset(hwnd as usize);
 }
 
-#[cfg(windows)]
 fn register_raw_mouse_if_unset(hwnd: usize) -> bool {
     register_raw_mouse_inner(hwnd, false)
 }
 
-#[cfg(windows)]
 fn register_raw_mouse_for(hwnd: usize) -> bool {
     register_raw_mouse_inner(hwnd, true)
 }
 
-#[cfg(windows)]
 fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     if hwnd == 0 || !mnk_enabled() {
         return false;
@@ -2375,7 +2389,6 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     }
 }
 
-#[cfg(windows)]
 fn clear_raw_input_hwnd(hwnd: usize) -> bool {
     if hwnd == 0 {
         return false;
@@ -2425,7 +2438,6 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// (`capture == false`) or when capture acquisition fails (`hwnd` is null,
 /// KB+M is disabled, or `RegisterRawInputDevices` fails — leaving any existing
 /// capture owner undisturbed).
-#[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
     let target = hwnd as usize;
     if capture {
@@ -2497,10 +2509,110 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
     }
 }
 
+// The evdev source's side of the layer (`super::evdev`): it reads the Linux
+// devices and hands what they did to these, which apply the same state rules
+// the Win32 message handler above does. They exist on Linux only: on Windows
+// Raw Input and the window messages are the source.
+
+/// The handle Linux capture records: there is no real Win32 window to clip or
+/// hide a cursor in, so any non-zero id keeps [`set_capture`]'s bookkeeping
+/// (and its transfer checks) working.
+#[cfg(not(windows))]
+const EVDEV_CAPTURE_HWND: usize = 0xE0DE_0001;
+
+/// Linux: the Win32 messages that take and let go of the pointer never come
+/// (the window layer has no real input), so the evdev thread keeps capture in
+/// step with the layer's policy: held while KB+M drives the game, let go
+/// while the settings menu or the world map owns the mouse.
+#[cfg(not(windows))]
+pub(super) fn sync_capture() {
+    let want = mnk_enabled() && !crate::settings::is_open() && !crate::mapmouse::is_map_active();
+    if want == CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    if want {
+        let hwnd = std::ptr::without_provenance_mut(EVDEV_CAPTURE_HWND);
+        let _ = set_capture(hwnd, true);
+    } else {
+        // A null target releases whatever holds it (the menu may have taken
+        // it through a window message with a real handle).
+        let _ = set_capture(std::ptr::null_mut(), false);
+    }
+}
+
+/// The evdev mouse's relative motion, kept only while the pointer is captured
+/// (the cursor lock), as Raw Input's packets are on Windows.
+#[cfg(not(windows))]
+pub(super) fn evdev_motion(dx: i32, dy: i32) {
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
+/// The evdev wheel: notches of 120, as `WM_MOUSEWHEEL`'s delta, and only
+/// while captured, as on Windows.
+#[cfg(not(windows))]
+pub(super) fn evdev_wheel(delta: i32) {
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let signed = if WHEEL_INVERT.load(Ordering::Relaxed) { -delta } else { delta };
+    WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+}
+
+/// An evdev mouse button (`vk`: Mouse1..Mouse5), as the `WM_*BUTTON*`
+/// messages handle it: a left click takes the capture when it is not held,
+/// a mouse button being rebound is reported to the settings menu, and while
+/// captured the button goes into the pad's mouse state.
+#[cfg(not(windows))]
+pub(super) fn evdev_button(vk: u8, down: bool) {
+    let bit = match vk {
+        0x01 => MB_LEFT,
+        0x02 => MB_RIGHT,
+        0x04 => MB_MIDDLE,
+        0x05 => MB_X1,
+        0x06 => MB_X2,
+        _ => return,
+    };
+    if down && REBIND_CAPTURING.load(Ordering::Relaxed) {
+        REBIND_MOUSE_VK.store(vk, Ordering::Relaxed);
+        return;
+    }
+    if !CAPTURED.load(Ordering::Relaxed) {
+        // As WM_LBUTTONDOWN: the click that captures is not a shot yet.
+        if down
+            && vk == 0x01
+            && !crate::settings::is_open()
+            && super::maps_keys()
+        {
+            let hwnd = std::ptr::without_provenance_mut(EVDEV_CAPTURE_HWND);
+            let _ = set_capture(hwnd, true);
+        }
+        // A release still clears a bit left from before the capture went.
+        if !down {
+            MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+        }
+        return;
+    }
+    if down {
+        MOUSE_BUTTONS.fetch_or(bit, Ordering::Relaxed);
+    } else {
+        MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed);
+    }
+}
+
 /// What the open world map does with a window message: whether the mouse is
 /// let go for it (and taken back once the map closes), and whether the
 /// message goes to the map (`crate::mapmouse`) instead of the play handling.
-#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MapRoute {
     let_go: bool,
@@ -2511,7 +2623,6 @@ struct MapRoute {
 /// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
 /// captured path, as in play.
-#[cfg(windows)]
 fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     if wheel_only {
@@ -2535,25 +2646,11 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
-#[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
-/// Windows-only: raw input, capture and cursor hiding are Win32 window
-/// messages. On Linux nothing is handled.
-#[cfg(not(windows))]
-pub fn handle_window_message(
-    _hwnd: windows_sys::Win32::Foundation::HWND,
-    _message: u32,
-    _wparam: usize,
-    _lparam: isize,
-) -> bool {
-    false
-}
-
-#[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,

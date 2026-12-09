@@ -1,6 +1,7 @@
 //! `gameinput.dll`: input devices from the host. Gamepads (host slots 0-3)
 //! come from SDL3 when its DLL is there and starts (`sdl`: XInput's pads
-//! and the DualShock 4 and DualSense too), else from XInput (`host`);
+//! and the DualShock 4 and DualSense too), else from XInput (`host`); on
+//! Linux they, the keyboard and the mouse come from evdev (`evdev`);
 //! while none is connected, the keyboard drives one
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
@@ -25,6 +26,8 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+#[cfg(not(windows))]
+mod evdev;
 mod haptics;
 mod taps;
 mod playstation;
@@ -74,7 +77,7 @@ pub fn xinput_pad_present() -> bool {
 
 #[cfg(not(windows))]
 pub fn xinput_pad_present() -> bool {
-    false
+    evdev::pad_present()
 }
 
 /// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
@@ -1079,9 +1082,14 @@ impl State {
     }
 }
 
-/// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
+/// The host's input: on Linux, evdev's keyboard, mouse and pads; on Windows,
+/// pads from SDL when it starts, else from XInput, and the keyboard either
+/// way.
 fn host() -> Box<dyn Source> {
+    #[cfg(not(windows))]
+    if let Some(source) = evdev::start() {
+        return source;
+    }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
@@ -1907,7 +1915,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
