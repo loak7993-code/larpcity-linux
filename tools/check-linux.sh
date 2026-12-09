@@ -23,8 +23,13 @@ if [ "$mode" = check ] || [ "$mode" = all ]; then
     say "workspace check ($target)"
     cargo check --workspace --target "$target"
 
+    say "native binary"
+    cargo build -p larp --target "$target"
+
     say "Windows cross-check (the port must not change Windows behavior)"
-    cargo check -p larp-gpu --target x86_64-pc-windows-gnu
+    for crate in larp-gpu larp-winapi larp-loader larp-hle; do
+        cargo check -p "$crate" --target x86_64-pc-windows-gnu
+    done
 fi
 
 if [ "$mode" = test ] || [ "$mode" = all ]; then
@@ -40,6 +45,9 @@ if [ "$mode" = test ] || [ "$mode" = all ]; then
 
     say "shader translators (DXIL and SPIR-V)"
     cargo test -p larp-shader
+
+    say "PE mapping and the Win64 ABI"
+    cargo test -p larp-win64
 fi
 
 say "done"
