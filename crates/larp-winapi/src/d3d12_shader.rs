@@ -579,6 +579,30 @@ mod tests {
         assert_eq!(program(&[]), Program::Other);
     }
 
+    /// A console-shaped container takes the translator path: its error comes
+    /// from `translate_spirv` (this one has no native program), never from
+    /// the host-DXIL diagnosis. This is the plumbing the renderer now feeds
+    /// (the console container instead of host DXIL on Linux); a real title
+    /// container needs game data, so only the path is provable here.
+    #[test]
+    fn a_console_container_reaches_the_spirv_translator() {
+        let container = console_container();
+        assert_eq!(program(&container), Program::ConsoleNative);
+        let error = match translate(&container, Stage::Compute) {
+            Err(TranslateError::Failed(error)) => error,
+            other => panic!("a console container is not a stage the bridge maps? {other:?}"),
+        };
+        assert_ne!(error, CachedError::HostDxil, "the host-DXIL diagnosis was taken");
+        // The translator's own answer: the XDAT table has no program.
+        assert!(
+            matches!(
+                &error,
+                CachedError::Unsupported { what, .. } if what.contains("container without")
+            ),
+            "{error:?}"
+        );
+    }
+
     /// A host DXIL container is diagnosed with the missing DXIL-to-SPIR-V
     /// codegen, cached as that error, and never panics.
     #[test]

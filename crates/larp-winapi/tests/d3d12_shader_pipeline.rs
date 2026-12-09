@@ -618,3 +618,350 @@ fn a_depth_only_graphics_pipeline_builds_with_a_null_fragment_stage() {
         "a vertex stage and no pixel stage builds a depth-only pipeline"
     );
 }
+
+// A vertex shader that reads a vertex buffer (position + colour) instead of
+// synthesising the position from `SV_VertexID`: the input layout, the DXGI
+// formats and the offsets are what the facade's vertex-input state must map
+// for the readback to be right.
+const VB_VS: &str = r#"
+struct VSIn { float3 pos : POSITION; float4 col : COLOR; };
+struct VSOut { float4 pos : SV_Position; float4 col : COLOR; };
+VSOut main(VSIn input) {
+    VSOut output;
+    output.pos = float4(input.pos, 1.0);
+    output.col = input.col;
+    return output;
+}
+"#;
+
+const VB_PS: &str = r#"
+float4 main(float4 col : COLOR) : SV_Target { return col; }
+"#;
+
+/// Two triangles covering the target, red at x = -1 and green at x = +1, so
+/// the readback proves the position and colour attributes arrived in the
+/// right slots (a swapped or mis-strided layout reads the wrong colours) and
+/// that the interpolator ran (the middle is a blend, not either end).
+#[test]
+fn a_vertex_buffer_of_position_and_colour_draws_interpolated_pixels() {
+    let Some(device) = test_device() else { return };
+    let Some(dxc) = dxc() else {
+        eprintln!("skipping: no native dxc");
+        return;
+    };
+    let vs = compile(&dxc, "vb_vs", "vs_6_6", VB_VS, true);
+    let ps = compile(&dxc, "vb_ps", "ps_6_6", VB_PS, true);
+
+    let target = committed(
+        &device,
+        heap(D3D12_HEAP_TYPE_DEFAULT),
+        texture_desc(8, 8, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let readback = committed(
+        &device,
+        heap(D3D12_HEAP_TYPE_READBACK),
+        buffer_desc(8 * 256, D3D12_RESOURCE_FLAG_NONE),
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let rtv_heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 1,
+            ..Default::default()
+        })
+    }
+    .expect("rtv heap");
+    let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+    unsafe { device.CreateRenderTargetView(&target, None, rtv) };
+
+    // POSITION (R32G32B32) at offset 0, COLOR (R32G32B32A32) at offset 12:
+    // a 28-byte vertex.
+    let position = std::ffi::CString::new("POSITION").unwrap();
+    let colour = std::ffi::CString::new("COLOR").unwrap();
+    let elements = [
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: larp_winapi::core::PCSTR(position.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+        D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: larp_winapi::core::PCSTR(colour.as_ptr().cast()),
+            SemanticIndex: 0,
+            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+            InputSlot: 0,
+            AlignedByteOffset: 12,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        },
+    ];
+    let layout = D3D12_INPUT_LAYOUT_DESC {
+        pInputElementDescs: elements.as_ptr(),
+        NumElements: elements.len() as u32,
+    };
+
+    let signature = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: 0,
+        pParameters: null(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+    };
+    let root = serialize_root(&device, &signature);
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+    let pipeline_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: bytecode(&vs),
+        PS: bytecode(&ps),
+        InputLayout: layout,
+        BlendState: blend,
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: TRUE,
+            ..Default::default()
+        },
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: 1,
+        RTVFormats: [DXGI_FORMAT_R8G8B8A8_UNORM; 8],
+        DSVFormat: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let pipeline: ID3D12PipelineState =
+        unsafe { device.CreateGraphicsPipelineState(&pipeline_desc) }.expect("graphics pipeline");
+    assert_eq!(
+        pipeline.pipeline_state().kind,
+        PipelineKind::Graphics,
+        "the vertex-input pipeline must build"
+    );
+
+    // Six vertices: two triangles, red on the left edge and green on the
+    // right edge.
+    let red = [1.0f32, 0.0, 0.0, 1.0];
+    let green = [0.0f32, 1.0, 0.0, 1.0];
+    let corners: [(f32, f32, [f32; 4]); 6] = [
+        (-1.0, -1.0, red),
+        (1.0, -1.0, green),
+        (-1.0, 1.0, red),
+        (-1.0, 1.0, red),
+        (1.0, -1.0, green),
+        (1.0, 1.0, green),
+    ];
+    let mut vertices = Vec::with_capacity(6 * 28);
+    for (x, y, colour) in corners {
+        for value in [x, y, 0.0] {
+            vertices.extend_from_slice(&value.to_le_bytes());
+        }
+        for value in colour {
+            vertices.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    let vertex_buffer = committed(
+        &device,
+        heap(D3D12_HEAP_TYPE_UPLOAD),
+        buffer_desc(vertices.len() as u64, D3D12_RESOURCE_FLAG_NONE),
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+    );
+    {
+        let mut pointer: *mut c_void = null_mut();
+        unsafe {
+            vertex_buffer
+                .Map(0, None, Some(&mut pointer))
+                .expect("map the vertex buffer");
+            std::ptr::copy_nonoverlapping(
+                vertices.as_ptr(),
+                pointer.cast::<u8>(),
+                vertices.len(),
+            );
+            vertex_buffer.Unmap(0, None);
+        }
+    }
+    let view = D3D12_VERTEX_BUFFER_VIEW {
+        BufferLocation: vertex_buffer.GetGPUVirtualAddress(),
+        SizeInBytes: vertices.len() as u32,
+        StrideInBytes: 28,
+    };
+
+    let viewport = D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: 8.0,
+        Height: 8.0,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    let scissor = RECT { left: 0, top: 0, right: 8, bottom: 8 };
+    let queue = queue(&device);
+    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+    let (_allocator, list) = allocator_and_list(&device);
+    unsafe {
+        list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 1.0], None);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        list.RSSetViewports(&[viewport]);
+        list.RSSetScissorRects(&[scissor]);
+        list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list.IASetVertexBuffers(0, Some(&[view]));
+        list.SetGraphicsRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.DrawInstanced(6, 1, 0, 0);
+        list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let destination = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(readback.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        Width: 8,
+                        Height: 8,
+                        Depth: 1,
+                        RowPitch: 256,
+                    },
+                },
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: ManuallyDrop::new(Some(target.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+        list.Close().expect("Close");
+    }
+    execute(&queue, list);
+    wait_for(&queue, &fence, 1);
+
+    let pixels = map_read(&readback, 256 * 5);
+    let row = &pixels[256 * 4..];
+    let pixel = |x: usize| {
+        let at = 4 * x;
+        [row[at], row[at + 1], row[at + 2], row[at + 3]]
+    };
+    // The edge pixels are the vertex colours; the middle is their blend, so
+    // the colour attribute and the interpolator both ran.
+    let left = pixel(0);
+    let right = pixel(7);
+    let middle = pixel(4);
+    assert!(left[0] > 200 && left[1] < 60, "left is red, got {left:?}");
+    assert!(right[1] > 200 && right[0] < 60, "right is green, got {right:?}");
+    assert!(
+        middle[0] > 60 && middle[0] < 200 && middle[1] > 60 && middle[1] < 200,
+        "the middle is an interpolation of red and green, got {middle:?}"
+    );
+    assert_eq!(left[3], 255, "alpha passes through");
+}
+
+/// The SPIR-V path's pipeline-creation costs (run with `--nocapture`): the
+/// first pipeline a process makes (cold: reflection plus the driver's compile
+/// into the shared `VkPipelineCache`) and repeats of the same description
+/// (warm: module creation, reflection and a cache hit). Translation itself is
+/// behind the shader cache and is a cache hit after the first call, so the
+/// difference is the driver's compile.
+#[test]
+fn spirv_pipeline_creation_costs() {
+    let Some(device) = test_device() else { return };
+    let Some(dxc) = dxc() else {
+        eprintln!("skipping: no native dxc");
+        return;
+    };
+    use std::time::Instant;
+
+    let spirv = compile(&dxc, "cost_spirv", "cs_6_6", CS, true);
+    let root = root_uav(&device);
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root)),
+        CS: bytecode(&spirv),
+        ..Default::default()
+    };
+    let cold = Instant::now();
+    let first: ID3D12PipelineState =
+        unsafe { device.CreateComputePipelineState(&desc) }.expect("cold pipeline");
+    let cold = cold.elapsed();
+    assert_eq!(first.pipeline_state().kind, PipelineKind::Compute);
+
+    let rounds = 200u32;
+    let started = Instant::now();
+    for _ in 0..rounds {
+        let pipeline: ID3D12PipelineState =
+            unsafe { device.CreateComputePipelineState(&desc) }.expect("warm pipeline");
+        assert_eq!(pipeline.pipeline_state().kind, PipelineKind::Compute);
+    }
+    let warm = started.elapsed() / rounds;
+    eprintln!(
+        "SPIR-V compute pipeline: cold {cold:?}, warm {warm:?} \
+         (mean of {rounds}; reflection runs on every creation, the driver compile is cached)"
+    );
+}
+
+/// A shader whose buffer sits at its own set-0 binding (dxc puts `register(u3)`
+/// at binding 3): the facade reflects that binding, maps its one root
+/// parameter onto it, and the dispatch writes through the buffer the root bind
+/// named. This is the interface-alignment proof: binding 3, not the root
+/// parameter's ordinal 0, is where the descriptor must land.
+#[test]
+fn a_shader_reads_the_binding_its_own_reflection_declares() {
+    let Some(device) = test_device() else { return };
+    let Some(dxc) = dxc() else {
+        eprintln!("skipping: no native dxc");
+        return;
+    };
+    const BOUND_CS: &str = r#"
+RWStructuredBuffer<uint> Out : register(u3);
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { Out[id.x] = id.x + 40u; }
+"#;
+    let spirv = compile(&dxc, "bound_cs", "cs_6_6", BOUND_CS, true);
+    // The root signature's parameter 0 is the buffer; its D3D12 register is
+    // irrelevant to the facade's mapping (the shader's reflection decides the
+    // Vulkan binding).
+    let root = root_uav(&device);
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: bytecode(&spirv),
+        ..Default::default()
+    };
+    let pipeline: ID3D12PipelineState =
+        unsafe { device.CreateComputePipelineState(&desc) }.expect("pipeline");
+    assert_eq!(pipeline.pipeline_state().kind, PipelineKind::Compute);
+
+    let storage = committed(
+        &device,
+        heap(D3D12_HEAP_TYPE_DEFAULT),
+        buffer_desc(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let readback = committed(
+        &device,
+        heap(D3D12_HEAP_TYPE_READBACK),
+        buffer_desc(256, D3D12_RESOURCE_FLAG_NONE),
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    let queue = queue(&device);
+    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+    let (_allocator, list) = allocator_and_list(&device);
+    unsafe {
+        list.ResourceBarrier(&[transition(&storage, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.SetComputeRootSignature(&root);
+        list.SetPipelineState(&pipeline);
+        list.SetComputeRootUnorderedAccessView(0, storage.GetGPUVirtualAddress());
+        list.Dispatch(2, 1, 1);
+        list.ResourceBarrier(&[transition(&storage, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.CopyBufferRegion(&readback, 0, &storage, 0, 8);
+        list.Close().expect("Close");
+    }
+    execute(&queue, list);
+    wait_for(&queue, &fence, 1);
+    let result = map_read(&readback, 8);
+    let values: Vec<u32> = result
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    assert_eq!(values, vec![40, 41], "the root bind reached binding 3");
+}

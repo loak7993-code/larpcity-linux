@@ -66,6 +66,17 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
 }
 
+impl Shader {
+    /// The title's console container, as it arrived.
+    ///
+    /// The Linux Vulkan facade decodes this (`translate_spirv`) instead of the
+    /// host DXIL the Windows path compiles; see `host::stage_bytecode`.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)

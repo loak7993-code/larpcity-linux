@@ -36,9 +36,10 @@
 //! The module's pipeline layout is fixed, and the host builds it from the
 //! module's decorations:
 //!
-//! * **Set 0, binding 0** is the push-constant block: a `Block` struct with
-//!   one member, `uint user_data[N]` (`ArrayStride` 4, `Offset` 0). `N` is
-//!   the user-data dwords the root signature's layout covers (the largest
+//! * The **push-constant block** is a `PushConstant`-storage variable (it
+//!   occupies no descriptor set or binding): a `Block` struct with one
+//!   member, `uint user_data[N]` (`ArrayStride` 4, `Offset` 0). `N` is the
+//!   user-data dwords the root signature's layout covers (the largest
 //!   `user_data + sgprs` of [`crate::native::RootParam`], and every dword a
 //!   constant-root `s_load`/`s_store` reads). Vulkan's `PushConstant` storage
 //!   is read-only, so the entry block copies the block to a `Private`
@@ -46,12 +47,21 @@
 //!   hardware SGPRs the layout names (see [`Lower::emit_entry`]), uses that
 //!   window. The copy is `N` loads and stores; a store updates the local
 //!   window only, as the console's user-data registers are registers.
-//! * **Set 1** holds the resources, one binding per entry of
-//!   [`crate::resource::Resources::descriptors`], in that order: binding `i`
-//!   is the descriptor the tracker recorded at `descriptors[i].site`. A
-//!   descriptor read at one place is therefore one binding even when the
-//!   same title view feeds several instructions (each use is its own entry,
-//!   and the host may bind the same range at several bindings).
+//! * **Descriptor set 0** holds the resources, one binding per **root
+//!   parameter**: binding `slot * 16 + range` (`Lower::binding_of`), where
+//!   `slot` is the parameter's index in the title's root signature and
+//!   `range` the position of the range in its table. Every descriptor that
+//!   traces to the same parameter is the same binding in every stage, which
+//!   is what the facade's single layout binds (a vertex and a pixel shader
+//!   that read the same parameter declare the same binding). A table range's
+//!   images and samplers are one runtime descriptor array at that binding,
+//!   indexed by the descriptor's ordinal in the range (its byte address over
+//!   the 32-byte increment); a buffer is a single descriptor, so only a fixed
+//!   entry at element 0 of a range is bound this way. Set 0 is the set the
+//!   D3D12 facade writes through `vkCmdPushDescriptorSetKHR`
+//!   (`d3d12_list::flush_roots`), which always pushes set 0; the facade
+//!   reflects the module's decorations to build the matching layout and binds
+//!   each root parameter at the same computed binding.
 //!   - A buffer read raw or with dwords (`buffer_load_dword*`,
 //!     `buffer_store_*`, `s_buffer_load_*`) is a `StorageBuffer` block of
 //!     one `uint[]`; `s_buffer_load` reads it too. A typed buffer
@@ -64,14 +74,14 @@
 //!     dimension, arrayedness and MSAA-ness come from the mimg `dim` field,
 //!     so 1D, 2D, 3D, cube, arrayed and MSAA images all map to the same
 //!     Vulkan type the title's view has.
-//!   - A descriptor loaded from a *table at a computed address* (the view
-//!     heap a root parameter points at) becomes a `RuntimeDescriptorArray`
-//!     binding (an unbounded array of the same element type) only when its
-//!     address is dynamic; the index is the descriptor's byte address in
-//!     that heap over 32 (the D3D12 descriptor increment), i.e. the array
-//!     index is the descriptor's ordinal in the range the root parameter
-//!     describes. The index is decorated `NonUniform` so drivers keep the
-//!     array access divergent; `SPV_EXT_descriptor_indexing` is declared.
+//!   - A descriptor loaded from a *table* (the view heap a root parameter
+//!     points at) becomes a `RuntimeDescriptorArray` binding (an unbounded
+//!     array of the same element type), whether its index is fixed or the
+//!     code computes it; the index is the descriptor's byte address in that
+//!     heap over 32 (the D3D12 descriptor increment), i.e. the array index
+//!     is the descriptor's ordinal in the range. The index is decorated
+//!     `NonUniform` so drivers keep the array access divergent;
+//!     `SPV_EXT_descriptor_indexing` is declared.
 //!   - Samplers follow the same rule (`OpTypeSampler`, arrayed when the
 //!     address is dynamic).
 //!
@@ -2260,14 +2270,19 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             let Some(rp) = l.x.native.layout.get(address.param) else {
                 return Err(unsupported_at(0, "a descriptor outside the root signature"));
             };
-            match address.dynamic {
-                None => Ok(Placement::Direct),
-                Some(dynamic) if rp.root == RootType::Table => Ok(Placement::Dynamic {
+            if matches!(rp.root, RootType::Table | RootType::ResourceHeap) {
+                // Every descriptor a table range holds is an element of the
+                // one binding the facade pushes that range at, whether the
+                // index is fixed or the code computes it.
+                return Ok(Placement::Dynamic {
                     param: address.param,
                     offset: address.offset,
                     first,
-                    dynamic: Some(dynamic),
-                }),
+                    dynamic: address.dynamic,
+                });
+            }
+            match address.dynamic {
+                None => Ok(Placement::Direct),
                 Some(_) => Err(unsupported_at(
                     0,
                     "a descriptor address computed from a root descriptor",
@@ -2286,13 +2301,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 }
                 from_address(self, address, *first)
             }
-            Source::Built { address, .. } => {
-                if address.dynamic.is_none() {
-                    Ok(Placement::Direct)
-                } else {
-                    from_address(self, *address, 0)
-                }
-            }
+            Source::Built { address, .. } => from_address(self, *address, 0),
             Source::Constant(_) => Err(unsupported_at(
                 0,
                 "a descriptor built from constants (it names no host view)",
@@ -2304,12 +2313,52 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         }
     }
 
-    /// The binding number of a direct descriptor: its index in the tracker's
-    /// descriptor list, which keeps every binding stable across the module.
-    fn direct_binding(&mut self, site: Site, role: Role, what: &'static str) -> Result<(usize, Descriptor, Placement), ShaderError> {
-        let (index, d) = self.descriptor_at(site, role, what)?;
+    /// The Vulkan binding of the root parameter at `layout_index`: the
+    /// D3D12 root parameter index times 16, plus the range's position in its
+    /// table. The facade numbers its bindings the same way
+    /// (`d3d12_root::from_parts`), so a binding names one root parameter in
+    /// every stage: a vertex and a pixel shader that both read the root
+    /// parameter at slot 3 declare binding 48, and the command list binds it
+    /// once.
+    fn binding_of(&self, layout_index: usize) -> u32 {
+        let Some(rp) = self.x.native.layout.get(layout_index) else {
+            return 0;
+        };
+        let range = self
+            .x
+            .native
+            .layout
+            .get(..layout_index)
+            .unwrap_or_default()
+            .iter()
+            .filter(|other| other.slot == rp.slot)
+            .count() as u32;
+        u32::from(rp.slot) * 16 + range
+    }
+
+    /// The layout index of the root parameter a descriptor traces to.
+    fn descriptor_param(&mut self, d: &Descriptor) -> Result<usize, ShaderError> {
+        match &d.source {
+            Source::Loaded { load, .. } => Ok(self.scalar_address(*load)?.param),
+            Source::Built { address, .. } => Ok(address.param),
+            _ => Err(unsupported_at(0, "a descriptor without a root parameter")),
+        }
+    }
+
+    /// The binding number of a descriptor: the root parameter it traces to
+    /// (`binding_of`), so every use of one root parameter is the same
+    /// binding across the module and across stages.
+    fn direct_binding(
+        &mut self,
+        site: Site,
+        role: Role,
+        what: &'static str,
+    ) -> Result<(u32, Descriptor, Placement), ShaderError> {
+        let (_, d) = self.descriptor_at(site, role, what)?;
         let placement = self.placement(&d)?;
-        Ok((index, d, placement))
+        let param = self.descriptor_param(&d)?;
+        let binding = self.binding_of(param);
+        Ok((binding, d, placement))
     }
 
     fn make_binding(&mut self, set: u32, binding: u32, ty: Id) -> Id {
@@ -2323,7 +2372,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
     fn make_storage_binding(&mut self, binding: u32, block: Id) -> Id {
         let ptr = self.f.module().pointer(StorageClass::StorageBuffer, block);
         let var = self.f.module().variable(ptr, StorageClass::StorageBuffer, None);
-        self.f.module().descriptor(var, 1, binding);
+        self.f.module().descriptor(var, 0, binding);
         var
     }
 
@@ -2395,7 +2444,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         if let Some(&b) = self.bindings.get(&(site, false)) {
             return Ok((b, shape));
         }
-        let (index, d, placement) = self.direct_binding(site, Role::Resource, "an untracked image")?;
+        let (binding, d, placement) = self.direct_binding(site, Role::Resource, "an untracked image")?;
         let name = inst.name();
         if (name.starts_with("image_load") || name == "image_get_resinfo")
             && self
@@ -2414,7 +2463,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let b = match placement {
             Placement::Direct => {
                 let ty = self.image_type(shape);
-                let var = self.make_binding(1, index as u32, ty);
+                let var = self.make_binding(0, binding, ty);
                 Binding { var, array: false, offset: 0, first: 0, dynamic: None }
             }
             Placement::Dynamic { param, offset, first, dynamic } => {
@@ -2431,7 +2480,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                         let rt = m.runtime_array(ty);
                         let ptr = m.pointer(StorageClass::UniformConstant, rt);
                         let var = m.variable(ptr, StorageClass::UniformConstant, None);
-                        m.descriptor(var, 1, index as u32);
+                        m.descriptor(var, 0, binding);
                         self.arrays.insert(key, var);
                         var
                     }
@@ -2448,11 +2497,11 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         if let Some(&b) = self.bindings.get(&(site, true)) {
             return Ok(b);
         }
-        let (index, _d, placement) = self.direct_binding(site, Role::Sampler, "an untracked sampler")?;
+        let (binding, _d, placement) = self.direct_binding(site, Role::Sampler, "an untracked sampler")?;
         let b = match placement {
             Placement::Direct => {
                 let ty = self.f.module().sampler();
-                let var = self.make_binding(1, index as u32, ty);
+                let var = self.make_binding(0, binding, ty);
                 Binding { var, array: false, offset: 0, first: 0, dynamic: None }
             }
             Placement::Dynamic { param, offset, first, dynamic } => {
@@ -2468,7 +2517,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                         let rt = m.runtime_array(smp);
                         let ptr = m.pointer(StorageClass::UniformConstant, rt);
                         let var = m.variable(ptr, StorageClass::UniformConstant, None);
-                        m.descriptor(var, 1, index as u32);
+                        m.descriptor(var, 0, binding);
                         self.arrays.insert(key, var);
                         var
                     }
@@ -2480,16 +2529,23 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         Ok(b)
     }
 
-    /// The handle a binding names at this point in the program.
-    fn binding_value(&mut self, b: Binding, ty: Id) -> Result<Id, ShaderError> {
+    /// The pointer a binding names at this point in the program: the variable
+    /// itself, or one element of its descriptor array.
+    fn binding_pointer(&mut self, b: Binding, ty: Id) -> Result<Id, ShaderError> {
         if !b.array {
-            return Ok(self.f.load(ty, b.var));
+            return Ok(b.var);
         }
         let index = self.binding_index(b.offset, b.first, b.dynamic)?;
         let ptr = self.f.module().pointer(StorageClass::UniformConstant, ty);
         let p = self.f.access_chain(ptr, b.var, &[index]);
         self.f.module().decorate(p, Decorate::NonUniform);
-        Ok(self.f.load(ty, p))
+        Ok(p)
+    }
+
+    /// The handle a binding names at this point in the program.
+    fn binding_value(&mut self, b: Binding, ty: Id) -> Result<Id, ShaderError> {
+        let ptr = self.binding_pointer(b, ty)?;
+        Ok(self.f.load(ty, ptr))
     }
 
     /// The writable user-data window, declared on first use: the
@@ -2942,20 +2998,24 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         if let Some(&b) = self.bindings.get(&(site, false)) {
             return Ok(b);
         }
-        let (index, _d, placement) =
+        let (binding, _d, placement) =
             self.direct_binding(site, Role::Resource, "an untracked buffer")?;
-        let b = match placement {
-            Placement::Direct => {
-                let (ty, _) = self.buffer_types();
-                let var = self.make_storage_binding(index as u32, ty);
-                Binding { var, array: false, offset: 0, first: 0, dynamic: None }
-            }
-            Placement::Dynamic { .. } => {
-                return Err(unsupported_at(
-                    at,
-                    "a buffer picked from a heap by a computed address",
-                ));
-            }
+        // A buffer is one descriptor, not an opaque array: a fixed entry of a
+        // table range can be bound directly (the facade's range binding reads
+        // element 0), but a computed entry or one past element 0 needs a
+        // descriptor array the SPIR-V buffer layout does not describe.
+        if let Placement::Dynamic { dynamic, offset, first, .. } = placement
+            && (dynamic.is_some() || (offset.wrapping_add(u32::from(first) * 4)) / 32 != 0)
+        {
+            return Err(unsupported_at(
+                at,
+                "a buffer past element 0 of a table, or picked from a heap by a computed address",
+            ));
+        }
+        let b = {
+            let (ty, _) = self.buffer_types();
+            let var = self.make_storage_binding(binding, ty);
+            Binding { var, array: false, offset: 0, first: 0, dynamic: None }
         };
         self.bindings.insert((site, false), b);
         Ok(b)
@@ -3060,21 +3120,33 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         } else {
             None
         };
-        let (binding_index, desc, placement) =
+        let (binding_number, desc, placement) =
             self.direct_binding(site, Role::Resource, "an untracked buffer")?;
+        let entry = match placement {
+            Placement::Dynamic { dynamic, offset, first, .. } => {
+                if dynamic.is_some() {
+                    return Err(unsupported_at(
+                        at,
+                        "a buffer picked from a heap by a computed address",
+                    ));
+                }
+                (offset.wrapping_add(u32::from(first) * 4)) / 32
+            }
+            Placement::Direct => 0,
+        };
         if typed {
             if *offen || *offset != 0 {
                 return Err(unsupported_at(at, "a typed buffer access at an offset"));
             }
-            let Placement::Direct = placement else {
+            if entry != 0 {
                 return Err(unsupported_at(
                     at,
-                    "a typed buffer picked from a heap by a computed address",
+                    "a typed buffer past element 0 of a table",
                 ));
-            };
+            }
             return self.typed_buffer(
                 inst,
-                binding_index,
+                binding_number,
                 *format,
                 d16,
                 count,
@@ -3098,14 +3170,14 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let binding = match self.bindings.get(&(site, false)) {
             Some(&b) => b,
             None => {
-                let Placement::Direct = placement else {
+                if entry != 0 {
                     return Err(unsupported_at(
                         at,
-                        "a buffer picked from a heap by a computed address",
+                        "a buffer past element 0 of a table",
                     ));
-                };
+                }
                 let (ty, _) = self.buffer_types();
-                let var = self.make_storage_binding(binding_index as u32, ty);
+                let var = self.make_storage_binding(binding_number, ty);
                 let b = Binding { var, array: false, offset: 0, first: 0, dynamic: None };
                 self.bindings.insert((site, false), b);
                 b
@@ -3209,7 +3281,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
     fn typed_buffer(
         &mut self,
         inst: &Inst,
-        binding: usize,
+        binding: u32,
         format: Option<u8>,
         d16: bool,
         channels: u32,
@@ -3236,7 +3308,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             format: fmt,
         };
         let ty = self.image_type(shape);
-        let var = self.make_binding(1, binding as u32, ty);
+        let var = self.make_binding(0, binding, ty);
         let image = self.f.load(ty, var);
         let index = match element {
             Some(x) => x,
@@ -3740,13 +3812,13 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let ty = self.image_type(shape);
         let image = self.binding_value(binding, ty)?;
         if let Some(op) = name.strip_prefix("image_atomic_") {
-            if binding.array {
-                return Err(unsupported_at(at, "an image atomic through a descriptor array"));
-            }
             if dmask == 3 && op != "cmpswap" {
                 return Err(unsupported_at(at, "a 64-bit image atomic"));
             }
-            return self.image_atomic(inst, regs, shape, binding.var, dmask, op, cache.glc, guard);
+            // `OpImageTexelPointer` wants the image *pointer*, not its loaded
+            // handle: the variable, or one element of a table range's array.
+            let pointer = self.binding_pointer(binding, ty)?;
+            return self.image_atomic(inst, regs, shape, pointer, dmask, op, cache.glc, guard);
         }
         if name == "image_get_resinfo" {
             return self.image_resinfo(inst, regs, shape, image, dmask, guard);

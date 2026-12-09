@@ -843,13 +843,16 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            stages
+                .get(i)
+                .and_then(|&(s, _, quad)| translation(s, quad).map(|t| (s, t, quad)))
+                .map_or(D3D12_SHADER_BYTECODE::default(), |(s, t, quad)| {
+                    let bytes = stage_bytecode(s, &t.host.dxil, t.replaced, quad);
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    }
+                })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
@@ -1351,6 +1354,44 @@ fn mesh_pipeline(
 /// description at.
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
+}
+
+/// The bytes pipeline creation hands the host for one stage.
+///
+/// Windows compiles the translated host DXIL, as it always has: the bytes are
+/// the translation's. On Linux the Vulkan facade cannot turn host DXIL into
+/// SPIR-V (there is no DXIL->SPIR-V codegen here), but the title's *console
+/// container* is exactly what `larp_shader::emit::translate_spirv` decodes:
+/// its `DXIL` part carries the console's `XDAT`/`FSSM` programs. Hand that to
+/// the facade instead, and the SPIR-V path starts from the original program
+/// rather than from a host re-emission of it.
+///
+/// Two stages stay host DXIL on every host because they are not the title's
+/// program: a `shader_replace` replacement (`replaced`, code our side wrote)
+/// and the quad-mask pixel variant (`quad`, generated here from the first
+/// stage). Neither has a console container to translate.
+///
+/// Blob names and the caches keep using the translation's DXIL (the `dxil`
+/// closure), so their identity does not change with this selection.
+pub(crate) fn stage_bytecode<'a>(
+    shader: &'a super::Shader,
+    dxil: &'a [u8],
+    replaced: bool,
+    quad: bool,
+) -> &'a [u8] {
+    #[cfg(windows)]
+    {
+        let _ = (shader, replaced, quad);
+        dxil
+    }
+    #[cfg(not(windows))]
+    {
+        if replaced || quad {
+            dxil
+        } else {
+            shader.container()
+        }
+    }
 }
 
 fn root_signature(
