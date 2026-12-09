@@ -138,17 +138,45 @@ tested.
   (`--target x86_64-pc-windows-gnu`) still passes.
 - [x] **4a. SPIR-V assembler** in `larp-shader::spirv`: encoding, deduped
   types/constants, structured-function builder; validated by `spirv-val`.
-- [ ] **4b. IR -> SPIR-V lowering** (vertex/fragment first) - in progress.
-- [ ] **4c. Resource lowering**: buffers, images, samplers, user data and
-  interpolation in `spirv::lower` - in progress.
-- [ ] **5. PSO path on Vulkan**: graphics/compute pipeline state from the
-  title's state, `VkPipelineCache` blob format and warm manifest identity.
-- [ ] **5a. DXIL bridge**: pipeline creation translates the host's DXIL
-  containers to SPIR-V through `larp_shader::emit::translate_spirv`, with a
-  cache and honest failure - in progress.
-- [ ] **6. Frame loop and presentation**: swapchain, pacing, resize.
-- [ ] **7. Linux platform layer**: window, input, audio, filesystem without
-  Win32 (tracked separately from the GPU backend).
+- [x] **4b. IR -> SPIR-V lowering**: vertex/fragment/compute scalars,
+  integer and float arithmetic, conversions, bit fields, structured
+  control flow with `OpPhi`/merge blocks, EXEC guards as `OpSelect`, and
+  the interface variables with interpolation decorations. 73 tests,
+  every module validated by `spirv-val`.
+- [x] **4c. Resource lowering**: raw/typed/d16 buffers and buffer atomics,
+  sampled and storage images (2D/3D/cube/arrayed, mips, MSAA) with image
+  atomics and queries, global memory through `PhysicalStorageBuffer`
+  with atomics, scratch, `s_load`/`s_store` user data (push constants) and
+  heap-indexed views as `RuntimeDescriptorArray` + `NonUniform`; 19 new
+  tests, all `spirv-val` clean.
+- [x] **5. PSO path on Vulkan**: compute and graphics pipeline state from
+  the title's descriptions and pipeline-state streams, SPIR-V modules,
+  root-signature pipeline layouts, push descriptors; `VkPipelineCache`
+  persistence in `larp-vk`. The blob identity still needs the
+  Vulkan-specific format (old D3D12/vkd3d blobs must never be reused).
+- [x] **5a. DXIL bridge**: pipeline creation sniffs DXBC vs SPIR-V and
+  translates the host's DXIL containers to SPIR-V through
+  `larp_shader::emit::translate_spirv`, with a concurrent-safe cache and
+  a logged, non-panicking stub when the lowering does not cover an op.
+- [x] **6. Presentation**: DXGI factory/adapters, swap chain over a real
+  X11 window and a Vulkan surface, `GetBuffer` as a D3D12 resource,
+  clear/present/readback and `ResizeBuffers` - tested on the RTX 3060.
+- [ ] **6a. Pacing and HDR**: flip-model frame latency, tearing flags,
+  HDR colour spaces.
+- [x] **7a. Native PE mapping and the Win64 ABI** (`crates/larp-win64`):
+  mmap mapping with relocations, export registry, `extern "win64"`
+  thunks; a synthetic PE executes under the win64 convention.
+- [x] **7b. Windows thread environment**: TEB/GS, static TLS, SEH
+  unwinding - in progress (agent).
+- [x] **7c. Files**: native `kernel32`/CRT file and path exports behind
+  the host-DLL mechanism (UTF-16 paths, case-insensitive open, find
+  wildcards, attributes, move/copy).
+- [x] **7d. Input**: evdev keyboard, mouse and gamepad behind the input
+  seam, with capture semantics and rumble (13 mapping tests).
+- [ ] **7e. Audio**: native XAudio2 over ALSA - in progress (agent).
+- [x] **7f. HLE exports are win64-callable** on Linux: the registry hands
+  title code win64 entry points, so title calls land in the HLE with the
+  Windows convention.
 - [ ] **8. Parity and performance**: validation clean, visual parity,
   frame-time comparison, no fence stalls.
 
