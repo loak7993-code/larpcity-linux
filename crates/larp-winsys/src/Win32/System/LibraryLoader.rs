@@ -162,6 +162,18 @@ pub unsafe fn LoadLibraryW(lplibfilename: PCWSTR) -> HMODULE {
 /// # Safety
 /// As Win32: `lplibfilename` must be a NUL-terminated string.
 pub unsafe fn LoadLibraryA(lplibfilename: PCSTR) -> HMODULE {
+    // The facade answers the Windows DLLs larp-hle forwards to the host
+    // (`kernel32.dll`, `ucrtbase.dll`, the api-set names) from its native
+    // export tables, so a title's file/CRT calls land there instead of on a
+    // `dlopen` that cannot find them. Every other name is loaded by the
+    // facade through `dlopen` just as before.
+    // SAFETY: the caller passed a NUL-terminated narrow string.
+    let module = unsafe {
+        larp_winapi::Win32::library::sys::LoadLibraryExA(lplibfilename, None, 0)
+    };
+    if !module.is_null() {
+        return module;
+    }
     let Some(name) = ansi_to_string(lplibfilename) else {
         set_last_error(crate::Win32::Foundation::ERROR_INVALID_PARAMETER);
         return core::ptr::null_mut();
@@ -243,6 +255,23 @@ pub unsafe fn GetProcAddress(hmodule: HMODULE, lpprocname: PCSTR) -> FARPROC {
     if hmodule.is_null() || lpprocname.is_null() {
         return None;
     }
+    // `MAKEINTRESOURCE(n)`: an ordinal, not a string pointer.
+    if (lpprocname as usize) < 0x10000 {
+        return None;
+    }
+    // The facade resolves the native export tables (and `dlsym`s the rest).
+    // SAFETY: the caller passed a NUL-terminated symbol name.
+    let exported = unsafe {
+        larp_winapi::Win32::library::sys::GetProcAddress(hmodule, lpprocname)
+    };
+    if exported.is_some() {
+        return exported;
+    }
+    // A built-in module is not a `dlopen` handle; the facade answered the
+    // lookup (a miss is a miss).
+    if larp_winapi::Win32::library::is_builtin_module(hmodule) {
+        return None;
+    }
     let symbol = unsafe { libc::dlsym(hmodule, lpprocname.cast()) };
     if symbol.is_null() {
         None
@@ -267,6 +296,13 @@ pub unsafe fn FreeLibrary(hlibmodule: HMODULE) -> BOOL {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(hlibmodule as usize));
+    // The facade knows the built-in tables (pseudo handles that must not
+    // reach `dlclose`); everything else is a real loader handle.
+    // SAFETY: the caller passed a handle from `LoadLibrary`.
+    let facade = unsafe { larp_winapi::Win32::library::sys::FreeLibrary(hlibmodule) };
+    if facade != 0 {
+        return facade.0;
+    }
     if unsafe { libc::dlclose(hlibmodule) } == 0 {
         TRUE
     } else {
@@ -294,6 +330,17 @@ pub unsafe fn GetModuleHandleW(lpmodulename: PCWSTR) -> HMODULE {
 /// # Safety
 /// As Win32: `lpmodulename`, if non-null, must be a NUL-terminated string.
 pub unsafe fn GetModuleHandleA(lpmodulename: PCSTR) -> HMODULE {
+    if !lpmodulename.is_null() {
+        // The built-in Windows DLLs are answered natively: hand back the
+        // facade's pseudo module so `GetProcAddress` finds the tables.
+        // SAFETY: the caller passed a NUL-terminated name.
+        let builtin = unsafe {
+            larp_winapi::Win32::library::sys::GetModuleHandleA(lpmodulename)
+        };
+        if !builtin.is_null() {
+            return builtin;
+        }
+    }
     if lpmodulename.is_null() {
         return main_module();
     }

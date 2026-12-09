@@ -55,6 +55,12 @@ fn builtin(name: &str) -> bool {
     .any(|prefix| base.starts_with(prefix))
 }
 
+/// Whether `module` is the pseudo handle that names the native export
+/// tables (not a `dlopen` handle: it must never reach `dlsym`/`dlclose`).
+pub fn is_builtin_module(module: HMODULE) -> bool {
+    module as usize == BUILTIN_MODULE
+}
+
 /// Loads by Windows name: the built-in table first, then `dlopen`.
 fn load(name: &str) -> HMODULE {
     if builtin(name) {
@@ -237,7 +243,13 @@ pub mod sys {
     /// # Safety
     /// `lpprocname` must be a NUL-terminated narrow string.
     pub unsafe fn GetProcAddress(hmodule: HMODULE, lpprocname: PCSTR) -> FARPROC {
-        if hmodule.is_null() {
+        if hmodule.is_null() || lpprocname.is_null() {
+            return None;
+        }
+        // `MAKEINTRESOURCE(n)` passes the ordinal as the pointer: there is no
+        // string to read, and the native tables are by name only.
+        if (lpprocname as usize) < 0x10000 {
+            SetLastError(ERROR_PROC_NOT_FOUND);
             return None;
         }
         let name = narrow_to_string(lpprocname)?;
