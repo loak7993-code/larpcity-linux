@@ -36,6 +36,18 @@ and shader-compile hitches).
 Run them with `--release` and `--nocapture`; each prints ns/op and the
 frame-loop mean.
 
+## What the numbers do not say yet
+
+- The frame-loop figures are **recording** cost for 100 compute dispatches,
+  not a draw-heavy frame, and they exclude fence waits (which are printed
+  separately and were seen to track the GPU, not the facade). They need a
+  p50/p99 breakdown and an output check (the dispatch result) before they
+  can prioritise frame-pacing work.
+- The descriptor-table benchmark records and closes a list without
+  submitting it: it measures the CPU write path, not GPU behaviour.
+- In-game frame time, crash-freedom over a soak, and the 10-30% target are
+  unmeasured until the title runs.
+
 ## Rules that keep the numbers honest
 
 - Compare the same machine, driver, build profile and workload.
@@ -74,10 +86,10 @@ D3D12 facade recording (`e958364`), release, same machine:
 | Workload | Before | After | Change |
 |---|---:|---:|---:|
 | compute root UAV + dispatch + barrier, per draw | 1348 ns | 1245 ns | -7.6% |
-| 64-entry descriptor table + draw | 3429 ns | 439 ns | **-87% (7.8x)** |
+| 64-entry descriptor table + draw (recorded, not submitted) | 3429 ns | 439 ns | **-87% (7.8x)** |
 | address resolution among 2048 buffers | 9304 ns | 745 ns | **-92% (12.5x)** |
-| frame loop, 100 draws, depth 1 | 40.6 us | 33.4 us | -17.7% |
-| frame loop, 100 draws, depth 3 | 40.9 us | 31.3 us | -23.5% |
+| frame loop, 100 compute dispatches, depth 1 (recording) | 40.6 us | 33.4 us | -17.7% |
+| frame loop, 100 compute dispatches, depth 3 (recording) | 40.9 us | 31.3 us | -23.5% |
 | submit, 32 empty lists | 5.0 us | 4.3 us | -14.8% |
 
 Mechanisms: the device's resource registry became a GPU-address interval

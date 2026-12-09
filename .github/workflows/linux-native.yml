@@ -1,0 +1,63 @@
+name: Linux native
+
+# The port builds and tests natively on Linux: no Wine, no Proton, no
+# vkd3d-proton. This job is the part a hosted runner can prove - the
+# workspace compiles for x86_64-unknown-linux-gnu, the pure crates' tests
+# pass, and the Windows cross-check still succeeds. The GPU suites need a
+# Vulkan device and an X display; run `tools/check-linux.sh all` on a
+# self-hosted machine for those.
+
+on:
+  push:
+    branches:
+      - 'linux/**'
+      - main
+      - linux-test
+  pull_request:
+    branches:
+      - 'linux/**'
+      - main
+      - linux-test
+
+concurrency:
+  group: linux-native-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Workspace check, pure tests and Windows cross-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain and the Windows target
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" \
+            --profile minimal --component rustfmt
+          rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-gnu
+
+      - name: Install the X11 and Vulkan build inputs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev \
+            libvulkan-dev vulkan-tools spirv-tools xvfb
+
+      - name: Workspace check (Linux)
+        run: cargo check --workspace --target x86_64-unknown-linux-gnu
+
+      - name: Windows cross-check (the port must not change Windows behaviour)
+        run: |
+          for crate in larp-gpu larp-winapi larp-loader larp-hle; do
+            cargo check -p "$crate" --target x86_64-pc-windows-gnu
+          done
+
+      - name: Tests that need no GPU or display
+        run: |
+          spirv-val --version
+          cargo test -p larp-shader
+          cargo test -p larp-win64
+          cargo test -p larp-winsys --lib
