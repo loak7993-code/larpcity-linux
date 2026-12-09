@@ -13,6 +13,7 @@
 //! `TODO(port): descriptor-buffer addresses` would put the GPU handle on the
 //! heap's descriptor buffer.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -23,13 +24,13 @@ use larp_vk::sampler::{Sampler, SamplerInfo};
 
 use crate::Win32::Foundation::*;
 use crate::Win32::Graphics::Direct3D12::{
-    D3D12_CONSTANT_BUFFER_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC,
-    D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_FLAGS, D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_SAMPLER_DESC,
-    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC, D3D12_BUFFER_SRV_FLAG_RAW,
-    D3D12_BUFFER_UAV_FLAG_RAW,
+    D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_CONSTANT_BUFFER_VIEW_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DESCRIPTOR_HEAP_DESC,
+    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_FLAGS,
+    D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RENDER_TARGET_VIEW_DESC,
+    D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
 };
 use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use crate::core::{Error, Param, Result};
@@ -149,8 +150,20 @@ impl View {
     /// The image view, making it on first use.
     pub fn image_view(&mut self) -> Option<vk::ImageView> {
         match self {
-            View::SrvImage { resource, format, view_type, range, view }
-            | View::UavImage { resource, format, view_type, range, view } => {
+            View::SrvImage {
+                resource,
+                format,
+                view_type,
+                range,
+                view,
+            }
+            | View::UavImage {
+                resource,
+                format,
+                view_type,
+                range,
+                view,
+            } => {
                 if view.is_none() {
                     let state = match &resource.kind {
                         super::Kind::Resource(state) => state,
@@ -160,14 +173,26 @@ impl View {
                 }
                 *view
             }
-            View::Rtv { resource, format, range, view }
-            | View::Dsv { resource, format, range, view } => {
+            View::Rtv {
+                resource,
+                format,
+                range,
+                view,
+            }
+            | View::Dsv {
+                resource,
+                format,
+                range,
+                view,
+            } => {
                 if view.is_none() {
                     let state = match &resource.kind {
                         super::Kind::Resource(state) => state,
                         _ => return None,
                     };
-                    *view = state.make_view(*format, vk::ImageViewType::TYPE_2D, *range).ok();
+                    *view = state
+                        .make_view(*format, vk::ImageViewType::TYPE_2D, *range)
+                        .ok();
                 }
                 *view
             }
@@ -179,8 +204,18 @@ impl View {
     pub fn buffer_range(&self) -> Option<(vk::Buffer, u64, u64)> {
         match self {
             View::Cbv { .. } => None,
-            View::SrvBuffer { resource, offset, range, .. }
-            | View::UavBuffer { resource, offset, range, .. } => {
+            View::SrvBuffer {
+                resource,
+                offset,
+                range,
+                ..
+            }
+            | View::UavBuffer {
+                resource,
+                offset,
+                range,
+                ..
+            } => {
                 let state = match &resource.kind {
                     super::Kind::Resource(state) => state,
                     _ => return None,
@@ -208,6 +243,9 @@ pub struct DescriptorHeapState {
     /// The tagged base of the GPU handle range.
     pub gpu_base: u64,
     pub slots: Mutex<Vec<Option<View>>>,
+    /// Bumped whenever a descriptor is written: a bind that cached the
+    /// views a table named can tell whether they changed since.
+    generation: AtomicU64,
     /// Samplers made for this heap, destroyed with it.
     samplers: Mutex<Vec<vk::Sampler>>,
 }
@@ -222,7 +260,9 @@ impl DescriptorHeapState {
     }
 
     pub fn shader_visible(&self) -> bool {
-        self.desc.Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+        self.desc
+            .Flags
+            .contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
     }
 
     /// The index a CPU handle names in this heap, if it names one.
@@ -266,25 +306,50 @@ impl DescriptorHeapState {
             .and_then(|slot| slot.clone())
     }
 
+    /// Runs `f` on the view at `index` while the heap is locked: no clone of
+    /// the view (and of the resource it names) per bind.
+    pub fn with_view<R>(&self, index: u32, f: impl FnOnce(Option<&mut View>) -> R) -> R {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(slots.get_mut(index as usize).and_then(|slot| slot.as_mut()))
+    }
+
+    /// How many descriptor writes this heap has seen: a table bind is only
+    /// re-materialized when this changed since it was last pushed.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn touch(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// The kind at `index`.
     pub fn kind(&self, index: u32) -> ViewKind {
-        self.view(index).map(|view| view.kind()).unwrap_or(ViewKind::Empty)
+        self.view(index)
+            .map(|view| view.kind())
+            .unwrap_or(ViewKind::Empty)
     }
 
     /// Replaces the view at `index`.
     pub fn set(&self, index: u32, view: Option<View>) -> Result<()> {
-        let mut slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let slot = slots
             .get_mut(index as usize)
             .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         *slot = view;
+        self.touch();
         Ok(())
     }
 
     /// The materialized image view at `index`, if the view has one.
     pub fn image_view(&self, index: u32) -> Option<vk::ImageView> {
-        let mut slots = self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        slots.get_mut(index as usize)?.as_mut()?.image_view()
+        self.with_view(index, |view| view?.image_view())
     }
 }
 
@@ -328,13 +393,17 @@ pub fn create(device: &Device, desc: &D3D12_DESCRIPTOR_HEAP_DESC) -> Result<Desc
         cpu_base: CPU_BASE + (id as usize) * 0x1_0000,
         gpu_base: GPU_BASE + id * 0x1_0000,
         slots: Mutex::new(vec![None; desc.NumDescriptors as usize]),
+        generation: AtomicU64::new(0),
         samplers: Mutex::new(Vec::new()),
     })
 }
 
 impl ID3D12Device {
     /// Creates a descriptor heap and registers it for handle resolution.
-    pub fn CreateDescriptorHeap<T>(&self, pdescriptorheapdesc: *const D3D12_DESCRIPTOR_HEAP_DESC) -> Result<T>
+    pub fn CreateDescriptorHeap<T>(
+        &self,
+        pdescriptorheapdesc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+    ) -> Result<T>
     where
         T: crate::core::FromObject,
     {
@@ -401,7 +470,9 @@ pub fn heap_of_cpu_object(
         return Err(Error::from_hresult(E_INVALIDARG));
     };
     let registry = device.descriptor_heaps();
-    let heaps = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let heaps = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for weak in heaps.iter() {
         if let Some(heap) = weak.upgrade()
             && let super::Kind::DescriptorHeap(state) = &heap.kind
@@ -421,24 +492,85 @@ pub fn heap_of_cpu(
     heap_of_cpu_object(&device.object_arc(), handle)
 }
 
+/// GPU-address interval index over the resources of each device: a map keyed
+/// by base address, searched by range, so resolving an address is O(log n)
+/// instead of a scan of the device's whole registry.
+///
+/// The device registry itself (in `DeviceState`) stays authoritative; this is
+/// a side index updated on registration and pruned of dead entries lazily.
+/// Entries are keyed by the device object they were registered on (a weak
+/// reference, compared by identity), so resources of different devices never
+/// resolve into each other.
+static RESOURCE_INDEX: Mutex<Vec<DeviceResources>> = Mutex::new(Vec::new());
+
+struct DeviceResources {
+    device: Weak<Object>,
+    by_address: BTreeMap<u64, Weak<Object>>,
+    /// Registrations since dead entries were last purged.
+    since_purge: usize,
+}
+
+fn index_lock() -> std::sync::MutexGuard<'static, Vec<DeviceResources>> {
+    RESOURCE_INDEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The index of `device_object`, made on first use.
+fn device_resources<'a>(
+    devices: &'a mut Vec<DeviceResources>,
+    device_object: &Arc<Object>,
+) -> &'a mut DeviceResources {
+    let at = devices.iter().position(|entry| {
+        entry
+            .device
+            .upgrade()
+            .is_some_and(|device| Arc::ptr_eq(&device, device_object))
+    });
+    let at = match at {
+        Some(at) => at,
+        None => {
+            // Devices whose object is gone can never be asked for again.
+            devices.retain(|entry| entry.device.strong_count() > 0);
+            devices.push(DeviceResources {
+                device: Arc::downgrade(device_object),
+                by_address: BTreeMap::new(),
+                since_purge: 0,
+            });
+            devices.len() - 1
+        }
+    };
+    &mut devices[at]
+}
+
 /// Finds the resource whose GPU address range contains `address`.
 pub fn resource_at(device_object: &Arc<Object>, address: u64) -> Option<Arc<Object>> {
-    let super::Kind::Device(device) = &device_object.kind else {
+    if address == 0 {
         return None;
-    };
-    let registry = device.resources();
-    let resources = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    for weak in resources.iter() {
-        if let Some(object) = weak.upgrade()
-            && let super::Kind::Resource(resource) = &object.kind
-        {
-            let base = resource.gpu_address();
-            if base != 0 && address >= base && address < base + resource.size() {
-                return Some(object);
+    }
+    let mut devices = index_lock();
+    let entry = devices.iter_mut().find(|entry| {
+        entry
+            .device
+            .upgrade()
+            .is_some_and(|device| Arc::ptr_eq(&device, device_object))
+    })?;
+    loop {
+        let (&base, weak) = entry.by_address.range(..=address).next_back()?;
+        match weak.upgrade() {
+            Some(object) => {
+                // Live buffer ranges never overlap, so the last range
+                // starting at or before the address is the only candidate.
+                let super::Kind::Resource(resource) = &object.kind else {
+                    return None;
+                };
+                return (address < base + resource.size()).then_some(object);
+            }
+            None => {
+                entry.by_address.remove(&base);
             }
         }
     }
-    None
 }
 
 /// Finds the heap a GPU handle belongs to among `heaps`.
@@ -472,7 +604,9 @@ fn resource_of<S: Param<ID3D12Resource>>(resource: S) -> Option<ID3D12Resource> 
 impl ID3D12Device {
     fn descriptor_heap(&self, index: u32) -> Result<(Arc<Object>, Option<View>)> {
         let registry = self.device_state().descriptor_heaps();
-        let heaps = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let heaps = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for weak in heaps.iter() {
             if let Some(heap) = weak.upgrade()
                 && let super::Kind::DescriptorHeap(state) = &heap.kind
@@ -486,9 +620,15 @@ impl ID3D12Device {
 
     /// The CPU handle of the descriptor at `index` of the heap registered
     /// first for `ty` (a helper for tests; D3D12 callers hold handles).
-    pub(crate) fn descriptor_handle(&self, heap_index: usize, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    pub(crate) fn descriptor_handle(
+        &self,
+        heap_index: usize,
+        index: u32,
+    ) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         let registry = self.device_state().descriptor_heaps();
-        let heaps = registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let heaps = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let heap = heaps.get(heap_index)?.upgrade()?;
         cpu_at(&heap, index)
     }
@@ -517,13 +657,16 @@ impl ID3D12Device {
         let Ok((src_heap, src_index)) = heap_of_cpu(self, srcdescriptorrangestart) else {
             return;
         };
-        let (super::Kind::DescriptorHeap(dest,), super::Kind::DescriptorHeap(src,)) =
+        let (super::Kind::DescriptorHeap(dest), super::Kind::DescriptorHeap(src)) =
             (&dest_heap.kind, &src_heap.kind)
         else {
             return;
         };
         if Arc::ptr_eq(&dest_heap, &src_heap) {
-            let mut slots = dest.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut slots = dest
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for i in 0..numdescriptors as usize {
                 let (Some(from), Some(to)) = (
                     slots.get(src_index as usize + i).cloned(),
@@ -533,9 +676,16 @@ impl ID3D12Device {
                 };
                 *to = from;
             }
+            dest.touch();
         } else {
-            let src_slots = src.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut dest_slots = dest.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let src_slots = src
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut dest_slots = dest
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for i in 0..numdescriptors as usize {
                 let (Some(from), Some(to)) = (
                     src_slots.get(src_index as usize + i).cloned(),
@@ -545,6 +695,7 @@ impl ID3D12Device {
                 };
                 *to = from;
             }
+            dest.touch();
         }
     }
 
@@ -687,10 +838,26 @@ pub fn sampler_info(desc: &D3D12_SAMPLER_DESC) -> SamplerInfo {
     // here the common cases are enough for recording.
     let filter = desc.Filter.0;
     let (mag, min, mip) = match filter & 0x3 {
-        0 => (vk::Filter::NEAREST, vk::Filter::NEAREST, vk::SamplerMipmapMode::NEAREST),
-        1 => (vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::NEAREST),
-        2 => (vk::Filter::NEAREST, vk::Filter::NEAREST, vk::SamplerMipmapMode::LINEAR),
-        _ => (vk::Filter::LINEAR, vk::Filter::LINEAR, vk::SamplerMipmapMode::LINEAR),
+        0 => (
+            vk::Filter::NEAREST,
+            vk::Filter::NEAREST,
+            vk::SamplerMipmapMode::NEAREST,
+        ),
+        1 => (
+            vk::Filter::LINEAR,
+            vk::Filter::LINEAR,
+            vk::SamplerMipmapMode::NEAREST,
+        ),
+        2 => (
+            vk::Filter::NEAREST,
+            vk::Filter::NEAREST,
+            vk::SamplerMipmapMode::LINEAR,
+        ),
+        _ => (
+            vk::Filter::LINEAR,
+            vk::Filter::LINEAR,
+            vk::SamplerMipmapMode::LINEAR,
+        ),
     };
     info.mag_filter = mag;
     info.min_filter = min;
@@ -759,27 +926,45 @@ fn view_range(
     vk::ImageSubresourceRange::default()
         .aspect_mask(aspect)
         .base_mip_level(mip)
-        .level_count(if mips == 0 { u32::MAX } else { mips }.min(state.desc.MipLevels.max(1) as u32))
+        .level_count(
+            if mips == 0 { u32::MAX } else { mips }.min(state.desc.MipLevels.max(1) as u32),
+        )
         .base_array_layer(first_layer)
-        .layer_count(if layers == 0 { u32::MAX } else { layers }.min(state.desc.DepthOrArraySize.max(1) as u32))
+        .layer_count(
+            if layers == 0 { u32::MAX } else { layers }
+                .min(state.desc.DepthOrArraySize.max(1) as u32),
+        )
 }
 
-fn srv_of(resource: &ID3D12Resource, desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>) -> Option<View> {
+fn srv_of(
+    resource: &ID3D12Resource,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+) -> Option<View> {
     let state = resource.resource_state();
     let object = resource.object_arc();
     let desc = desc.unwrap_or_default();
-    let format = if desc.Format.0 == 0 { state.desc.Format } else { desc.Format };
+    let format = if desc.Format.0 == 0 {
+        state.desc.Format
+    } else {
+        desc.Format
+    };
     if state.is_buffer() {
         let (first, count, stride) = match desc.ViewDimension.0 {
             1 => {
                 // SAFETY: the union's active member is the buffer for this
                 // dimension.
                 let buffer = unsafe { desc.Anonymous.Buffer };
-                (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride)
+                (
+                    buffer.FirstElement,
+                    buffer.NumElements,
+                    buffer.StructureByteStride,
+                )
             }
             _ => (0, 0, 0),
         };
-        let element = stride.max(super::d3d12_format::texel_size(format).unwrap_or(4) as u32).max(1);
+        let element = stride
+            .max(super::d3d12_format::texel_size(format).unwrap_or(4) as u32)
+            .max(1);
         let offset = state.gpu_address() + first * element as u64;
         let range = if count == 0 {
             state.size().saturating_sub(first * element as u64)
@@ -802,7 +987,12 @@ fn srv_of(resource: &ID3D12Resource, desc: Option<D3D12_SHADER_RESOURCE_VIEW_DES
         5 => {
             // SAFETY: the union's active member is Texture2DArray here.
             let tex = unsafe { desc.Anonymous.Texture2DArray };
-            (tex.MostDetailedMip, tex.MipLevels, tex.FirstArraySlice, tex.ArraySize)
+            (
+                tex.MostDetailedMip,
+                tex.MipLevels,
+                tex.FirstArraySlice,
+                tex.ArraySize,
+            )
         }
         _ => (0, 0, 0, 0),
     };
@@ -815,22 +1005,35 @@ fn srv_of(resource: &ID3D12Resource, desc: Option<D3D12_SHADER_RESOURCE_VIEW_DES
     })
 }
 
-fn uav_of(resource: &ID3D12Resource, desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>) -> Option<View> {
+fn uav_of(
+    resource: &ID3D12Resource,
+    desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> Option<View> {
     let state = resource.resource_state();
     let object = resource.object_arc();
     let desc = desc.unwrap_or_default();
-    let format = if desc.Format.0 == 0 { state.desc.Format } else { desc.Format };
+    let format = if desc.Format.0 == 0 {
+        state.desc.Format
+    } else {
+        desc.Format
+    };
     if state.is_buffer() {
         let (first, count, stride) = match desc.ViewDimension.0 {
             1 => {
                 // SAFETY: the union's active member is the buffer for this
                 // dimension.
                 let buffer = unsafe { desc.Anonymous.Buffer };
-                (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride)
+                (
+                    buffer.FirstElement,
+                    buffer.NumElements,
+                    buffer.StructureByteStride,
+                )
             }
             _ => (0, 0, 0),
         };
-        let element = stride.max(super::d3d12_format::texel_size(format).unwrap_or(4) as u32).max(1);
+        let element = stride
+            .max(super::d3d12_format::texel_size(format).unwrap_or(4) as u32)
+            .max(1);
         let offset = state.gpu_address() + first * element as u64;
         let range = if count == 0 {
             state.size().saturating_sub(first * element as u64)
@@ -869,7 +1072,11 @@ fn uav_of(resource: &ID3D12Resource, desc: Option<D3D12_UNORDERED_ACCESS_VIEW_DE
 fn rtv_of(resource: &ID3D12Resource, desc: Option<D3D12_RENDER_TARGET_VIEW_DESC>) -> Option<View> {
     let state = resource.resource_state();
     let desc = desc.unwrap_or_default();
-    let format = if desc.Format.0 == 0 { state.desc.Format } else { desc.Format };
+    let format = if desc.Format.0 == 0 {
+        state.desc.Format
+    } else {
+        desc.Format
+    };
     let (mip, layer, layers) = match desc.ViewDimension.0 {
         4 => {
             // SAFETY: the union's active member is Texture2D here.
@@ -894,7 +1101,11 @@ fn rtv_of(resource: &ID3D12Resource, desc: Option<D3D12_RENDER_TARGET_VIEW_DESC>
 fn dsv_of(resource: &ID3D12Resource, desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>) -> Option<View> {
     let state = resource.resource_state();
     let desc = desc.unwrap_or_default();
-    let format = if desc.Format.0 == 0 { state.desc.Format } else { desc.Format };
+    let format = if desc.Format.0 == 0 {
+        state.desc.Format
+    } else {
+        desc.Format
+    };
     let (mip, layer, layers) = match desc.ViewDimension.0 {
         4 => {
             // SAFETY: the union's active member is Texture2D here.
@@ -949,4 +1160,20 @@ pub fn register_resource(device_object: &Arc<Object>, resource: &Arc<Object>) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(Arc::downgrade(resource));
+    let super::Kind::Resource(state) = &resource.kind else {
+        return;
+    };
+    let address = state.gpu_address();
+    if address == 0 {
+        // Textures have no GPU virtual address to resolve.
+        return;
+    }
+    let mut devices = index_lock();
+    let entry = device_resources(&mut devices, device_object);
+    entry.by_address.insert(address, Arc::downgrade(resource));
+    entry.since_purge += 1;
+    if entry.since_purge >= 1024 {
+        entry.since_purge = 0;
+        entry.by_address.retain(|_, weak| weak.strong_count() > 0);
+    }
 }

@@ -11,10 +11,11 @@
 //! are the matching Vulkan commands. Root parameter binds are recorded and
 //! flushed at draw/dispatch as push descriptors and push constants.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
+use ash::vk::Handle as _;
 
 use larp_vk::commands::{CommandList, CommandPool, RenderingAttachment};
 use larp_vk::descriptors::PushWrites;
@@ -22,36 +23,33 @@ use larp_vk::device::Device;
 use larp_vk::query::QueryPool;
 
 use crate::Win32::Foundation::*;
-use crate::Win32::Graphics::Direct3D12::{
-    D3D12_BOX, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
-    D3D12_COMMAND_SIGNATURE_DESC, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE, D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-    D3D12_QUERY_TYPE, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RANGE,
-    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_INDEX_BUFFER,
-    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PREDICATION,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_DEST,
-    D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12CommandSignature, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12PipelineState,
-    ID3D12QueryHeap, ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_FLAGS,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE,
-};
 use crate::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use crate::Win32::Graphics::Direct3D12::{
+    D3D12_BOX, D3D12_CLEAR_FLAGS, D3D12_COMMAND_LIST_FLAGS, D3D12_COMMAND_LIST_TYPE,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_SIGNATURE_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_GPU_VIRTUAL_ADDRESS,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE,
+    D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE,
+    D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PREDICATION, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+    D3D12_RESOURCE_STATES, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_VERTEX_BUFFER_VIEW, D3D12_VIEWPORT,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandSignature, ID3D12GraphicsCommandList,
+    ID3D12Heap, ID3D12PipelineState, ID3D12QueryHeap, ID3D12Resource, ID3D12RootSignature,
+};
 use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use crate::core::{Error, Param, Result};
 
 use super::d3d12_format::{aspect, is_depth, vk_format};
-use super::d3d12_resource::{
-    self as resource, BufferBacking, ImageBacking, ResourceState,
-};
+use super::d3d12_resource::{self as resource, BufferBacking, ImageBacking, ResourceState};
 use super::{HasObject, ID3D12Device, Kind, Object};
 
 /// The allocator behind a command list: D3D12's memory for recorded
@@ -63,7 +61,9 @@ pub struct AllocatorState {
 
 impl std::fmt::Debug for AllocatorState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AllocatorState").field("kind", &self.kind).finish()
+        f.debug_struct("AllocatorState")
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 
@@ -76,7 +76,9 @@ pub struct QueryHeapState {
 
 impl std::fmt::Debug for QueryHeapState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QueryHeapState").field("kind", &self.kind).finish()
+        f.debug_struct("QueryHeapState")
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 
@@ -115,6 +117,35 @@ pub enum RootKind {
     Uav,
 }
 
+/// What a bind point last pushed to the command buffer, so a draw that
+/// changes nothing pushes nothing.
+#[derive(Default)]
+pub struct FlushedRoot {
+    /// The root signature object the entries were pushed under.
+    root: Option<usize>,
+    /// Per root parameter, what the shader last got.
+    params: Vec<Option<FlushedParam>>,
+}
+
+/// One root parameter's last pushed value.
+enum FlushedParam {
+    /// Root constants: the words the shader has.
+    Constants(Vec<u32>),
+    /// A root buffer descriptor.
+    Address { address: u64, kind: RootKind },
+    /// A descriptor table: its GPU handle and the descriptors' generation
+    /// in the bound heaps when it was materialized.
+    Table { gpu: u64, heaps: u64 },
+}
+
+impl FlushedRoot {
+    /// Forgets everything: the next flush pushes all of it again.
+    pub fn invalidate(&mut self) {
+        self.root = None;
+        self.params.clear();
+    }
+}
+
 /// The recorded state of one command list.
 pub struct ListInner {
     pub vk: CommandList,
@@ -137,6 +168,11 @@ pub struct ListInner {
     pub stencil_ref: u32,
     /// Whether a dynamic rendering instance is open.
     pub rendering: bool,
+    /// The root values last pushed, per bind point (graphics, compute).
+    pub flushed: [FlushedRoot; 2],
+    /// Scratch for vertex-buffer binds, reused by every draw.
+    pub vb_buffers: Vec<vk::Buffer>,
+    pub vb_offsets: Vec<u64>,
 }
 
 /// A D3D12 graphics command list.
@@ -148,6 +184,9 @@ pub struct ListState {
     pub kind: D3D12_COMMAND_LIST_TYPE,
     pub pool: CommandPool,
     pub open: AtomicBool,
+    /// The raw handle of the list's command buffer (it never changes), so a
+    /// submission does not take the inner lock to read it.
+    pub vk_handle: AtomicU64,
     pub inner: Mutex<ListInner>,
 }
 
@@ -165,11 +204,11 @@ pub fn command_buffer_of(object: &Arc<Object>) -> Option<vk::CommandBuffer> {
     match &object.kind {
         Kind::GraphicsCommandList(state) => {
             if state.open.load(Ordering::Acquire) {
-                
                 return None;
             }
-            let inner = state.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            Some(inner.vk.handle())
+            // SAFETY: the handle was stored from this list's live command
+            // buffer, which the list keeps until it is dropped.
+            Some(unsafe { vk::CommandBuffer::from_raw(state.vk_handle.load(Ordering::Acquire)) })
         }
         _ => None,
     }
@@ -240,7 +279,11 @@ pub fn state_use(
     } else if contains(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
         (
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            S::VERTEX_SHADER | S::COMPUTE_SHADER | S::GEOMETRY_SHADER | S::TESSELLATION_CONTROL_SHADER | S::TESSELLATION_EVALUATION_SHADER,
+            S::VERTEX_SHADER
+                | S::COMPUTE_SHADER
+                | S::GEOMETRY_SHADER
+                | S::TESSELLATION_CONTROL_SHADER
+                | S::TESSELLATION_EVALUATION_SHADER,
             A::SHADER_READ,
         )
     } else if contains(D3D12_RESOURCE_STATE_INDEX_BUFFER) {
@@ -271,7 +314,10 @@ pub fn state_use(
         // COMMON/PRESENT and GENERIC_READ combinations: a general layout
         // covers everything.
         let (stage, access) = if contains(D3D12_RESOURCE_STATE_GENERIC_READ) {
-            (S::ALL_GRAPHICS | S::COMPUTE_SHADER, A::SHADER_READ | A::MEMORY_READ)
+            (
+                S::ALL_GRAPHICS | S::COMPUTE_SHADER,
+                A::SHADER_READ | A::MEMORY_READ,
+            )
         } else {
             (S::ALL_COMMANDS, A::MEMORY_READ | A::MEMORY_WRITE)
         };
@@ -295,7 +341,14 @@ fn buffer_barrier(
         .buffer(buffer)
         .offset(0)
         .size(vk::WHOLE_SIZE);
-    list.barrier(src_stage, src_access, dst_stage, dst_access, &[barrier], &[]);
+    list.barrier(
+        src_stage,
+        src_access,
+        dst_stage,
+        dst_access,
+        &[barrier],
+        &[],
+    );
 }
 
 /// Transitions `resource` from its tracked state to `to`, recording the
@@ -335,7 +388,9 @@ fn transition_layout(
     stage: vk::PipelineStageFlags2,
     access: vk::AccessFlags2,
 ) {
-    let Some(image) = resource.image() else { return };
+    let Some(image) = resource.image() else {
+        return;
+    };
     let range = resource::full_range(resource);
     let (_, src_stage, src_access) = state_use(resource.state());
     list.image_barrier_raw(
@@ -354,7 +409,9 @@ fn transition_layout(
 impl ListState {
     /// The state of the list behind an object.
     pub fn inner(&self) -> std::sync::MutexGuard<'_, ListInner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Whether the list is recording.
@@ -403,17 +460,22 @@ impl ID3D12GraphicsCommandList {
         }
         let allocator = pallocator.param();
         let pso = pinitialstate.param();
-        let allocator_object = allocator.as_ref().map(|allocator| match &allocator.object.kind {
-            Kind::CommandAllocator(_) => allocator.object_arc(),
-            _ => unreachable!("the interface kind matches the object"),
-        });
+        let allocator_object = allocator
+            .as_ref()
+            .map(|allocator| match &allocator.object.kind {
+                Kind::CommandAllocator(_) => allocator.object_arc(),
+                _ => unreachable!("the interface kind matches the object"),
+            });
         let pso_object = pso.as_ref().map(|pso| match &pso.object.kind {
             Kind::PipelineState(_) => pso.object_arc(),
             _ => unreachable!("the interface kind matches the object"),
         });
         let mut inner = state.inner();
         inner.vk.reset().map_err(|_| Error::from_hresult(E_FAIL))?;
-        inner.vk.begin(false).map_err(|_| Error::from_hresult(E_FAIL))?;
+        inner
+            .vk
+            .begin(false)
+            .map_err(|_| Error::from_hresult(E_FAIL))?;
         inner.allocator = allocator_object;
         inner.pso = pso_object;
         inner.graphics_root = None;
@@ -431,6 +493,10 @@ impl ID3D12GraphicsCommandList {
         inner.blend_factor = [0.0; 4];
         inner.stencil_ref = 0;
         inner.rendering = false;
+        inner.flushed[0].invalidate();
+        inner.flushed[1].invalidate();
+        inner.vb_buffers.clear();
+        inner.vb_offsets.clear();
         state.open.store(true, Ordering::Release);
         Ok(())
     }
@@ -453,10 +519,16 @@ impl ID3D12GraphicsCommandList {
     where
         P0: Param<ID3D12PipelineState>,
     {
-        let Some(pso) = ppipelinestate.param() else { return };
+        let Some(pso) = ppipelinestate.param() else {
+            return;
+        };
         let state = list_state(self);
         let mut inner = state.inner();
         inner.pso = Some(pso.object_arc());
+        // Another pipeline may have been made with another layout: what was
+        // pushed for the old one is pushed again on the next draw.
+        inner.flushed[0].invalidate();
+        inner.flushed[1].invalidate();
     }
 
     /// Sets the graphics root signature.
@@ -464,7 +536,9 @@ impl ID3D12GraphicsCommandList {
     where
         P0: Param<ID3D12RootSignature>,
     {
-        let Some(root) = prootsignature.param() else { return };
+        let Some(root) = prootsignature.param() else {
+            return;
+        };
         let state = list_state(self);
         let mut inner = state.inner();
         inner.graphics_root = Some(root.object_arc());
@@ -476,7 +550,9 @@ impl ID3D12GraphicsCommandList {
     where
         P0: Param<ID3D12RootSignature>,
     {
-        let Some(root) = prootsignature.param() else { return };
+        let Some(root) = prootsignature.param() else {
+            return;
+        };
         let state = list_state(self);
         let mut inner = state.inner();
         inner.compute_root = Some(root.object_arc());
@@ -503,7 +579,9 @@ impl ID3D12GraphicsCommandList {
             if barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION {
                 // SAFETY: the union's active member is the transition.
                 let transition = unsafe { &barrier.Anonymous.Transition };
-                let Some(resource) = transition.pResource.as_ref() else { continue };
+                let Some(resource) = transition.pResource.as_ref() else {
+                    continue;
+                };
                 let resource = resource_state(resource);
                 let before = transition.StateBefore;
                 let after = transition.StateAfter;
@@ -601,12 +679,20 @@ impl ID3D12GraphicsCommandList {
         transition(src, &mut inner.vk, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transition(dst, &mut inner.vk, D3D12_RESOURCE_STATE_COPY_DEST);
         match (&src.backing, &dst.backing) {
-            (resource::Backing::Buffer(BufferBacking::Committed(source)), resource::Backing::Buffer(BufferBacking::Committed(dest))) => {
+            (
+                resource::Backing::Buffer(BufferBacking::Committed(source)),
+                resource::Backing::Buffer(BufferBacking::Committed(dest)),
+            ) => {
                 let size = source.size().min(dest.size());
                 let region = vk::BufferCopy::default().size(size);
-                inner.vk.copy_buffer(source.handle(), dest.handle(), &[region]);
+                inner
+                    .vk
+                    .copy_buffer(source.handle(), dest.handle(), &[region]);
             }
-            (resource::Backing::Image(ImageBacking::Committed(source)), resource::Backing::Image(ImageBacking::Committed(dest))) => {
+            (
+                resource::Backing::Image(ImageBacking::Committed(source)),
+                resource::Backing::Image(ImageBacking::Committed(dest)),
+            ) => {
                 let extent = source.extent();
                 let region = vk::ImageCopy::default()
                     .src_subresource(aspect_layers(source.format()))
@@ -714,7 +800,9 @@ impl ID3D12GraphicsCommandList {
         let Some(resource) = resource_of_cpu_handle(&state.device_object, rendertargetview) else {
             return;
         };
-        let Kind::Resource(resource) = &resource.kind else { return };
+        let Kind::Resource(resource) = &resource.kind else {
+            return;
+        };
         let Some(image) = resource.image() else {
             // TODO(port): buffer render targets.
             return;
@@ -727,21 +815,20 @@ impl ID3D12GraphicsCommandList {
             vk::PipelineStageFlags2::COPY,
             vk::AccessFlags2::TRANSFER_WRITE,
         );
-        let clear = vk::ClearColorValue { float32: *colorrgba };
+        let clear = vk::ClearColorValue {
+            float32: *colorrgba,
+        };
         let range = resource::full_range(&resource);
         // SAFETY: the command buffer is recording and the image is in
         // TRANSFER_DST.
         unsafe {
-            state
-                .device
-                .raw()
-                .cmd_clear_color_image(
-                    inner.vk.handle(),
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &clear,
-                    &[range],
-                )
+            state.device.raw().cmd_clear_color_image(
+                inner.vk.handle(),
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear,
+                &[range],
+            )
         };
         let layout = state_use(resource.state()).0;
         transition_layout(
@@ -768,14 +855,19 @@ impl ID3D12GraphicsCommandList {
         let Some(resource) = resource_of_cpu_handle(&state.device_object, depthstencilview) else {
             return;
         };
-        let Kind::Resource(resource) = &resource.kind else { return };
-        let Some(image) = resource.image() else { return };
+        let Kind::Resource(resource) = &resource.kind else {
+            return;
+        };
+        let Some(image) = resource.image() else {
+            return;
+        };
         let _ = (clearflags, prects);
         transition_layout(
             &resource,
             &mut inner.vk,
             vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
             vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         );
         inner.vk.clear_depth_stencil_image(
@@ -876,10 +968,18 @@ impl ID3D12GraphicsCommandList {
         let Some(views) = pviews else { return };
         for (i, view) in views.iter().enumerate() {
             let slot = startslot + i as u32;
-            if let Some(existing) = inner.vertex_buffers.iter_mut().find(|(s, _)| *s == slot) {
-                existing.1 = *view;
+            // Kept sorted by slot: a draw binds them straight through.
+            let at = inner
+                .vertex_buffers
+                .partition_point(|(existing, _)| *existing < slot);
+            if inner
+                .vertex_buffers
+                .get(at)
+                .is_some_and(|(existing, _)| *existing == slot)
+            {
+                inner.vertex_buffers[at].1 = *view;
             } else {
-                inner.vertex_buffers.push((slot, *view));
+                inner.vertex_buffers.insert(at, (slot, *view));
             }
         }
     }
@@ -918,21 +1018,29 @@ impl ID3D12GraphicsCommandList {
     ) {
         let state = list_state(self);
         let mut inner = state.inner();
-        let Some(pso) = inner.pso.clone() else { return };
-        let Kind::PipelineState(pso) = &pso.kind else { return };
-        if !pso.is_graphics() {
-            return;
-        }
+        let pipeline = match inner.pso.as_ref().map(|pso| &pso.kind) {
+            Some(Kind::PipelineState(pso)) if pso.is_graphics() => pipeline_of(pso),
+            _ => return,
+        };
         if !ensure_rendering(&state.device_object, &mut inner) {
             return;
         }
-        bind_pipeline(&mut inner, &pso);
-        flush_roots(&mut inner, vk::PipelineBindPoint::GRAPHICS, &state.device_object);
+        if let Some(pipeline) = pipeline {
+            inner.vk.bind_graphics_pipeline(pipeline);
+        }
+        flush_roots(
+            &mut inner,
+            vk::PipelineBindPoint::GRAPHICS,
+            &state.device_object,
+        );
         bind_vertex_input(&state.device_object, &mut inner);
         set_dynamic_state(&mut inner);
-        inner
-            .vk
-            .draw(vertexcountperinstance, instancecount, startvertexlocation, startinstancelocation);
+        inner.vk.draw(
+            vertexcountperinstance,
+            instancecount,
+            startvertexlocation,
+            startinstancelocation,
+        );
     }
 
     /// Records an indexed draw.
@@ -946,16 +1054,21 @@ impl ID3D12GraphicsCommandList {
     ) {
         let state = list_state(self);
         let mut inner = state.inner();
-        let Some(pso) = inner.pso.clone() else { return };
-        let Kind::PipelineState(pso) = &pso.kind else { return };
-        if !pso.is_graphics() {
-            return;
-        }
+        let pipeline = match inner.pso.as_ref().map(|pso| &pso.kind) {
+            Some(Kind::PipelineState(pso)) if pso.is_graphics() => pipeline_of(pso),
+            _ => return,
+        };
         if !ensure_rendering(&state.device_object, &mut inner) {
             return;
         }
-        bind_pipeline(&mut inner, &pso);
-        flush_roots(&mut inner, vk::PipelineBindPoint::GRAPHICS, &state.device_object);
+        if let Some(pipeline) = pipeline {
+            inner.vk.bind_graphics_pipeline(pipeline);
+        }
+        flush_roots(
+            &mut inner,
+            vk::PipelineBindPoint::GRAPHICS,
+            &state.device_object,
+        );
         bind_vertex_input(&state.device_object, &mut inner);
         set_dynamic_state(&mut inner);
         inner.vk.draw_indexed(
@@ -971,13 +1084,18 @@ impl ID3D12GraphicsCommandList {
     pub fn Dispatch(&self, threadgroupcountx: u32, threadgroupcounty: u32, threadgroupcountz: u32) {
         let state = list_state(self);
         let mut inner = state.inner();
-        let Some(pso) = inner.pso.clone() else { return };
-        let Kind::PipelineState(pso) = &pso.kind else { return };
-        if !pso.is_compute() {
-            return;
+        let pipeline = match inner.pso.as_ref().map(|pso| &pso.kind) {
+            Some(Kind::PipelineState(pso)) if pso.is_compute() => pipeline_of(pso),
+            _ => return,
+        };
+        if let Some(pipeline) = pipeline {
+            inner.vk.bind_compute_pipeline(pipeline);
         }
-        bind_pipeline(&mut inner, &pso);
-        flush_roots(&mut inner, vk::PipelineBindPoint::COMPUTE, &state.device_object);
+        flush_roots(
+            &mut inner,
+            vk::PipelineBindPoint::COMPUTE,
+            &state.device_object,
+        );
         inner
             .vk
             .dispatch(threadgroupcountx, threadgroupcounty, threadgroupcountz);
@@ -988,8 +1106,12 @@ impl ID3D12GraphicsCommandList {
     where
         P0: Param<ID3D12QueryHeap>,
     {
-        let Some(heap) = pqueryheap.param() else { return };
-        let Kind::QueryHeap(heap) = &heap.object.kind else { return };
+        let Some(heap) = pqueryheap.param() else {
+            return;
+        };
+        let Kind::QueryHeap(heap) = &heap.object.kind else {
+            return;
+        };
         if r#type != D3D12_QUERY_TYPE_TIMESTAMP && r#type != D3D12_QUERY_TYPE_OCCLUSION {
             return;
         }
@@ -1002,7 +1124,9 @@ impl ID3D12GraphicsCommandList {
                 index,
             );
         } else {
-            inner.vk.begin_query(heap.pool.handle(), index, vk::QueryControlFlags::empty());
+            inner
+                .vk
+                .begin_query(heap.pool.handle(), index, vk::QueryControlFlags::empty());
         }
     }
 
@@ -1011,8 +1135,12 @@ impl ID3D12GraphicsCommandList {
     where
         P0: Param<ID3D12QueryHeap>,
     {
-        let Some(heap) = pqueryheap.param() else { return };
-        let Kind::QueryHeap(heap) = &heap.object.kind else { return };
+        let Some(heap) = pqueryheap.param() else {
+            return;
+        };
+        let Kind::QueryHeap(heap) = &heap.object.kind else {
+            return;
+        };
         if r#type != D3D12_QUERY_TYPE_TIMESTAMP && r#type != D3D12_QUERY_TYPE_OCCLUSION {
             return;
         }
@@ -1042,12 +1170,17 @@ impl ID3D12GraphicsCommandList {
         P0: Param<ID3D12QueryHeap>,
         P4: Param<ID3D12Resource>,
     {
-        let (Some(heap), Some(destination)) = (pqueryheap.param(), pdestinationbuffer.param()) else {
+        let (Some(heap), Some(destination)) = (pqueryheap.param(), pdestinationbuffer.param())
+        else {
             return;
         };
-        let Kind::QueryHeap(heap) = &heap.object.kind else { return };
+        let Kind::QueryHeap(heap) = &heap.object.kind else {
+            return;
+        };
         let destination = resource_state(&destination);
-        let Some(buffer) = destination.buffer() else { return };
+        let Some(buffer) = destination.buffer() else {
+            return;
+        };
         if r#type != D3D12_QUERY_TYPE_TIMESTAMP && r#type != D3D12_QUERY_TYPE_OCCLUSION {
             return;
         }
@@ -1085,21 +1218,32 @@ impl ID3D12GraphicsCommandList {
         else {
             return;
         };
-        let Kind::CommandSignature(signature) = &signature.object.kind else { return };
+        let Kind::CommandSignature(signature) = &signature.object.kind else {
+            return;
+        };
         let arguments = resource_state(&arguments);
-        let Some(buffer) = arguments.buffer() else { return };
+        let Some(buffer) = arguments.buffer() else {
+            return;
+        };
         let _ = pcountbuffer;
         let _ = countbufferoffset;
         let state = list_state(self);
         let mut inner = state.inner();
         end_rendering(&mut inner);
-        transition(arguments, &mut inner.vk, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        transition(
+            arguments,
+            &mut inner.vk,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
         // TODO(port): the count buffer needs drawIndirectCount; a signature
         // with several arguments needs each recorded in turn.
         match signature.arguments.as_slice() {
-            [0] => inner
-                .vk
-                .draw_indirect(buffer, argumentbufferoffset, maxcommandcount, signature.byte_stride),
+            [0] => inner.vk.draw_indirect(
+                buffer,
+                argumentbufferoffset,
+                maxcommandcount,
+                signature.byte_stride,
+            ),
             [1] => inner.vk.draw_indexed_indirect(
                 buffer,
                 argumentbufferoffset,
@@ -1199,7 +1343,10 @@ fn copy_texture_region(
         (true, true) => {
             // SAFETY: subresource indices for these types.
             let (src_index, dst_index) = unsafe {
-                (src.Anonymous.SubresourceIndex, dst.Anonymous.SubresourceIndex)
+                (
+                    src.Anonymous.SubresourceIndex,
+                    dst.Anonymous.SubresourceIndex,
+                )
             };
             let (Some(src_image), Some(dst_image)) = (src_state.image(), dst_state.image()) else {
                 return;
@@ -1244,8 +1391,12 @@ fn copy_texture_region(
         (false, true) => {
             // SAFETY: a placed footprint for the source.
             let footprint = unsafe { src.Anonymous.PlacedFootprint };
-            let Some(src_buffer) = src_state.buffer() else { return };
-            let Some(dst_image) = dst_state.image() else { return };
+            let Some(src_buffer) = src_state.buffer() else {
+                return;
+            };
+            let Some(dst_image) = dst_state.image() else {
+                return;
+            };
             let region = footprint_region(
                 footprint.Footprint,
                 footprint.Offset,
@@ -1263,8 +1414,12 @@ fn copy_texture_region(
         (true, false) => {
             // SAFETY: a placed footprint for the destination.
             let footprint = unsafe { dst.Anonymous.PlacedFootprint };
-            let Some(dst_buffer) = dst_state.buffer() else { return };
-            let Some(src_image) = src_state.image() else { return };
+            let Some(dst_buffer) = dst_state.buffer() else {
+                return;
+            };
+            let Some(src_image) = src_state.image() else {
+                return;
+            };
             let region = footprint_region(
                 footprint.Footprint,
                 footprint.Offset,
@@ -1280,18 +1435,21 @@ fn copy_texture_region(
             );
         }
         (false, false) => {
-            let (Some(src_buffer), Some(dst_buffer)) = (src_state.buffer(), dst_state.buffer()) else {
+            let (Some(src_buffer), Some(dst_buffer)) = (src_state.buffer(), dst_state.buffer())
+            else {
                 return;
             };
             // SAFETY: placed footprints for both.
-            let (src_footprint, dst_footprint) = unsafe {
-                (src.Anonymous.PlacedFootprint, dst.Anonymous.PlacedFootprint)
-            };
+            let (src_footprint, dst_footprint) =
+                unsafe { (src.Anonymous.PlacedFootprint, dst.Anonymous.PlacedFootprint) };
             let size = src_footprint
                 .Footprint
                 .RowPitch
                 .min(dst_footprint.Footprint.RowPitch) as u64
-                * src_footprint.Footprint.Height.min(dst_footprint.Footprint.Height) as u64;
+                * src_footprint
+                    .Footprint
+                    .Height
+                    .min(dst_footprint.Footprint.Height) as u64;
             let region = vk::BufferCopy::default()
                 .src_offset(src_footprint.Offset)
                 .dst_offset(dst_footprint.Offset)
@@ -1426,46 +1584,50 @@ fn set_dynamic_state(inner: &mut ListInner) {
     inner.vk.set_stencil_reference(inner.stencil_ref);
 }
 
-/// Binds the pipeline of a recorded draw or dispatch.
-fn bind_pipeline(inner: &mut ListInner, pso: &super::d3d12_pso::PipelineStateState) {
+/// The Vulkan pipeline of a pipeline state, if it has one.
+fn pipeline_of(pso: &super::d3d12_pso::PipelineStateState) -> Option<vk::Pipeline> {
     match &pso.pipeline {
-        Some(super::d3d12_pso::Pipeline::Compute(pipeline)) => {
-            inner.vk.bind_compute_pipeline(pipeline.handle())
-        }
-        Some(super::d3d12_pso::Pipeline::Graphics(pipeline)) => {
-            inner.vk.bind_graphics_pipeline(pipeline.handle())
-        }
-        None => {}
+        Some(super::d3d12_pso::Pipeline::Compute(pipeline)) => Some(pipeline.handle()),
+        Some(super::d3d12_pso::Pipeline::Graphics(pipeline)) => Some(pipeline.handle()),
+        None => None,
     }
 }
 
 /// Binds the recorded vertex and index buffers.
 fn bind_vertex_input(device_object: &Arc<Object>, inner: &mut ListInner) {
-    let mut buffers = Vec::new();
-    let mut offsets = Vec::new();
-    let mut slots: Vec<_> = inner.vertex_buffers.clone();
-    slots.sort_by_key(|(slot, _)| *slot);
-    let first = slots.first().map(|(slot, _)| *slot).unwrap_or(0);
-    for (_, view) in &slots {
+    let ListInner {
+        vk,
+        vertex_buffers,
+        index_buffer,
+        vb_buffers,
+        vb_offsets,
+        ..
+    } = inner;
+    vb_buffers.clear();
+    vb_offsets.clear();
+    // The vertex buffers are kept sorted by slot, so the first is the first
+    // binding.
+    let first = vertex_buffers.first().map(|(slot, _)| *slot).unwrap_or(0);
+    for (_, view) in vertex_buffers.iter() {
         match address_buffer(device_object, view.BufferLocation) {
             Some((buffer, offset)) => {
-                buffers.push(buffer);
-                offsets.push(offset);
+                vb_buffers.push(buffer);
+                vb_offsets.push(offset);
             }
             None => return,
         }
     }
-    if !buffers.is_empty() {
-        inner.vk.bind_vertex_buffers(first, &buffers, &offsets);
+    if !vb_buffers.is_empty() {
+        vk.bind_vertex_buffers(first, vb_buffers, vb_offsets);
     }
-    if let Some(index) = inner.index_buffer {
+    if let Some(index) = *index_buffer {
         let ty = if index.Format == crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT {
             vk::IndexType::UINT32
         } else {
             vk::IndexType::UINT16
         };
         if let Some((buffer, offset)) = address_buffer(device_object, index.BufferLocation) {
-            inner.vk.bind_index_buffer(buffer, offset, ty);
+            vk.bind_index_buffer(buffer, offset, ty);
         }
     }
 }
@@ -1475,29 +1637,101 @@ fn address_buffer(device_object: &Arc<Object>, address: u64) -> Option<(vk::Buff
     buffer_at(device_object, address).map(|(buffer, offset, _)| (buffer, offset))
 }
 
-/// Pushes the bound root parameters into the list.
-fn flush_roots(inner: &mut ListInner, bind_point: vk::PipelineBindPoint, device_object: &Arc<Object>) {
-    let (root, params) = if bind_point == vk::PipelineBindPoint::GRAPHICS {
-        (inner.graphics_root.clone(), inner.graphics_params.clone())
+/// Pushes the bound root parameters into the list, only what changed since
+/// the last flush at this bind point.
+fn flush_roots(
+    inner: &mut ListInner,
+    bind_point: vk::PipelineBindPoint,
+    device_object: &Arc<Object>,
+) {
+    let compute = bind_point == vk::PipelineBindPoint::COMPUTE;
+    let slot = usize::from(compute);
+    let root_object = if compute {
+        inner.compute_root.clone()
     } else {
-        (inner.compute_root.clone(), inner.compute_params.clone())
+        inner.graphics_root.clone()
     };
-    let Some(root) = root else { return };
-    let Kind::RootSignature(root) = &root.kind else { return };
-    let Ok(layout) = root.pipeline_layout() else { return };
+    let Some(root_object) = root_object else {
+        return;
+    };
+    let Kind::RootSignature(root) = &root_object.kind else {
+        return;
+    };
+    let Ok(layout) = root.pipeline_layout() else {
+        return;
+    };
+    // The parameters leave the list while the flush runs: pushing through the
+    // list's Vulkan handle needs it mutably, and the parameters would
+    // otherwise be borrowed from it.
+    let params = if compute {
+        std::mem::take(&mut inner.compute_params)
+    } else {
+        std::mem::take(&mut inner.graphics_params)
+    };
+    let vk = &mut inner.vk;
+    let heaps = &inner.heaps;
+    let flushed = &mut inner.flushed[slot];
+    let root_key = Arc::as_ptr(&root_object) as usize;
+    if flushed.root != Some(root_key) {
+        flushed.root = Some(root_key);
+        flushed.params.clear();
+    }
+    if flushed.params.len() < root.params.len() {
+        flushed.params.resize_with(root.params.len(), || None);
+    }
+    let heaps_fingerprint = heaps_fingerprint(heaps);
+
     let mut writes = PushWrites::new();
     for (param_index, param) in root.params.iter().enumerate() {
         match param {
             super::d3d12_root::RootParam::Constants { .. } => {
-                if let Some(Some(Bound::Constants(words))) = params.get(param_index)
-                    && let Some((offset, size)) = root.constants_range(param_index as u32)
-                {
-                    let bytes: Vec<u8> = words
+                let Some(Bound::Constants(words)) =
+                    params.get(param_index).and_then(|bound| bound.as_ref())
+                else {
+                    continue;
+                };
+                let Some((offset, size)) = root.constants_range(param_index as u32) else {
+                    continue;
+                };
+                let len = (size as usize / 4).min(words.len());
+                if len == 0 {
+                    continue;
+                }
+                let cache = &mut flushed.params[param_index];
+                let previous = match cache {
+                    Some(FlushedParam::Constants(previous)) => Some(previous.as_slice()),
+                    _ => None,
+                };
+                // Push only the words that differ from what the shader has.
+                let (from, to) = match previous {
+                    Some(previous) if previous.len() == len => {
+                        let from = previous
+                            .iter()
+                            .zip(&words[..len])
+                            .position(|(pushed, now)| pushed != now)
+                            .unwrap_or(len);
+                        let to = previous
+                            .iter()
+                            .zip(&words[..len])
+                            .rposition(|(pushed, now)| pushed != now)
+                            .map_or(from, |at| at + 1);
+                        (from, to)
+                    }
+                    _ => (0, len),
+                };
+                if from < to {
+                    let bytes: Vec<u8> = words[from..to]
                         .iter()
                         .flat_map(|word| word.to_le_bytes())
-                        .take(size as usize)
                         .collect();
-                    inner.vk.push_constants(layout.handle(), offset, &bytes);
+                    vk.push_constants(layout.handle(), offset + from as u32 * 4, &bytes);
+                }
+                match cache {
+                    Some(FlushedParam::Constants(previous)) => {
+                        previous.clear();
+                        previous.extend_from_slice(&words[..len]);
+                    }
+                    _ => *cache = Some(FlushedParam::Constants(words[..len].to_vec())),
                 }
             }
             super::d3d12_root::RootParam::Cbv
@@ -1506,23 +1740,52 @@ fn flush_roots(inner: &mut ListInner, bind_point: vk::PipelineBindPoint, device_
                 let Some(Some(Bound::Address { address, kind })) = params.get(param_index) else {
                     continue;
                 };
-                let Some(binding) = root.binding(param_index as u32, 0) else { continue };
-                if let Some((buffer, offset, range)) = buffer_at(device_object, *address) {
-                    let ty = match kind {
-                        RootKind::Cbv => vk::DescriptorType::UNIFORM_BUFFER,
-                        RootKind::Srv | RootKind::Uav => vk::DescriptorType::STORAGE_BUFFER,
-                    };
-                    writes.buffer(binding, ty, buffer, offset, range);
+                let Some(binding) = root.binding(param_index as u32, 0) else {
+                    continue;
+                };
+                let cache = &mut flushed.params[param_index];
+                if let Some(FlushedParam::Address {
+                    address: pushed,
+                    kind: pushed_kind,
+                }) = cache
+                    && pushed == address
+                    && pushed_kind == kind
+                {
+                    continue;
                 }
+                let Some((buffer, offset, range)) = buffer_at(device_object, *address) else {
+                    continue;
+                };
+                let ty = match kind {
+                    RootKind::Cbv => vk::DescriptorType::UNIFORM_BUFFER,
+                    RootKind::Srv | RootKind::Uav => vk::DescriptorType::STORAGE_BUFFER,
+                };
+                writes.buffer(binding, ty, buffer, offset, range);
+                *cache = Some(FlushedParam::Address {
+                    address: *address,
+                    kind: *kind,
+                });
             }
             super::d3d12_root::RootParam::Table(ranges) => {
                 let Some(Some(Bound::Table { gpu })) = params.get(param_index) else {
                     continue;
                 };
-                let Some((heap, base)) = super::d3d12_desc::heap_of_gpu(&inner.heaps, *gpu) else {
+                let cache = &mut flushed.params[param_index];
+                if let Some(FlushedParam::Table {
+                    gpu: pushed,
+                    heaps: pushed_heaps,
+                }) = cache
+                    && *pushed == gpu.ptr
+                    && *pushed_heaps == heaps_fingerprint
+                {
+                    continue;
+                }
+                let Some((heap_object, base)) = super::d3d12_desc::heap_of_gpu(heaps, *gpu) else {
                     continue;
                 };
-                let Kind::DescriptorHeap(heap) = &heap.kind else { continue };
+                let Kind::DescriptorHeap(heap) = &heap_object.kind else {
+                    continue;
+                };
                 for (range_index, range) in ranges.iter().enumerate() {
                     let Some(binding) = root.binding(param_index as u32, range_index as u32) else {
                         continue;
@@ -1533,60 +1796,93 @@ fn flush_roots(inner: &mut ListInner, bind_point: vk::PipelineBindPoint, device_
                         range.count.min(heap.capacity().saturating_sub(base))
                     };
                     for i in 0..count {
-                        let Some(mut view) = heap.view(base + i) else { continue };
-                        match &view {
-                            super::d3d12_desc::View::Cbv { location, size } => {
-                                if let Some((buffer, offset, _)) = buffer_at(device_object, *location) {
-                                    writes.buffer(
-                                        binding,
-                                        vk::DescriptorType::UNIFORM_BUFFER,
-                                        buffer,
-                                        offset,
-                                        *size as u64,
-                                    );
+                        heap.with_view(base + i, |view| {
+                            let Some(view) = view else { return };
+                            match view {
+                                super::d3d12_desc::View::Cbv { location, size } => {
+                                    if let Some((buffer, offset, _)) =
+                                        buffer_at(device_object, *location)
+                                    {
+                                        writes.buffer(
+                                            binding,
+                                            vk::DescriptorType::UNIFORM_BUFFER,
+                                            buffer,
+                                            offset,
+                                            *size as u64,
+                                        );
+                                    }
+                                }
+                                _ => {
+                                    if let Some((buffer, offset, range)) = view.buffer_range() {
+                                        writes.buffer(
+                                            binding,
+                                            vk::DescriptorType::STORAGE_BUFFER,
+                                            buffer,
+                                            offset,
+                                            range,
+                                        );
+                                    } else if let Some(image) = view.image_view() {
+                                        let ty = match view.kind() {
+                                            super::d3d12_desc::ViewKind::Uav => {
+                                                vk::DescriptorType::STORAGE_IMAGE
+                                            }
+                                            _ => vk::DescriptorType::SAMPLED_IMAGE,
+                                        };
+                                        let image_layout =
+                                            if ty == vk::DescriptorType::STORAGE_IMAGE {
+                                                vk::ImageLayout::GENERAL
+                                            } else {
+                                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                                            };
+                                        writes.image(
+                                            binding,
+                                            ty,
+                                            image,
+                                            vk::Sampler::null(),
+                                            image_layout,
+                                        );
+                                    } else if let super::d3d12_desc::View::Sampler { sampler } =
+                                        view
+                                    {
+                                        writes.image(
+                                            binding,
+                                            vk::DescriptorType::SAMPLER,
+                                            vk::ImageView::null(),
+                                            *sampler,
+                                            vk::ImageLayout::UNDEFINED,
+                                        );
+                                    }
                                 }
                             }
-                            _ => {
-                                if let Some((buffer, offset, range)) = view.buffer_range() {
-                                    writes.buffer(
-                                        binding,
-                                        vk::DescriptorType::STORAGE_BUFFER,
-                                        buffer,
-                                        offset,
-                                        range,
-                                    );
-                                } else if let Some(image) = view.image_view() {
-                                    let ty = match view.kind() {
-                                        super::d3d12_desc::ViewKind::Uav => {
-                                            vk::DescriptorType::STORAGE_IMAGE
-                                        }
-                                        _ => vk::DescriptorType::SAMPLED_IMAGE,
-                                    };
-                                    let image_layout = if ty == vk::DescriptorType::STORAGE_IMAGE {
-                                        vk::ImageLayout::GENERAL
-                                    } else {
-                                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                                    };
-                                    writes.image(binding, ty, image, vk::Sampler::null(), image_layout);
-                                } else if let super::d3d12_desc::View::Sampler { sampler } = &view {
-                                    writes.image(
-                                        binding,
-                                        vk::DescriptorType::SAMPLER,
-                                        vk::ImageView::null(),
-                                        *sampler,
-                                        vk::ImageLayout::UNDEFINED,
-                                    );
-                                }
-                            }
-                        }
+                        });
                     }
                 }
+                *cache = Some(FlushedParam::Table {
+                    gpu: gpu.ptr,
+                    heaps: heaps_fingerprint,
+                });
             }
         }
     }
     if writes.has_writes() {
-        inner.vk.push_descriptors(bind_point, layout.handle(), &writes);
+        vk.push_descriptors(bind_point, layout.handle(), &writes);
     }
+    if compute {
+        inner.compute_params = params;
+    } else {
+        inner.graphics_params = params;
+    }
+}
+
+/// A value that changes whenever a descriptor in one of `heaps` is written.
+fn heaps_fingerprint(heaps: &[Arc<Object>]) -> u64 {
+    let mut fingerprint = 0u64;
+    for heap in heaps {
+        if let Kind::DescriptorHeap(state) = &heap.kind {
+            fingerprint = fingerprint.rotate_left(17) ^ state.generation();
+        }
+    }
+    fingerprint
 }
 
 /// The buffer, offset and remaining range of a GPU address, found through
@@ -1768,8 +2064,10 @@ impl super::ID3D12Device {
         } else {
             device.graphics_queue()
         };
-        let pool = CommandPool::new(&device, queue).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+        let pool =
+            CommandPool::new(&device, queue).map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
         let mut vk = pool.one().map_err(|_| Error::from_hresult(E_OUTOFMEMORY))?;
+        let vk_handle = vk.handle().as_raw();
         if open {
             vk.begin(false).map_err(|_| Error::from_hresult(E_FAIL))?;
         }
@@ -1792,6 +2090,9 @@ impl super::ID3D12Device {
             blend_factor: [0.0; 4],
             stencil_ref: 0,
             rendering: false,
+            flushed: [FlushedRoot::default(), FlushedRoot::default()],
+            vb_buffers: Vec::new(),
+            vb_offsets: Vec::new(),
         };
         Ok(ID3D12GraphicsCommandList {
             object: Arc::new(Object {
@@ -1801,6 +2102,7 @@ impl super::ID3D12Device {
                     kind: r#type,
                     pool,
                     open: AtomicBool::new(open),
+                    vk_handle: AtomicU64::new(vk_handle),
                     inner: Mutex::new(inner),
                 }),
             }),
@@ -1882,7 +2184,12 @@ fn set_address(
 }
 
 impl ID3D12GraphicsCommandList {
-    pub fn SetGraphicsRoot32BitConstant(&self, rootparameterindex: u32, srcdata: u32, destoffsetin32bitvalues: u32) {
+    pub fn SetGraphicsRoot32BitConstant(
+        &self,
+        rootparameterindex: u32,
+        srcdata: u32,
+        destoffsetin32bitvalues: u32,
+    ) {
         set_constants(
             self,
             false,
@@ -1893,7 +2200,12 @@ impl ID3D12GraphicsCommandList {
         );
     }
 
-    pub fn SetComputeRoot32BitConstant(&self, rootparameterindex: u32, srcdata: u32, destoffsetin32bitvalues: u32) {
+    pub fn SetComputeRoot32BitConstant(
+        &self,
+        rootparameterindex: u32,
+        srcdata: u32,
+        destoffsetin32bitvalues: u32,
+    ) {
         set_constants(
             self,
             true,
@@ -1904,53 +2216,131 @@ impl ID3D12GraphicsCommandList {
         );
     }
 
-    pub fn SetGraphicsRoot32BitConstants(&self, rootparameterindex: u32, num32bitvaluestoset: u32, psrcdata: *const core::ffi::c_void, destoffsetin32bitvalues: u32) {
-        set_constants(self, false, rootparameterindex, num32bitvaluestoset, psrcdata, destoffsetin32bitvalues);
+    pub fn SetGraphicsRoot32BitConstants(
+        &self,
+        rootparameterindex: u32,
+        num32bitvaluestoset: u32,
+        psrcdata: *const core::ffi::c_void,
+        destoffsetin32bitvalues: u32,
+    ) {
+        set_constants(
+            self,
+            false,
+            rootparameterindex,
+            num32bitvaluestoset,
+            psrcdata,
+            destoffsetin32bitvalues,
+        );
     }
 
-    pub fn SetComputeRoot32BitConstants(&self, rootparameterindex: u32, num32bitvaluestoset: u32, psrcdata: *const core::ffi::c_void, destoffsetin32bitvalues: u32) {
-        set_constants(self, true, rootparameterindex, num32bitvaluestoset, psrcdata, destoffsetin32bitvalues);
+    pub fn SetComputeRoot32BitConstants(
+        &self,
+        rootparameterindex: u32,
+        num32bitvaluestoset: u32,
+        psrcdata: *const core::ffi::c_void,
+        destoffsetin32bitvalues: u32,
+    ) {
+        set_constants(
+            self,
+            true,
+            rootparameterindex,
+            num32bitvaluestoset,
+            psrcdata,
+            destoffsetin32bitvalues,
+        );
     }
 
     pub fn SetGraphicsRootConstantBufferView(&self, rootparameterindex: u32, bufferlocation: u64) {
-        set_address(self, false, rootparameterindex, bufferlocation, RootKind::Cbv);
+        set_address(
+            self,
+            false,
+            rootparameterindex,
+            bufferlocation,
+            RootKind::Cbv,
+        );
     }
 
     pub fn SetComputeRootConstantBufferView(&self, rootparameterindex: u32, bufferlocation: u64) {
-        set_address(self, true, rootparameterindex, bufferlocation, RootKind::Cbv);
+        set_address(
+            self,
+            true,
+            rootparameterindex,
+            bufferlocation,
+            RootKind::Cbv,
+        );
     }
 
     pub fn SetGraphicsRootShaderResourceView(&self, rootparameterindex: u32, bufferlocation: u64) {
-        set_address(self, false, rootparameterindex, bufferlocation, RootKind::Srv);
+        set_address(
+            self,
+            false,
+            rootparameterindex,
+            bufferlocation,
+            RootKind::Srv,
+        );
     }
 
     pub fn SetComputeRootShaderResourceView(&self, rootparameterindex: u32, bufferlocation: u64) {
-        set_address(self, true, rootparameterindex, bufferlocation, RootKind::Srv);
+        set_address(
+            self,
+            true,
+            rootparameterindex,
+            bufferlocation,
+            RootKind::Srv,
+        );
     }
 
     pub fn SetGraphicsRootUnorderedAccessView(&self, rootparameterindex: u32, bufferlocation: u64) {
-        set_address(self, false, rootparameterindex, bufferlocation, RootKind::Uav);
+        set_address(
+            self,
+            false,
+            rootparameterindex,
+            bufferlocation,
+            RootKind::Uav,
+        );
     }
 
     pub fn SetComputeRootUnorderedAccessView(&self, rootparameterindex: u32, bufferlocation: u64) {
-        set_address(self, true, rootparameterindex, bufferlocation, RootKind::Uav);
+        set_address(
+            self,
+            true,
+            rootparameterindex,
+            bufferlocation,
+            RootKind::Uav,
+        );
     }
 
-    pub fn SetGraphicsRootDescriptorTable(&self, rootparameterindex: u32, basedescriptor: D3D12_GPU_DESCRIPTOR_HANDLE) {
+    pub fn SetGraphicsRootDescriptorTable(
+        &self,
+        rootparameterindex: u32,
+        basedescriptor: D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
         let state = list_state(self);
         let mut inner = state.inner();
         if inner.graphics_params.len() <= rootparameterindex as usize {
-            inner.graphics_params.resize(rootparameterindex as usize + 1, None);
+            inner
+                .graphics_params
+                .resize(rootparameterindex as usize + 1, None);
         }
-        inner.graphics_params[rootparameterindex as usize] = Some(Bound::Table { gpu: basedescriptor });
+        inner.graphics_params[rootparameterindex as usize] = Some(Bound::Table {
+            gpu: basedescriptor,
+        });
     }
 
-    pub fn SetComputeRootDescriptorTable(&self, rootparameterindex: u32, basedescriptor: D3D12_GPU_DESCRIPTOR_HANDLE) {
+    pub fn SetComputeRootDescriptorTable(
+        &self,
+        rootparameterindex: u32,
+        basedescriptor: D3D12_GPU_DESCRIPTOR_HANDLE,
+    ) {
         let state = list_state(self);
         let mut inner = state.inner();
         if inner.compute_params.len() <= rootparameterindex as usize {
-            inner.compute_params.resize(rootparameterindex as usize + 1, None);
+            inner
+                .compute_params
+                .resize(rootparameterindex as usize + 1, None);
         }
-        inner.compute_params[rootparameterindex as usize] = Some(Bound::Table { gpu: basedescriptor });
+        inner.compute_params[rootparameterindex as usize] = Some(Bound::Table {
+            gpu: basedescriptor,
+        });
     }
 }

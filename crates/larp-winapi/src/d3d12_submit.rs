@@ -8,6 +8,7 @@
 //! `Wait` records a wait that the next submission carries (D3D12 waits are
 //! GPU-side, so the CPU is never blocked).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -23,6 +24,20 @@ use crate::Win32::Graphics::Direct3D12::{
 use crate::core::{Error, Result};
 
 use super::{HasObject, ID3D12CommandQueue, Kind, Object};
+
+/// Submissions between two reaps of the in-flight table: reaping costs a
+/// Vulkan counter read and a walk of the table, which no submission needs to
+/// pay.
+const REAP_EVERY: u64 = 32;
+
+/// Vectors a submission fills and gives back, so steady-state submits do
+/// not allocate them again.
+#[derive(Default)]
+struct SubmitScratch {
+    waits: Vec<larp_vk::device::SemaphoreWait>,
+    signals: Vec<larp_vk::device::SemaphoreSignal>,
+    commands: Vec<vk::CommandBuffer>,
+}
 
 /// A wait for a fence value, kept while the fence lives.
 pub struct PendingWait {
@@ -49,6 +64,10 @@ pub struct QueueState {
     /// Command list objects whose GPU work may still be running, with the
     /// timeline value that ends them.
     inflight: Mutex<Vec<(u64, Vec<Arc<Object>>)>>,
+    /// Submissions since the in-flight table was last reaped.
+    since_reap: AtomicU64,
+    /// Vectors reused by submissions.
+    scratch: Mutex<SubmitScratch>,
 }
 
 impl QueueState {
@@ -62,6 +81,8 @@ impl QueueState {
             submitted: Mutex::new(0),
             pending: Mutex::new(Pending::default()),
             inflight: Mutex::new(Vec::new()),
+            since_reap: AtomicU64::new(0),
+            scratch: Mutex::new(SubmitScratch::default()),
         })
     }
 
@@ -82,9 +103,23 @@ impl QueueState {
 
     /// Drops the kept command lists whose submission completed.
     fn reap(&self) {
-        let Ok(completed) = self.timeline.completed() else { return };
-        let mut inflight = self.inflight.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(completed) = self.timeline.completed() else {
+            return;
+        };
+        let mut inflight = self
+            .inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         inflight.retain(|(value, _)| *value > completed);
+    }
+
+    /// Reaps once every [`REAP_EVERY`] submissions: completed lists stay
+    /// alive a little longer, which nothing observes.
+    fn reap_maybe(&self) {
+        let count = self.since_reap.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % REAP_EVERY == 0 {
+            self.reap();
+        }
     }
 
     /// Whether nothing is queued or running on the queue.
@@ -130,46 +165,66 @@ impl QueueState {
         binary_signals: &[vk::Semaphore],
         keep: Vec<Arc<Object>>,
     ) -> Result<u64> {
-        self.reap();
-        let pending_waits: Vec<PendingWait> = {
-            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            std::mem::take(&mut pending.waits)
-        };
-        let mut timeline_waits: Vec<larp_vk::device::SemaphoreWait> = waits.to_vec();
-        for wait in &pending_waits {
-            if let Kind::Fence(state) = &wait.fence.kind {
-                timeline_waits.push(larp_vk::device::SemaphoreWait {
-                    semaphore: state.timeline.handle(),
-                    value: wait.value,
-                    stage: vk::PipelineStageFlags::ALL_COMMANDS,
-                });
+        self.reap_maybe();
+        let mut scratch = self
+            .scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let SubmitScratch {
+            waits: wait_scratch,
+            signals: signal_scratch,
+            ..
+        } = &mut *scratch;
+        let mut timeline_waits = std::mem::take(wait_scratch);
+        timeline_waits.clear();
+        timeline_waits.extend_from_slice(waits);
+        {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for wait in pending.waits.drain(..) {
+                if let Kind::Fence(state) = &wait.fence.kind {
+                    timeline_waits.push(larp_vk::device::SemaphoreWait {
+                        semaphore: state.timeline.handle(),
+                        value: wait.value,
+                        stage: vk::PipelineStageFlags::ALL_COMMANDS,
+                    });
+                }
             }
         }
         let value = {
-            let mut submitted = self.submitted.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut submitted = self
+                .submitted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             *submitted += 1;
             *submitted
         };
-        let mut timeline_signals = vec![larp_vk::device::SemaphoreSignal {
+        let mut timeline_signals = std::mem::take(signal_scratch);
+        timeline_signals.clear();
+        timeline_signals.push(larp_vk::device::SemaphoreSignal {
             semaphore: self.timeline.handle(),
             value,
-        }];
+        });
         for (semaphore, signal) in signals {
             timeline_signals.push(larp_vk::device::SemaphoreSignal {
                 semaphore: *semaphore,
                 value: *signal,
             });
         }
-        self.device
-            .submit(
-                self.queue(),
-                &timeline_waits,
-                &timeline_signals,
-                binary_waits,
-                binary_signals,
-                commands,
-            )
-            .map_err(|_| Error::from_hresult(E_FAIL))?;
+        let result = self.device.submit(
+            self.queue(),
+            &timeline_waits,
+            &timeline_signals,
+            binary_waits,
+            binary_signals,
+            commands,
+        );
+        // Give the vectors back whatever the submission's outcome.
+        *wait_scratch = std::mem::take(&mut timeline_waits);
+        *signal_scratch = std::mem::take(&mut timeline_signals);
+        result.map_err(|_| Error::from_hresult(E_FAIL))?;
         // Every submission is kept until its timeline value completes: that
         // is what "in flight" means for the idle test.
         self.inflight
@@ -194,7 +249,9 @@ impl Drop for QueueState {
 
 impl std::fmt::Debug for QueueState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("QueueState").field("kind", &self.kind).finish()
+        f.debug_struct("QueueState")
+            .field("kind", &self.kind)
+            .finish()
     }
 }
 
@@ -291,7 +348,14 @@ impl ID3D12CommandQueue {
     /// Runs the recorded lists in order on the matching Vulkan queue.
     pub fn ExecuteCommandLists(&self, lists: &[Option<ID3D12CommandList>]) {
         let state = queue_state(self);
-        let mut commands = Vec::new();
+        let mut commands = {
+            let mut scratch = state
+                .scratch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut scratch.commands)
+        };
+        commands.clear();
         let mut keep = Vec::new();
         for list in lists.iter().flatten() {
             let object = list.object_arc();
@@ -305,6 +369,15 @@ impl ID3D12CommandQueue {
         }
         if let Err(error) = state.submit(&commands, &[], keep) {
             let _ = error;
+        }
+        // Give the vector back for the next submission (the queue is free:
+        // the submit above returned).
+        let mut scratch = state
+            .scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if scratch.commands.is_empty() {
+            scratch.commands = commands;
         }
     }
 }
