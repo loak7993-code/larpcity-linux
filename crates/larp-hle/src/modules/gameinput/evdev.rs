@@ -641,6 +641,20 @@ impl Default for Keyboard {
 }
 
 impl Keyboard {
+    fn device_key(&mut self, held: &mut std::collections::BTreeSet<u16>, code: u16, pressed: bool) -> bool {
+        let changed = if pressed { held.insert(code) } else { held.remove(&code) };
+        if changed {
+            self.press(code, pressed);
+        }
+        changed
+    }
+
+    fn release_device(&mut self, held: std::collections::BTreeSet<u16>) {
+        for code in held {
+            self.press(code, false);
+        }
+    }
+
     fn press(&mut self, code: u16, pressed: bool) {
         let Some(count) = self.counts.get_mut(code as usize) else {
             return;
@@ -833,6 +847,7 @@ struct Device {
     gone: bool,
     slot: Option<usize>,
     pad: Pad,
+    held_keys: std::collections::BTreeSet<u16>,
     /// Ranges of a tablet's absolute axes.
     abs: [Option<AbsRange>; ABS_COUNT],
     /// The tablet's last position (both axes known).
@@ -859,6 +874,7 @@ impl Device {
             gone: false,
             slot: None,
             pad: Pad::default(),
+            held_keys: Default::default(),
             abs: [None; ABS_COUNT],
             tablet_at: None,
             ff: None,
@@ -980,8 +996,7 @@ impl Thread {
                                     {
                                         pad_changed |= device.pad.event(event);
                                     } else if device.caps.keyboard {
-                                        keyboard.press(event.code, pressed);
-                                        keys_changed = true;
+                                        keys_changed |= keyboard.device_key(&mut device.held_keys, event.code, pressed);
                                     }
                                 }
                                 EV_REL if device.caps.mouse => {
@@ -1024,9 +1039,13 @@ impl Thread {
 
     fn remove(&mut self, index: usize, shared: &Shared) {
         let device = self.devices.remove(index);
+        let mut state = lock(&shared.state);
+        self.keyboard.release_device(device.held_keys);
+        state.keys = self.keyboard.keys();
         if let Some(slot) = device.slot {
-            lock(&shared.state).pads[slot] = None;
+            state.pads[slot] = None;
         }
+        drop(state);
         tracing::info!(path = %device.path.display(), "linux input: closed");
     }
 
@@ -1367,6 +1386,20 @@ mod tests {
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].virtual_key, 0x26);
         assert_eq!(held[0].scan_code, 0x67 + 8);
+    }
+
+    #[test]
+    fn unplugging_a_keyboard_only_releases_its_keys() {
+        let mut keyboard = Keyboard::default();
+        let mut first = Default::default();
+        let mut second = Default::default();
+        keyboard.device_key(&mut first, 17, true);
+        keyboard.device_key(&mut first, 18, true);
+        keyboard.device_key(&mut second, 17, true);
+        keyboard.release_device(first);
+        assert_eq!(keyboard.order, [17]);
+        keyboard.release_device(second);
+        assert!(keyboard.keys().is_empty());
     }
 
     #[test]
