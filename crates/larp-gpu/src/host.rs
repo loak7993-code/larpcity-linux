@@ -14527,9 +14527,14 @@ fn oversized_generation_warning(output: (u32, u32), client: (u32, u32)) -> Optio
 fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    #[cfg(windows)]
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    #[cfg(not(windows))]
+    unsafe fn SetThreadDpiAwarenessContext(_context: isize) -> isize {
+        0
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR: isize = -4;
@@ -17509,13 +17514,28 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+    #[cfg(windows)]
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
+    #[cfg(not(windows))]
+    unsafe fn SetThreadDpiAwarenessContext(_context: isize) -> isize {
+        0
+    }
+    #[cfg(windows)]
     #[link(name = "shcore")]
     unsafe extern "system" {
         fn GetDpiForMonitor(monitor: *mut std::ffi::c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
+    }
+    #[cfg(not(windows))]
+    unsafe fn GetDpiForMonitor(
+        _monitor: *mut std::ffi::c_void,
+        _kind: u32,
+        _x: *mut u32,
+        _y: *mut u32,
+    ) -> i32 {
+        -1
     }
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
     const PER_MONITOR: isize = -4;

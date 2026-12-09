@@ -486,6 +486,173 @@ impl CommandList {
         // SAFETY: the buffer is recording with a compute pipeline bound.
         unsafe { self.device.raw().cmd_dispatch(self.buffer, x, y, z) };
     }
+
+    /// Dispatches from an indirect buffer.
+    pub fn dispatch_indirect(&mut self, buffer: vk::Buffer, offset: u64) {
+        // SAFETY: the buffer is recording with a compute pipeline bound.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_dispatch_indirect(self.buffer, buffer, offset)
+        };
+    }
+
+    /// Draws indexed geometry from an indirect buffer.
+    pub fn draw_indexed_indirect(&mut self, buffer: vk::Buffer, offset: u64, count: u32, stride: u32) {
+        // SAFETY: the buffer is recording with a graphics pipeline bound.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_draw_indexed_indirect(self.buffer, buffer, offset, count, stride)
+        };
+    }
+
+    /// Binds vertex buffers.
+    pub fn bind_vertex_buffers(&mut self, first: u32, buffers: &[vk::Buffer], offsets: &[u64]) {
+        // SAFETY: the buffer is recording and the handles are the caller's.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_bind_vertex_buffers(self.buffer, first, buffers, offsets)
+        };
+    }
+
+    /// Binds an index buffer.
+    pub fn bind_index_buffer(&mut self, buffer: vk::Buffer, offset: u64, ty: vk::IndexType) {
+        // SAFETY: as above.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_bind_index_buffer(self.buffer, buffer, offset, ty)
+        };
+    }
+
+    /// Sets the blend constants.
+    pub fn set_blend_constants(&mut self, constants: [f32; 4]) {
+        // SAFETY: the buffer is recording.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_set_blend_constants(self.buffer, &constants)
+        };
+    }
+
+    /// Sets the stencil reference.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        // SAFETY: the buffer is recording.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_set_stencil_reference(self.buffer, vk::StencilFaceFlags::empty(), reference)
+        };
+    }
+
+    /// Copies between two raw images (no layout tracking: the caller owns the
+    /// layouts).
+    pub fn copy_image_raw(
+        &mut self,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::ImageCopy],
+    ) {
+        // SAFETY: the buffer is recording and the images are in the layouts.
+        unsafe {
+            self.device.raw().cmd_copy_image(
+                self.buffer,
+                src,
+                src_layout,
+                dst,
+                dst_layout,
+                regions,
+            )
+        };
+    }
+
+    /// Copies a raw buffer into a raw image.
+    pub fn copy_buffer_to_image_raw(
+        &mut self,
+        src: vk::Buffer,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::BufferImageCopy],
+    ) {
+        // SAFETY: the buffer is recording and the image is in the layout.
+        unsafe {
+            self.device.raw().cmd_copy_buffer_to_image(
+                self.buffer,
+                src,
+                dst,
+                dst_layout,
+                regions,
+            )
+        };
+    }
+
+    /// Copies a raw image into a raw buffer.
+    pub fn copy_image_to_buffer_raw(
+        &mut self,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Buffer,
+        regions: &[vk::BufferImageCopy],
+    ) {
+        // SAFETY: the buffer is recording and the image is in the layout.
+        unsafe {
+            self.device.raw().cmd_copy_image_to_buffer(
+                self.buffer,
+                src,
+                src_layout,
+                dst,
+                regions,
+            )
+        };
+    }
+
+    /// Clears a depth-stencil image.
+    pub fn clear_depth_stencil_image(
+        &mut self,
+        image: vk::Image,
+        layout: vk::ImageLayout,
+        depth: f32,
+        stencil: u32,
+        range: vk::ImageSubresourceRange,
+    ) {
+        let value = vk::ClearDepthStencilValue { depth, stencil };
+        // SAFETY: the buffer is recording and the image is in the layout.
+        unsafe {
+            self.device.raw().cmd_clear_depth_stencil_image(
+                self.buffer,
+                image,
+                layout,
+                &value,
+                &[range],
+            )
+        };
+    }
+
+    /// Resolves a multisampled image into a single-sampled one.
+    pub fn resolve_image_raw(
+        &mut self,
+        src: vk::Image,
+        src_layout: vk::ImageLayout,
+        dst: vk::Image,
+        dst_layout: vk::ImageLayout,
+        regions: &[vk::ImageResolve],
+    ) {
+        // SAFETY: the buffer is recording and the images are in the layouts.
+        unsafe {
+            self.device.raw().cmd_resolve_image(
+                self.buffer,
+                src,
+                src_layout,
+                dst,
+                dst_layout,
+                regions,
+            )
+        };
+    }
 }
 
 impl Drop for CommandList {

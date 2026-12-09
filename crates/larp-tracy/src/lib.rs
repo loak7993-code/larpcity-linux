@@ -421,7 +421,16 @@ pub fn title_thread_name(name: &str) {
 }
 
 /// Whether this thread has a description (a name) already.
-#[cfg(feature = "tracy")]
+#[cfg(all(feature = "tracy", not(windows)))]
+fn described() -> bool {
+    // Linux names threads through pthread_setname_np (the app's own threads
+    // get their names there); there is no per-thread description to respect
+    // the way Windows' SetThreadDescription provides one.
+    false
+}
+
+/// Whether this thread has a description (a name) already.
+#[cfg(all(feature = "tracy", windows))]
 fn described() -> bool {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};

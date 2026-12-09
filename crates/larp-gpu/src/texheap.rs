@@ -44,6 +44,7 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_S
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
+#[cfg(windows)]
 unsafe extern "C" {
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
@@ -61,6 +62,67 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
+/// The same entry points on Linux, unused: no allocator is ever made here
+/// (`allocator` answers `None`), so none of these runs.
+#[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
+mod d3d12ma_absent {
+    use std::ffi::c_void;
+
+    pub(super) unsafe fn larp_d3d12ma_texture(
+        _heaps: *mut c_void,
+        _device: *mut c_void,
+        _desc: *const super::D3D12_RESOURCE_DESC,
+        _state: i32,
+        _grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+    ) -> super::HRESULT {
+        // SAFETY: the callers pass their own out pointers.
+        unsafe {
+            if !texture.is_null() {
+                *texture = std::ptr::null_mut();
+            }
+            if !bytes.is_null() {
+                *bytes = 0;
+            }
+            if !how.is_null() {
+                *how = 0;
+            }
+            if !saved.is_null() {
+                *saved = 0;
+            }
+        }
+        super::HRESULT(0x8000_4001u32 as i32) // E_NOTIMPL
+    }
+    pub(super) unsafe fn larp_d3d12ma_bytes(_heaps: *mut c_void, all: *mut u64, taken: *mut u64) {
+        // SAFETY: the callers pass their own out pointers.
+        unsafe {
+            if !all.is_null() {
+                *all = 0;
+            }
+            if !taken.is_null() {
+                *taken = 0;
+            }
+        }
+    }
+    pub(super) unsafe fn larp_d3d12ma_blocks(_heaps: *mut c_void, count: *mut u64, bytes: *mut u64) {
+        // SAFETY: the callers pass their own out pointers.
+        unsafe {
+            if !count.is_null() {
+                *count = 0;
+            }
+            if !bytes.is_null() {
+                *bytes = 0;
+            }
+        }
+    }
+}
+#[cfg(not(windows))]
+use d3d12ma_absent::*;
+
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps (the allocator's own default size for its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
@@ -75,6 +137,18 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
+/// On Linux the D3D12 Memory Allocator is not built: the placed-texture
+/// fast path is off and textures are committed, which the layer already
+/// does whenever a placement is refused.
+///
+/// TODO(port): pool `larp-vk` memory blocks behind the same four calls
+/// (a piece allocator over `MemoryBlock`s) and turn this on.
+#[cfg(not(windows))]
+fn allocator(_host: &crate::host::Host) -> Option<&'static Allocator> {
+    None
+}
+
+#[cfg(windows)]
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {

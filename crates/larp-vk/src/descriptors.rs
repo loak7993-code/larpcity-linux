@@ -29,6 +29,7 @@ pub struct BindingSpec {
 pub struct DescriptorLayoutBuilder {
     bindings: Vec<BindingSpec>,
     descriptor_buffer: bool,
+    push_descriptor: bool,
 }
 
 impl DescriptorLayoutBuilder {
@@ -96,6 +97,14 @@ impl DescriptorLayoutBuilder {
         self
     }
 
+    /// Makes the layout usable with push descriptors
+    /// (`vkCmdPushDescriptorSetKHR`), the closest match to a D3D12 root
+    /// descriptor. It cannot then be used with allocated sets.
+    pub fn push_descriptor(mut self) -> Self {
+        self.push_descriptor = true;
+        self
+    }
+
     /// Makes the layout.
     pub fn build(self, device: &Device) -> Result<DescriptorLayout> {
         let mut bindings: Vec<vk::DescriptorSetLayoutBinding<'_>> = self
@@ -146,6 +155,21 @@ impl DescriptorLayoutBuilder {
         } else {
             vk::DescriptorSetLayoutCreateFlags::empty()
         };
+        // A layout that push descriptors are written through must say so:
+        // VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR (0x1),
+        // which ash 0.38 does not name. Only when asked: a layout made for
+        // allocated descriptor sets must not carry the flag.
+        if self.push_descriptor {
+            anyhow::ensure!(
+                device.features().push_descriptor,
+                "the layout was made for push descriptors but the device does not support them"
+            );
+            anyhow::ensure!(
+                !self.descriptor_buffer,
+                "a layout cannot be both a descriptor-buffer and a push-descriptor layout"
+            );
+            create_flags |= vk::DescriptorSetLayoutCreateFlags::from_raw(0x1);
+        }
         if update_after_bind {
             create_flags |= vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL;
         }
@@ -495,6 +519,11 @@ pub struct PushWrites {
 impl PushWrites {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Whether any write was added.
+    pub fn has_writes(&self) -> bool {
+        !self.writes.is_empty()
     }
 
     /// Adds an image write.

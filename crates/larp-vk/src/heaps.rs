@@ -53,6 +53,19 @@ impl MemoryBlock {
         type_bits: u32,
         wanted: vk::MemoryPropertyFlags,
     ) -> Result<Self> {
+        Self::with_device_address(device, size, type_bits, wanted, false)
+    }
+
+    /// As [`new`](Self::new), with the memory allocated for buffer device
+    /// addresses when `device_address` (needed by placed buffers that hand
+    /// out a GPU virtual address).
+    pub fn with_device_address(
+        device: &Device,
+        size: u64,
+        type_bits: u32,
+        wanted: vk::MemoryPropertyFlags,
+        device_address: bool,
+    ) -> Result<Self> {
         anyhow::ensure!(size > 0, "an empty memory block");
         let properties = device.memory_properties();
         let types = properties.memory_types_as_slice();
@@ -63,10 +76,16 @@ impl MemoryBlock {
             })
             .or_else(|| (0..types.len() as u32).find(|index| type_bits & (1 << index) != 0))
             .ok_or_else(|| anyhow::anyhow!("no memory type for bits {type_bits:#x}"))?;
-        let allocate = vk::MemoryAllocateInfo::default()
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default()
+            .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut allocate = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(type_index);
-        // SAFETY: the device is alive.
+        if device_address {
+            allocate = allocate.push_next(&mut flags_info);
+        }
+        // SAFETY: the device is alive and the allocate info borrows locals
+        // that outlive the call.
         let memory = unsafe { device.raw().allocate_memory(&allocate, None) }
             .map_err(|error| anyhow::anyhow!("allocating {size} bytes of memory: {error}"))?;
         let host_visible = types[type_index as usize]
@@ -133,6 +152,15 @@ impl MemoryBlock {
             );
         }
         Ok(())
+    }
+
+    /// The host mapping, when the memory is host visible (a D3D12 `Map`
+    /// hands this to the caller).
+    pub fn mapped_ptr(&self) -> Option<std::ptr::NonNull<u8>> {
+        self.inner.mapped.map(|address| {
+            // SAFETY: the mapping is non-null while the block lives.
+            unsafe { std::ptr::NonNull::new_unchecked(address as *mut u8) }
+        })
     }
 
     /// Reads `len` bytes at `offset` when the memory is host visible.
@@ -285,7 +313,11 @@ impl PlacedImage {
     pub fn new(block: &MemoryBlock, info: &ImageInfo, offset: u64) -> Result<Self> {
         let device = &block.inner.device;
         let create_info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
+            .image_type(match info.view_type {
+                vk::ImageViewType::TYPE_1D => vk::ImageType::TYPE_1D,
+                vk::ImageViewType::TYPE_3D => vk::ImageType::TYPE_3D,
+                _ => vk::ImageType::TYPE_2D,
+            })
             .format(info.format)
             .extent(vk::Extent3D {
                 width: info.width,

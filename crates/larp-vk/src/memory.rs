@@ -232,6 +232,12 @@ impl Buffer {
     pub fn mapped_mut(&mut self) -> Option<&mut [u8]> {
         self.allocation.as_mut()?.mapped_slice_mut()
     }
+
+    /// The host mapping, when the memory is host visible (a D3D12 `Map`
+    /// hands this to the caller).
+    pub fn mapped_ptr(&self) -> Option<NonNull<u8>> {
+        self.allocation.as_ref()?.mapped_ptr().map(|pointer| pointer.cast::<u8>())
+    }
 }
 
 impl Drop for Buffer {

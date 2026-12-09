@@ -114,3 +114,6 @@ pub mod Fxc {
         Err(crate::core::Error::from_hresult(crate::Win32::Foundation::E_NOTIMPL))
     }
 }
+
+// Hand-added by the Linux port: the topology value the host layer names.
+pub const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: D3D_PRIMITIVE_TOPOLOGY = D3D_PRIMITIVE_TOPOLOGY(4i32);

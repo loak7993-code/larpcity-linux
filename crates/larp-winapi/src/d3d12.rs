@@ -8,7 +8,7 @@
 //! pointer-level behaviour the existing larp-gpu code expects.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use larp_vk::device::{Device, DeviceOptions};
 use larp_vk::instance::{Instance, InstanceOptions};
@@ -21,6 +21,8 @@ use crate::Win32::Foundation::{
 use crate::core::{Error, GUID, Interface, Result};
 
 pub use crate::d3d12_types::*;
+pub use d3d12_desc::ViewKind;
+pub use d3d12_pso::PipelineKind;
 // The root-signature and shader-model values live with the Direct3D types
 // but D3D12 call sites name them unqualified, as the `windows` crate's
 // D3D12 module has them.
@@ -48,30 +50,52 @@ pub struct D3D12_COMMAND_QUEUE_DESC {
 }
 
 /// What an object is, behind every interface pointer.
+///
+/// Private to this module and the modules it declares below: each variant is
+/// one D3D12 interface's state.
 enum Kind {
     Device(DeviceState),
-    Queue(QueueState),
+    Queue(d3d12_submit::QueueState),
     Fence(FenceState),
+    Heap(d3d12_heap::HeapState),
+    Resource(d3d12_resource::ResourceState),
+    DescriptorHeap(d3d12_desc::DescriptorHeapState),
+    CommandAllocator(d3d12_list::AllocatorState),
+    GraphicsCommandList(d3d12_list::ListState),
+    QueryHeap(d3d12_list::QueryHeapState),
+    CommandSignature(d3d12_list::CommandSignatureState),
+    RootSignature(d3d12_root::RootSignatureState),
+    PipelineState(d3d12_pso::PipelineStateState),
+    Blob(d3d12_root::BlobState),
     /// An interface with no behavior yet.
     Other,
 }
 
-struct DeviceState {
-    device: Device,
+pub(crate) struct DeviceState {
+    pub(crate) device: Device,
+    /// Every descriptor heap made on the device, for resolving handles.
+    pub(crate) descriptor_heaps: Mutex<Vec<Weak<Object>>>,
+    /// Every resource made on the device, for resolving GPU addresses.
+    pub(crate) resources: Mutex<Vec<Weak<Object>>>,
 }
 
-struct QueueState {
-    device: Device,
-    kind: D3D12_COMMAND_LIST_TYPE,
+impl DeviceState {
+    pub(crate) fn descriptor_heaps(&self) -> &Mutex<Vec<Weak<Object>>> {
+        &self.descriptor_heaps
+    }
+
+    pub(crate) fn resources(&self) -> &Mutex<Vec<Weak<Object>>> {
+        &self.resources
+    }
 }
 
-struct FenceState {
-    timeline: TimelineSemaphore,
+pub(crate) struct FenceState {
+    pub(crate) timeline: TimelineSemaphore,
 }
 
 /// The heap object behind an interface pointer.
 pub struct Object {
-    kind: Kind,
+    pub(crate) kind: Kind,
 }
 
 impl Object {
@@ -79,7 +103,16 @@ impl Object {
         match &self.kind {
             Kind::Device(state) => Some(&state.device),
             Kind::Queue(state) => Some(&state.device),
-            Kind::Fence(_) | Kind::Other => None,
+            Kind::Heap(state) => Some(&state.device),
+            Kind::Resource(state) => Some(&state.device),
+            Kind::DescriptorHeap(state) => Some(&state.device),
+            Kind::CommandAllocator(state) => Some(&state.device),
+            Kind::GraphicsCommandList(state) => Some(&state.device),
+            Kind::QueryHeap(state) => Some(&state.device),
+            Kind::CommandSignature(state) => Some(&state.device),
+            Kind::RootSignature(state) => Some(&state.device),
+            Kind::PipelineState(state) => Some(&state.device),
+            Kind::Fence(_) | Kind::Blob(_) | Kind::Other => None,
         }
     }
 }
@@ -168,6 +201,10 @@ macro_rules! object_interface {
             }
         }
         impl Eq for $name {}
+        impl crate::core::Type<$name> for $name {
+            type Kind = crate::core::InterfaceKind;
+        }
+        impl crate::core::CanInto<$name> for $name {}
     };
 }
 
@@ -227,6 +264,16 @@ macro_rules! marker_interface_into_unknown {
 object_interface!(ID3D12Device, Kind::Device);
 object_interface!(ID3D12CommandQueue, Kind::Queue);
 object_interface!(ID3D12Fence, Kind::Fence);
+object_interface!(ID3D12Heap, Kind::Heap);
+object_interface!(ID3D12Resource, Kind::Resource);
+object_interface!(ID3D12DescriptorHeap, Kind::DescriptorHeap);
+object_interface!(ID3D12CommandAllocator, Kind::CommandAllocator);
+object_interface!(ID3D12GraphicsCommandList, Kind::GraphicsCommandList);
+object_interface!(ID3D12QueryHeap, Kind::QueryHeap);
+object_interface!(ID3D12CommandSignature, Kind::CommandSignature);
+object_interface!(ID3D12RootSignature, Kind::RootSignature);
+object_interface!(ID3D12PipelineState, Kind::PipelineState);
+object_interface!(ID3DBlob, Kind::Blob);
 
 // The object interfaces stand in for `IUnknown` in parameters, as the
 // `windows` crate's `CanInto` lets every interface do.
@@ -255,6 +302,13 @@ inherits!(ID3D12CommandQueue: ID3D12Pageable);
 inherits!(ID3D12Fence: ID3D12Pageable);
 inherits!(ID3D12Resource: ID3D12Pageable);
 inherits!(ID3D12Heap: ID3D12Pageable);
+inherits!(ID3D12DescriptorHeap: ID3D12Pageable);
+inherits!(ID3D12CommandAllocator: ID3D12Pageable);
+inherits!(ID3D12GraphicsCommandList: ID3D12CommandList);
+inherits!(ID3D12QueryHeap: ID3D12Pageable);
+inherits!(ID3D12CommandSignature: ID3D12Pageable);
+inherits!(ID3D12RootSignature: ID3D12DeviceChild);
+inherits!(ID3D12PipelineState: ID3D12Pageable);
 inherits!(ID3D12Pageable: ID3D12DeviceChild);
 inherits!(ID3D12DeviceChild: ID3D12Object);
 
@@ -291,7 +345,11 @@ impl ID3D12Device {
         .map_err(|_| Error::from_hresult(E_FAIL))?;
         Ok(Self {
             object: Arc::new(Object {
-                kind: Kind::Device(DeviceState { device }),
+                kind: Kind::Device(DeviceState {
+                    device,
+                    descriptor_heaps: Mutex::new(Vec::new()),
+                    resources: Mutex::new(Vec::new()),
+                }),
             }),
         })
     }
@@ -301,8 +359,20 @@ impl ID3D12Device {
     pub fn from_vulkan(device: Device) -> Self {
         Self {
             object: Arc::new(Object {
-                kind: Kind::Device(DeviceState { device }),
+                kind: Kind::Device(DeviceState {
+                    device,
+                    descriptor_heaps: Mutex::new(Vec::new()),
+                    resources: Mutex::new(Vec::new()),
+                }),
             }),
+        }
+    }
+
+    /// The device state behind the interface.
+    pub(crate) fn device_state(&self) -> &DeviceState {
+        match &self.object.kind {
+            Kind::Device(state) => state,
+            _ => unreachable!("the interface kind matches the object"),
         }
     }
 
@@ -323,10 +393,7 @@ impl ID3D12Device {
             .ok_or_else(|| Error::from_hresult(E_FAIL))?;
         let queue = ID3D12CommandQueue {
             object: Arc::new(Object {
-                kind: Kind::Queue(QueueState {
-                    device,
-                    kind: desc.Type,
-                }),
+                kind: Kind::Queue(d3d12_submit::QueueState::new(device, desc.Type)?),
             }),
         };
         T::try_from_object(queue.as_raw().cast())
@@ -376,40 +443,6 @@ impl ID3D12Device {
         match heap {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER => 32,
             _ => 64,
-        }
-    }
-}
-
-impl ID3D12CommandQueue {
-    /// Signals `fence` to `value` after what is on the queue (host-signalled
-    /// for now: the queue's submissions are synchronous in this slice).
-    pub fn Signal(&self, fence: &ID3D12Fence, value: u64) -> crate::core::Result<()> {
-        match (&self.object.kind, &fence.object.kind) {
-            (Kind::Queue(_), Kind::Fence(state)) => state.timeline.signal(value).map_err(|_| Error::from_hresult(E_FAIL)),
-            _ => Err(Error::from_hresult(E_FAIL)),
-        }
-    }
-
-    /// Waits for `fence` to reach `value`.
-    pub fn Wait(&self, fence: &ID3D12Fence, value: u64) -> crate::core::Result<()> {
-        match (&self.object.kind, &fence.object.kind) {
-            (Kind::Queue(_), Kind::Fence(state)) => {
-                // A GPU queue wait is queued; with nothing queued yet it is
-                // the CPU wait.
-                match state.timeline.wait(value, u64::MAX) {
-                    Ok(true) => Ok(()),
-                    _ => Err(Error::from_hresult(E_FAIL)),
-                }
-            }
-            _ => Err(Error::from_hresult(E_FAIL)),
-        }
-    }
-
-    /// The queue type.
-    pub fn kind(&self) -> D3D12_COMMAND_LIST_TYPE {
-        match &self.object.kind {
-            Kind::Queue(state) => state.kind,
-            _ => D3D12_COMMAND_LIST_TYPE_DIRECT,
         }
     }
 }
@@ -483,20 +516,17 @@ pub fn last_error_result() -> (BOOL, u32) {
 
 marker_interface!(
     IUnknown,
+    ID3D12DeviceRemovedExtendedData,
     IDXGIOutput,
     IDXGISwapChain1,
-    ID3D12CommandAllocator,
     ID3D12CommandList,
-    ID3D12CommandSignature,
     ID3D12Debug,
     ID3D12Debug1,
     ID3D12Debug2,
-    ID3D12DescriptorHeap,
     ID3D12Device14_Vtbl,
     ID3D12DeviceChild,
     ID3D12DeviceRemovedExtendedData1,
     ID3D12DeviceRemovedExtendedDataSettings,
-    ID3D12GraphicsCommandList,
     ID3D12GraphicsCommandList1,
     ID3D12GraphicsCommandList2,
     ID3D12GraphicsCommandList2_Vtbl,
@@ -506,17 +536,11 @@ marker_interface!(
     ID3D12GraphicsCommandList7,
     ID3D12GraphicsCommandList7_Vtbl,
     ID3D12GraphicsCommandList_Vtbl,
-    ID3D12Heap,
     ID3D12InfoQueue,
     ID3D12Object,
     ID3D12Pageable,
-    ID3D12PipelineState,
     ID3D12ProtectedResourceSession,
-    ID3D12QueryHeap,
-    ID3D12Resource,
-    ID3D12RootSignature,
     ID3D12XboxDmaCommandList,
-    ID3DBlob,
     IDXGIAdapter,
     IDXGIAdapter1,
     IDXGIAdapter3,
@@ -532,18 +556,14 @@ marker_interface!(
 marker_interface_into_unknown!(
     IDXGIOutput,
     IDXGISwapChain1,
-    ID3D12CommandAllocator,
     ID3D12CommandList,
-    ID3D12CommandSignature,
     ID3D12Debug,
     ID3D12Debug1,
     ID3D12Debug2,
-    ID3D12DescriptorHeap,
     ID3D12Device14_Vtbl,
     ID3D12DeviceChild,
     ID3D12DeviceRemovedExtendedData1,
     ID3D12DeviceRemovedExtendedDataSettings,
-    ID3D12GraphicsCommandList,
     ID3D12GraphicsCommandList1,
     ID3D12GraphicsCommandList2,
     ID3D12GraphicsCommandList2_Vtbl,
@@ -553,17 +573,11 @@ marker_interface_into_unknown!(
     ID3D12GraphicsCommandList7,
     ID3D12GraphicsCommandList7_Vtbl,
     ID3D12GraphicsCommandList_Vtbl,
-    ID3D12Heap,
     ID3D12InfoQueue,
     ID3D12Object,
     ID3D12Pageable,
-    ID3D12PipelineState,
     ID3D12ProtectedResourceSession,
-    ID3D12QueryHeap,
-    ID3D12Resource,
-    ID3D12RootSignature,
     ID3D12XboxDmaCommandList,
-    ID3DBlob,
     IDXGIAdapter,
     IDXGIAdapter1,
     IDXGIAdapter3,
@@ -577,6 +591,37 @@ marker_interface_into_unknown!(
     IDXGISwapChain3,
 );
 
+// Every facade interface can stand in for `IUnknown`, as with the `windows`
+// crate's `CanInto`.
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12Heap {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12Resource {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12DescriptorHeap {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12CommandAllocator {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12GraphicsCommandList {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12QueryHeap {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12CommandSignature {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12RootSignature {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3D12PipelineState {}
+impl crate::core::CanInto<crate::core::IUnknown> for ID3DBlob {}
+
+
+// The Vulkan-backed implementations, one module per D3D12 object family.
+#[path = "d3d12_format.rs"]
+pub(crate) mod d3d12_format;
+#[path = "d3d12_resource.rs"]
+pub(crate) mod d3d12_resource;
+#[path = "d3d12_heap.rs"]
+pub(crate) mod d3d12_heap;
+#[path = "d3d12_desc.rs"]
+pub(crate) mod d3d12_desc;
+#[path = "d3d12_root.rs"]
+pub(crate) mod d3d12_root;
+#[path = "d3d12_pso.rs"]
+pub(crate) mod d3d12_pso;
+#[path = "d3d12_list.rs"]
+pub(crate) mod d3d12_list;
+#[path = "d3d12_submit.rs"]
+pub(crate) mod d3d12_submit;
 
 #[path = "d3d12_methods.rs"]
 mod methods;
@@ -631,10 +676,8 @@ where
     Err(Error::from_hresult(crate::Win32::Foundation::E_NOINTERFACE))
 }
 
-/// Serializes a root signature.
-///
-/// Not implemented natively yet: the serializer's DXBC container is still to
-/// write, so it answers `E_NOTIMPL` with both blobs left empty.
+/// Serializes a root signature into the facade's blob format (the format
+/// [`ID3D12Device::CreateRootSignature`] reads back).
 ///
 /// # Safety
 /// The pointers, when not null, must be valid for the call.
@@ -644,19 +687,24 @@ pub unsafe fn D3D12SerializeRootSignature(
     ppblob: *mut Option<ID3DBlob>,
     pperrorblob: Option<*mut Option<ID3DBlob>>,
 ) -> crate::core::Result<()> {
-    let _ = (prootsignature, version);
-    if !ppblob.is_null() {
-        // SAFETY: the caller's out pointer (checked above).
-        unsafe { *ppblob = None };
+    // SAFETY: the caller passes a valid description.
+    let Some(desc) = (unsafe { prootsignature.as_ref() }) else {
+        return Err(Error::from_hresult(crate::Win32::Foundation::E_INVALIDARG));
+    };
+    if ppblob.is_null() {
+        return Err(Error::from_hresult(crate::Win32::Foundation::E_INVALIDARG));
     }
+    let bytes = d3d12_root::serialize(desc, version.0);
+    let blob = d3d12_root::make_blob(bytes)?;
+    // SAFETY: the caller's out pointer (checked above).
+    unsafe { *ppblob = Some(blob) };
     if let Some(pperrorblob) = pperrorblob
         && !pperrorblob.is_null()
     {
         // SAFETY: the caller's out pointer (checked above).
         unsafe { *pperrorblob = None };
     }
-    // TODO: serialize root signatures natively (the DXBC container).
-    Err(Error::from_hresult(crate::Win32::Foundation::E_NOTIMPL))
+    Ok(())
 }
 
 /// Serializes a versioned root signature.
@@ -670,17 +718,22 @@ pub unsafe fn D3D12SerializeVersionedRootSignature(
     ppblob: *mut Option<ID3DBlob>,
     pperrorblob: Option<*mut Option<ID3DBlob>>,
 ) -> crate::core::Result<()> {
-    let _ = prootsignature;
-    if !ppblob.is_null() {
-        // SAFETY: the caller's out pointer (checked above).
-        unsafe { *ppblob = None };
+    // SAFETY: the caller passes a valid description.
+    let Some(desc) = (unsafe { prootsignature.as_ref() }) else {
+        return Err(Error::from_hresult(crate::Win32::Foundation::E_INVALIDARG));
+    };
+    if ppblob.is_null() {
+        return Err(Error::from_hresult(crate::Win32::Foundation::E_INVALIDARG));
     }
+    let bytes = d3d12_root::serialize_versioned(desc);
+    let blob = d3d12_root::make_blob(bytes)?;
+    // SAFETY: the caller's out pointer (checked above).
+    unsafe { *ppblob = Some(blob) };
     if let Some(pperrorblob) = pperrorblob
         && !pperrorblob.is_null()
     {
         // SAFETY: the caller's out pointer (checked above).
         unsafe { *pperrorblob = None };
     }
-    // TODO: serialize root signatures natively (the DXBC container).
-    Err(Error::from_hresult(crate::Win32::Foundation::E_NOTIMPL))
+    Ok(())
 }

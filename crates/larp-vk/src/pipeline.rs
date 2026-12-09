@@ -138,7 +138,16 @@ impl PipelineLayoutBuilder {
     }
 
     pub fn build(self, device: &Device) -> Result<PipelineLayout> {
+        // A layout that push descriptors are written through must say so:
+        // VK_PIPELINE_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR (0x1), which
+        // ash 0.38 does not name.
+        let flags = if device.features().push_descriptor {
+            vk::PipelineLayoutCreateFlags::from_raw(0x1)
+        } else {
+            vk::PipelineLayoutCreateFlags::empty()
+        };
         let info = vk::PipelineLayoutCreateInfo::default()
+            .flags(flags)
             .set_layouts(&self.sets)
             .push_constant_ranges(&self.push);
         // SAFETY: the device is alive and the info borrows locals.

@@ -40,7 +40,7 @@
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
 std::arch::global_asm!(
     ".section .text,\"xr\"",
     ".p2align 4",
@@ -72,7 +72,7 @@ std::arch::global_asm!(
     ".seh_endproc",
 );
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
 unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
@@ -82,7 +82,24 @@ unsafe extern "C" {
     static larp_read_in_place_fault: u8;
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The Linux side of the in-place copy: a plain copy, with no fault
+/// handler behind it.
+///
+/// TODO(port): catch a fault with a `SIGSEGV`/`SIGBUS` handler over the
+/// copy instruction (the Windows build's vectored handler), so a source
+/// that is gone answers "not copied" instead of killing the process.
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+unsafe fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
+    // SAFETY: the caller guarantees `dst` writable for `len` and the source
+    // readable; a fault is the caller's risk on this host (see above).
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
+    0
+}
+
+#[cfg(all(target_arch = "x86_64", not(windows)))]
+fn install() {}
+
+#[cfg(all(target_arch = "x86_64", windows))]
 fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{

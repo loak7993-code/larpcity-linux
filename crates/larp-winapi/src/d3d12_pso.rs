@@ -1,0 +1,615 @@
+//! `ID3D12PipelineState` over Vulkan pipelines.
+//!
+//! The title's pipeline state descriptions carry DXIL shaders. Translating
+//! them is the shader layer's job (`larp-shader`); this facade accepts
+//! SPIR-V bytecode directly (it is what the Vulkan backend consumes), and
+//! keeps a stub for DXIL so pipeline creation never panics while the
+//! translation is still being wired.
+//!
+//! `TODO(port): DXIL pipelines through larp-shader's SPIR-V emitter`.
+
+use std::sync::{Arc, Mutex};
+
+use ash::vk;
+
+use larp_vk::device::Device;
+use larp_vk::pipeline::{ComputePipeline, ComputePipelineBuilder, ShaderModule, Stage};
+
+use crate::Win32::Foundation::*;
+use crate::Win32::Graphics::Direct3D12::{
+    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+};
+use crate::core::{Error, Result};
+
+use super::{HasObject, ID3D12Device, ID3D12PipelineState, Object};
+
+/// The SPIR-V magic every module starts with.
+const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// A real Vulkan pipeline.
+pub enum Pipeline {
+    Compute(ComputePipeline),
+    Graphics(larp_vk::pipeline::GraphicsPipeline),
+}
+
+/// What kind of pipeline a state describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineKind {
+    Compute,
+    Graphics,
+    /// A description kept without a Vulkan pipeline (its shaders are not
+    /// translated yet).
+    Stub,
+}
+
+/// A D3D12 pipeline state.
+pub struct PipelineStateState {
+    pub device: Device,
+    /// The root signature it was made with.
+    pub root: Option<Arc<Object>>,
+    pub pipeline: Option<Pipeline>,
+    pub kind: PipelineKind,
+    pub name: Mutex<Option<String>>,
+}
+
+impl PipelineStateState {
+    pub fn is_compute(&self) -> bool {
+        matches!(self.kind, PipelineKind::Compute)
+    }
+
+    pub fn is_graphics(&self) -> bool {
+        matches!(self.kind, PipelineKind::Graphics)
+    }
+}
+
+impl std::fmt::Debug for PipelineStateState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineStateState")
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+/// The shader bytes of a D3D12 shader bytecode.
+fn code(bytecode: &crate::Win32::Graphics::Direct3D12::D3D12_SHADER_BYTECODE) -> Option<&[u8]> {
+    if bytecode.pShaderBytecode.is_null() || bytecode.BytecodeLength == 0 {
+        return None;
+    }
+    // SAFETY: the caller promises the bytecode is that long.
+    Some(unsafe {
+        std::slice::from_raw_parts(bytecode.pShaderBytecode.cast::<u8>(), bytecode.BytecodeLength)
+    })
+}
+
+/// Whether a shader blob is SPIR-V.
+fn is_spirv(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == SPIRV_MAGIC
+}
+
+fn root_of(
+    root: &std::mem::ManuallyDrop<Option<super::ID3D12RootSignature>>,
+) -> Option<Arc<Object>> {
+    // `ManuallyDrop` derefs to the option; the interface is not dropped here.
+    let root = root.as_ref()?;
+    match &root.object.kind {
+        super::Kind::RootSignature(_) => Some(root.object_arc()),
+        _ => None,
+    }
+}
+
+/// Creates a compute pipeline state.
+pub fn create_compute(
+    device: &ID3D12Device,
+    desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+) -> Result<PipelineStateState> {
+    let vulkan = device
+        .vulkan()
+        .cloned()
+        .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    let root = root_of(&desc.pRootSignature);
+    let mut pipeline = None;
+    let mut kind = PipelineKind::Stub;
+    if let Some(bytes) = code(&desc.CS) {
+        if is_spirv(bytes) {
+            let module = ShaderModule::from_bytes(&vulkan, bytes)
+                .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+            let stage = Stage::new(module, "main");
+            let layout = match &root {
+                Some(root) => match &root.kind {
+                    super::Kind::RootSignature(state) => state
+                        .pipeline_layout()
+                        .map_err(|_| Error::from_hresult(E_FAIL))?,
+                    _ => return Err(Error::from_hresult(E_INVALIDARG)),
+                },
+                None => {
+                    // A pipeline without a root signature has an empty layout.
+                    larp_vk::pipeline::PipelineLayoutBuilder::new()
+                        .build(&vulkan)
+                        .map_err(|_| Error::from_hresult(E_FAIL))?
+                }
+            };
+            let made = ComputePipelineBuilder::new()
+                .stage(stage)
+                .layout(layout)
+                .build(&vulkan)
+                .map_err(|_| Error::from_hresult(E_FAIL))?;
+            pipeline = Some(Pipeline::Compute(made));
+            kind = PipelineKind::Compute;
+        } else {
+            // TODO(port): DXIL through larp-shader's SPIR-V emitter.
+            // DXIL is not translated yet: keep a stub.
+        }
+    }
+    Ok(PipelineStateState {
+        device: vulkan,
+        root,
+        pipeline,
+        kind,
+        name: Mutex::new(None),
+    })
+}
+
+/// The Vulkan topology of a D3D12 primitive topology type.
+fn topology_of(ty: crate::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE) -> vk::PrimitiveTopology {
+    match ty.0 {
+        1 => vk::PrimitiveTopology::POINT_LIST,
+        2 => vk::PrimitiveTopology::LINE_LIST,
+        3 => vk::PrimitiveTopology::TRIANGLE_LIST,
+        4 => vk::PrimitiveTopology::PATCH_LIST,
+        _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+    }
+}
+
+/// The Vulkan blend factor of a D3D12 one.
+fn blend_factor(blend: i32) -> vk::BlendFactor {
+    use vk::BlendFactor as B;
+    match blend {
+        1 => B::ZERO,
+        2 => B::ONE,
+        3 => B::SRC_COLOR,
+        4 => B::ONE_MINUS_SRC_COLOR,
+        5 => B::SRC_ALPHA,
+        6 => B::ONE_MINUS_SRC_ALPHA,
+        7 => B::DST_ALPHA,
+        8 => B::ONE_MINUS_DST_ALPHA,
+        9 => B::DST_COLOR,
+        10 => B::ONE_MINUS_DST_COLOR,
+        11 => B::SRC_ALPHA_SATURATE,
+        14 => B::CONSTANT_COLOR,
+        15 => B::ONE_MINUS_CONSTANT_COLOR,
+        16 => B::SRC1_COLOR,
+        17 => B::ONE_MINUS_SRC1_COLOR,
+        18 => B::SRC1_ALPHA,
+        19 => B::ONE_MINUS_SRC1_ALPHA,
+        _ => B::ONE,
+    }
+}
+
+/// The Vulkan blend operation of a D3D12 one.
+fn blend_op(op: i32) -> vk::BlendOp {
+    match op {
+        2 => vk::BlendOp::SUBTRACT,
+        3 => vk::BlendOp::REVERSE_SUBTRACT,
+        4 => vk::BlendOp::MIN,
+        5 => vk::BlendOp::MAX,
+        _ => vk::BlendOp::ADD,
+    }
+}
+
+/// The Vulkan compare operation of a D3D12 comparison function.
+fn compare_op(compare: i32) -> vk::CompareOp {
+    // D3D12 counts from 1 (NEVER) and Vulkan from 0.
+    match compare - 1 {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+/// The Vulkan blend attachment of a D3D12 render target blend description.
+fn blend_of(
+    blend: &crate::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_BLEND_DESC,
+) -> vk::PipelineColorBlendAttachmentState {
+    vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(blend.BlendEnable.as_bool())
+        .src_color_blend_factor(blend_factor(blend.SrcBlend.0))
+        .dst_color_blend_factor(blend_factor(blend.DestBlend.0))
+        .color_blend_op(blend_op(blend.BlendOp.0))
+        .src_alpha_blend_factor(blend_factor(blend.SrcBlendAlpha.0))
+        .dst_alpha_blend_factor(blend_factor(blend.DestBlendAlpha.0))
+        .alpha_blend_op(blend_op(blend.BlendOpAlpha.0))
+        .color_write_mask(vk::ColorComponentFlags::from_raw(blend.RenderTargetWriteMask as u32))
+}
+
+/// Creates a graphics pipeline state.
+pub fn create_graphics(
+    device: &ID3D12Device,
+    desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) -> Result<PipelineStateState> {
+    let vulkan = device
+        .vulkan()
+        .cloned()
+        .ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    let root = root_of(&desc.pRootSignature);
+    let mut pipeline = None;
+    let mut kind = PipelineKind::Stub;
+    if let (Some(vs), Some(fs)) = (code(&desc.VS), code(&desc.PS))
+        && is_spirv(vs)
+        && is_spirv(fs)
+    {
+        let layout = match &root {
+            Some(root) => match &root.kind {
+                super::Kind::RootSignature(state) => state
+                    .pipeline_layout()
+                    .map_err(|_| Error::from_hresult(E_FAIL))?,
+                _ => return Err(Error::from_hresult(E_INVALIDARG)),
+            },
+            None => larp_vk::pipeline::PipelineLayoutBuilder::new()
+                .build(&vulkan)
+                .map_err(|_| Error::from_hresult(E_FAIL))?,
+        };
+        let vertex = Stage::new(
+            ShaderModule::from_bytes(&vulkan, vs).map_err(|_| Error::from_hresult(E_INVALIDARG))?,
+            "main",
+        );
+        let fragment = Stage::new(
+            ShaderModule::from_bytes(&vulkan, fs).map_err(|_| Error::from_hresult(E_INVALIDARG))?,
+            "main",
+        );
+        let mut builder = larp_vk::pipeline::GraphicsPipelineBuilder::new()
+            .vertex(vertex)
+            .fragment(fragment)
+            .topology(topology_of(desc.PrimitiveTopologyType))
+            .samples(match desc.SampleDesc.Count.max(1) {
+                2 => vk::SampleCountFlags::TYPE_2,
+                4 => vk::SampleCountFlags::TYPE_4,
+                8 => vk::SampleCountFlags::TYPE_8,
+                16 => vk::SampleCountFlags::TYPE_16,
+                _ => vk::SampleCountFlags::TYPE_1,
+            })
+            .cull(match desc.RasterizerState.CullMode.0 {
+                2 => vk::CullModeFlags::FRONT,
+                3 => vk::CullModeFlags::BACK,
+                _ => vk::CullModeFlags::NONE,
+            })
+            .front_face(if desc.RasterizerState.FrontCounterClockwise.as_bool() {
+                vk::FrontFace::COUNTER_CLOCKWISE
+            } else {
+                vk::FrontFace::CLOCKWISE
+            })
+            .depth(
+                desc.DepthStencilState.DepthEnable.as_bool(),
+                desc.DepthStencilState.DepthWriteMask.0 == 1,
+                compare_op(desc.DepthStencilState.DepthFunc.0),
+            )
+            .layout(layout);
+        // Vertex input: one attribute per input element, in declaration
+        // order; the stride of a slot is the end of its last element.
+        // TODO(port): the real stride is the vertex buffer view's, known at
+        // draw time (D3D12 takes it from there, Vulkan bakes it in here).
+        let elements: &[crate::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC] =
+            if desc.InputLayout.pInputElementDescs.is_null() || desc.InputLayout.NumElements == 0 {
+                &[]
+            } else {
+                // SAFETY: the caller promises that many elements.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        desc.InputLayout.pInputElementDescs,
+                        desc.InputLayout.NumElements as usize,
+                    )
+                }
+            };
+        let mut strides: Vec<(u32, u32, bool)> = Vec::new();
+        for (location, element) in elements.iter().enumerate() {
+            let format = super::d3d12_format::vk_format(element.Format);
+            builder = builder.vertex_attribute(
+                vk::VertexInputAttributeDescription::default()
+                    .location(location as u32)
+                    .binding(element.InputSlot)
+                    .format(format)
+                    .offset(element.AlignedByteOffset),
+            );
+            let bytes = larp_vk::memory::format_texel_size(format).unwrap_or(4) as u32;
+            let end = element.AlignedByteOffset + bytes;
+            let instance = element.InputSlotClass.0 == 1;
+            match strides.iter_mut().find(|(slot, _, _)| *slot == element.InputSlot) {
+                Some((_, stride, _)) => *stride = (*stride).max(end),
+                None => strides.push((element.InputSlot, end, instance)),
+            }
+        }
+        for (slot, stride, instance) in strides {
+            builder = builder.vertex_binding(
+                vk::VertexInputBindingDescription::default()
+                    .binding(slot)
+                    .stride(stride)
+                    .input_rate(if instance {
+                        vk::VertexInputRate::INSTANCE
+                    } else {
+                        vk::VertexInputRate::VERTEX
+                    }),
+            );
+        }
+        // Color targets, from the formats the render target views will have.
+        for index in 0..desc.NumRenderTargets.min(8) as usize {
+            let format = super::d3d12_format::vk_format(desc.RTVFormats[index]);
+            if format == vk::Format::UNDEFINED {
+                continue;
+            }
+            builder = builder.color_target(larp_vk::pipeline::BlendTarget::with_blend(
+                format,
+                blend_of(&desc.BlendState.RenderTarget[index]),
+            ));
+        }
+        if desc.DSVFormat.0 != 0 {
+            builder = builder.depth_format(super::d3d12_format::vk_format(desc.DSVFormat));
+        }
+        match builder.build(&vulkan) {
+            Ok(made) => {
+                pipeline = Some(Pipeline::Graphics(made));
+                kind = PipelineKind::Graphics;
+            }
+            Err(error) => {
+                // A pipeline that cannot be built stays a stub so recording
+                // continues (the draw is skipped).
+                let _ = error;
+            }
+        }
+    }
+    Ok(PipelineStateState {
+        device: vulkan,
+        root,
+        pipeline,
+        kind,
+        name: Mutex::new(None),
+    })
+}
+
+impl ID3D12PipelineState {
+    /// The state behind the interface.
+    pub fn pipeline_state(&self) -> &PipelineStateState {
+        match &self.object.kind {
+            super::Kind::PipelineState(state) => state,
+            _ => unreachable!("the interface kind matches the object"),
+        }
+    }
+}
+
+impl super::ID3D12Device {
+    /// Creates a compute pipeline state.
+    pub fn CreateComputePipelineState<T>(
+        &self,
+        pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+    ) -> Result<T>
+    where
+        T: crate::core::FromObject,
+    {
+        // SAFETY: the caller passes a valid description.
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        let state = create_compute(self, desc)?;
+        let pso = ID3D12PipelineState {
+            object: Arc::new(Object {
+                kind: super::Kind::PipelineState(state),
+            }),
+        };
+        T::try_from_object(pso.object_ptr().cast())
+    }
+
+    /// Creates a graphics pipeline state.
+    pub fn CreateGraphicsPipelineState<T>(
+        &self,
+        pdesc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    ) -> Result<T>
+    where
+        T: crate::core::FromObject,
+    {
+        // SAFETY: the caller passes a valid description.
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        let state = create_graphics(self, desc)?;
+        let pso = ID3D12PipelineState {
+            object: Arc::new(Object {
+                kind: super::Kind::PipelineState(state),
+            }),
+        };
+        T::try_from_object(pso.object_ptr().cast())
+    }
+}
+
+impl super::ID3D12Device {
+    /// Creates a pipeline state from a pipeline-state stream
+    /// (`D3D12_PIPELINE_STATE_STREAM_DESC`): the form mesh pipelines and
+    /// the depth bounds test need, which the plain descriptions cannot
+    /// carry.
+    pub fn CreatePipelineState<T>(
+        &self,
+        pdesc: *const crate::Win32::Graphics::Direct3D12::D3D12_PIPELINE_STATE_STREAM_DESC,
+    ) -> Result<T>
+    where
+        T: crate::core::FromObject,
+    {
+        // SAFETY: the caller passes a valid description.
+        let Some(desc) = (unsafe { pdesc.as_ref() }) else {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        };
+        let state = from_stream(self, desc.SizeInBytes, desc.pPipelineStateSubobjectStream)?;
+        let pso = ID3D12PipelineState {
+            object: Arc::new(Object {
+                kind: super::Kind::PipelineState(state),
+            }),
+        };
+        T::try_from_object(pso.object_ptr().cast())
+    }
+}
+
+/// A subobject of a pipeline-state stream, laid out as `larp-gpu` writes it:
+/// the type, then the value at its natural alignment, the whole 8-byte
+/// aligned.
+#[repr(C, align(8))]
+struct Sub<T>(u32, T);
+
+fn align8(size: usize) -> usize {
+    size.next_multiple_of(8)
+}
+
+/// Reads one subobject value of type `$value` from the stream and advances.
+macro_rules! read_sub {
+    ($base:ident, $cursor:ident, $value:ty) => {{
+        // SAFETY: the stream is `SizeInBytes` long and the cursor stays
+        // inside it; the layout matches the producer's `Sub<T>`.
+        let value = unsafe {
+            std::ptr::read_unaligned(
+                $base
+                    .add($cursor + std::mem::offset_of!(Sub<$value>, 1))
+                    .cast::<$value>(),
+            )
+        };
+        $cursor += std::mem::size_of::<Sub<$value>>();
+        value
+    }};
+}
+
+/// A pipeline state from a `D3D12_PIPELINE_STATE_STREAM_DESC` stream, as
+/// `larp-gpu` builds it (mesh pipelines and the depth bounds test use the
+/// stream form because the plain description cannot carry them).
+pub fn from_stream(
+    device: &ID3D12Device,
+    size: usize,
+    stream: *const core::ffi::c_void,
+) -> Result<PipelineStateState> {
+    use crate::Win32::Graphics::Direct3D12::*;
+    let base = stream.cast::<u8>();
+    let mut cursor = 0usize;
+    let mut root: Option<super::ID3D12RootSignature> = None;
+    let mut graphics = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+    let mut compute = D3D12_COMPUTE_PIPELINE_STATE_DESC::default();
+    let mut compute_stage = false;
+    while cursor < size {
+        // SAFETY: at least the 4-byte type word is inside the stream; a
+        // truncated stream ends the walk.
+        if cursor + 4 > size {
+            break;
+        }
+        // SAFETY: bounds checked above.
+        let kind = unsafe { *(base.add(cursor).cast::<u32>()) };
+        let before = cursor;
+        match kind {
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE.0 as u32 => {
+                let raw = read_sub!(base, cursor, *mut core::ffi::c_void);
+                if !raw.is_null() {
+                    // SAFETY: the stream owns a reference on the interface.
+                    root = Some(unsafe { <super::ID3D12RootSignature as crate::core::Interface>::from_raw(raw) });
+                }
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS.0 as u32 => {
+                graphics.VS = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0 as u32 => {
+                graphics.PS = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS.0 as u32 => {
+                graphics.DS = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS.0 as u32 => {
+                graphics.HS = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS.0 as u32 => {
+                graphics.GS = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0 as u32 => {
+                compute.CS = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+                compute_stage = true;
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND.0 as u32 => {
+                graphics.BlendState = read_sub!(base, cursor, D3D12_BLEND_DESC);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK.0 as u32 => {
+                graphics.SampleMask = read_sub!(base, cursor, u32);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER.0 as u32 => {
+                graphics.RasterizerState = read_sub!(base, cursor, D3D12_RASTERIZER_DESC);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL.0 as u32 => {
+                graphics.DepthStencilState = read_sub!(base, cursor, D3D12_DEPTH_STENCIL_DESC);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1.0 as u32 => {
+                let d1 = read_sub!(base, cursor, D3D12_DEPTH_STENCIL_DESC1);
+                // TODO(port): the depth bounds test itself is recorded by
+                // the list; the plain description keeps the rest.
+                graphics.DepthStencilState = D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: d1.DepthEnable,
+                    DepthWriteMask: d1.DepthWriteMask,
+                    DepthFunc: d1.DepthFunc,
+                    StencilEnable: d1.StencilEnable,
+                    StencilReadMask: d1.StencilReadMask,
+                    StencilWriteMask: d1.StencilWriteMask,
+                    FrontFace: d1.FrontFace,
+                    BackFace: d1.BackFace,
+                };
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT.0 as u32 => {
+                graphics.InputLayout = read_sub!(base, cursor, D3D12_INPUT_LAYOUT_DESC);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE.0 as u32 => {
+                graphics.IBStripCutValue =
+                    read_sub!(base, cursor, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY.0 as u32 => {
+                graphics.PrimitiveTopologyType =
+                    read_sub!(base, cursor, D3D12_PRIMITIVE_TOPOLOGY_TYPE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS.0 as u32 => {
+                let formats = read_sub!(base, cursor, D3D12_RT_FORMAT_ARRAY);
+                graphics.RTVFormats = formats.RTFormats;
+                graphics.NumRenderTargets = formats.NumRenderTargets;
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT.0 as u32 => {
+                graphics.DSVFormat =
+                    read_sub!(base, cursor, crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC.0 as u32 => {
+                graphics.SampleDesc =
+                    read_sub!(base, cursor, crate::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK.0 as u32 => {
+                graphics.NodeMask = read_sub!(base, cursor, u32);
+                compute.NodeMask = graphics.NodeMask;
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO.0 as u32 => {
+                // TODO(port): the cached blob would seed `larp-vk`'s pipeline
+                // cache; creation ignores it for now.
+                let _ = read_sub!(base, cursor, D3D12_CACHED_PIPELINE_STATE);
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS.0 as u32 => {
+                graphics.Flags = read_sub!(base, cursor, D3D12_PIPELINE_STATE_FLAGS);
+                compute.Flags = graphics.Flags;
+            }
+            k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS.0 as u32
+                || k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS.0 as u32 =>
+            {
+                let _ = read_sub!(base, cursor, D3D12_SHADER_BYTECODE);
+                // TODO(port): mesh shaders are not built on Vulkan yet.
+            }
+            other => {
+                return Err(Error::from_hresult(E_INVALIDARG));
+            }
+        }
+        if cursor == before {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        cursor = align8(cursor);
+    }
+    if compute_stage {
+        compute.pRootSignature = std::mem::ManuallyDrop::new(root);
+        return create_compute(device, &compute);
+    }
+    graphics.pRootSignature = std::mem::ManuallyDrop::new(root);
+    create_graphics(device, &graphics)
+}
