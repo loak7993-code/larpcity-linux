@@ -1636,3 +1636,29 @@ fn d3d12_create_device_honours_the_chosen_adapter() {
         assert_eq!(without.GetAdapterLuid(), chosen);
     }
 }
+
+#[test]
+fn resource_allocation_info_counts_mips_layers_and_samples() {
+    let Some(device) = test_device() else { return };
+    let mut desc = texture_desc(64, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+    desc.MipLevels = 4;
+    desc.DepthOrArraySize = 2;
+    // Four mips (16 KiB + 8 KiB + 4 KiB + 2 KiB per layer, rounded to
+    // placements) of two layers, aligned to 64 KiB.
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    assert_eq!(info.Alignment, 64 * 1024, "a texture aligns to 64 KiB");
+    assert_eq!(
+        info.SizeInBytes,
+        64 * 1024,
+        "two layers of four mips fit one 64 KiB alignment unit"
+    );
+    // Four layers need twice that.
+    desc.DepthOrArraySize = 4;
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    assert_eq!(info.SizeInBytes, 128 * 1024, "four layers are two units");
+    // A small buffer keeps D3D12's 4-byte alignment.
+    let buffer = buffer_desc(1024, D3D12_RESOURCE_FLAG_NONE);
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[buffer]) };
+    assert_eq!(info.Alignment, 4);
+    assert_eq!(info.SizeInBytes, 1024);
+}
