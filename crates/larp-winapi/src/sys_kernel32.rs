@@ -121,6 +121,47 @@ fn add_file(handle: FileHandle) -> Handle {
     id as Handle
 }
 
+/// The creation, access and write times of a file handle of ours, for the
+/// kernel32 extras' `GetFileTime` (Linux has no birth time on every
+/// filesystem, so creation falls back to the modification time).
+pub(crate) fn file_times(
+    handle: Handle,
+) -> Option<(
+    std::time::SystemTime,
+    std::time::SystemTime,
+    std::time::SystemTime,
+)> {
+    with_file(handle, |entry| {
+        let metadata = entry.file.metadata().ok()?;
+        let modified = metadata.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let created = metadata.created().unwrap_or(modified);
+        let accessed = metadata.accessed().unwrap_or(modified);
+        Some((created, accessed, modified))
+    })
+    .flatten()
+}
+
+/// Sets the access and/or write time of a file handle of ours, for the
+/// kernel32 extras' `SetFileTime`. Creation time has no portable setter on
+/// Linux and is ignored.
+pub(crate) fn set_file_times(
+    handle: Handle,
+    accessed: Option<std::time::SystemTime>,
+    modified: Option<std::time::SystemTime>,
+) -> bool {
+    with_file(handle, |entry| {
+        let mut times = std::fs::FileTimes::new();
+        if let Some(accessed) = accessed {
+            times = times.set_accessed(accessed);
+        }
+        if let Some(modified) = modified {
+            times = times.set_modified(modified);
+        }
+        entry.file.set_times(times).is_ok()
+    })
+    .unwrap_or(false)
+}
+
 /// Runs `action` on the file behind `handle`, if it is one of ours.
 fn with_file<T>(handle: Handle, action: impl FnOnce(&mut FileHandle) -> T) -> Option<T> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {

@@ -51,6 +51,12 @@ fn builtin(name: &str) -> bool {
             | "msvcp140_1.dll"
             | "xaudio2_9.dll"
     ) || [
+        // The core API sets forward to kernel32/kernelbase on Windows; the
+        // native export table answers them here (sync, process, memory,
+        // COM, localization, RTL, system information).
+        "api-ms-win-core-",
+        "api-ms-win-security-",
+        "api-ms-win-eventing-",
         "api-ms-win-core-file-",
         "api-ms-win-core-processenvironment-",
         "api-ms-win-core-xaudio2-",
