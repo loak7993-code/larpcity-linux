@@ -1884,6 +1884,9 @@ mod tests {
         }
     }
 
+    // The menu's picture is painted through GDI, which the Linux host stubs
+    // out (the canvas answers `None`).
+    #[cfg(windows)]
     #[test]
     fn paints() {
         for ask in [false, true] {

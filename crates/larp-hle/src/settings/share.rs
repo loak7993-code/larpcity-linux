@@ -489,8 +489,29 @@ pub(super) fn import_file(s: &mut State, path: &Path) -> String {
 /// slashes and `..` as the OS normalises them, and without the `\\?\` prefix.
 pub(super) fn absolute_clean(path: &Path) -> PathBuf {
     let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    // These are Windows paths (the Shell's): on a Linux host `\\` is not a
+    // separator, so fold it before the OS normalises the rest.
+    #[cfg(not(windows))]
+    let folded;
+    #[cfg(not(windows))]
+    let path = {
+        folded = PathBuf::from(path.to_string_lossy().replace('\\', "/"));
+        folded.as_path()
+    };
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    PathBuf::from(strip_verbatim(&abs.to_string_lossy()))
+    // Windows' `GetFullPathName` collapses `.` and `..`; Linux's
+    // `std::path::absolute` only prefixes the working folder.
+    let mut clean = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    PathBuf::from(strip_verbatim(&clean.to_string_lossy()))
 }
 
 /// `text` without a verbatim prefix: `\\?\C:\x` is `C:\x`, `\\?\UNC\h\s` is `\\h\s`.

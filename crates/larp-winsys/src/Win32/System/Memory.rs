@@ -322,13 +322,17 @@ fn query(at: usize) -> MEMORY_BASIC_INFORMATION {
     {
         let table = lock_regions();
         if let Some((_base, region)) = region_at(&table, at) {
+            // Windows reports the page-run with one state/protection: its
+            // base is the span's start inside the reservation, and its size
+            // the span's, not the whole reservation's (a caller walking the
+            // range must be able to stop at the committed runs).
             let span = span_at(region, at);
             return MEMORY_BASIC_INFORMATION {
-                BaseAddress: region.base as *mut c_void,
+                BaseAddress: (region.base + span.offset) as *mut c_void,
                 AllocationBase: region.base as *mut c_void,
                 AllocationProtect: region.allocation_protect,
                 PartitionId: 0,
-                RegionSize: region.size,
+                RegionSize: span.len,
                 State: span.state,
                 Protect: span.protect,
                 Type: MEM_PRIVATE,

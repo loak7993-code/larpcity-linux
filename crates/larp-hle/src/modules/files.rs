@@ -105,10 +105,29 @@ pub fn mount_at(letter: char, root: &Path) {
     MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
+/// Whether a wide path is already absolute the Windows way (`X:\...` or
+/// `\\server\...`), which `std::path::absolute` would otherwise treat as
+/// relative on a Linux host and prefix with the working directory.
+fn windows_absolute(wide: &[u16]) -> bool {
+    let sep = |c: u16| c == u16::from(b'\\') || c == u16::from(b'/');
+    match wide {
+        [letter, colon, first, ..] => {
+            (*letter as u8).is_ascii_alphabetic() && *colon == u16::from(b':') && sep(*first)
+        }
+        [first, second, ..] => sep(*first) && sep(*second),
+        _ => false,
+    }
+}
+
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own).
 fn root_wide(root: &Path) -> Vec<u16> {
-    let root = std::path::absolute(root).unwrap_or_else(|_| root.to_owned());
+    let given = crate::osfile::wide_no_nul(root.as_os_str());
+    let root = if windows_absolute(&given) {
+        root.to_owned()
+    } else {
+        std::path::absolute(root).unwrap_or_else(|_| root.to_owned())
+    };
     let mut wide: Vec<u16> = crate::osfile::wide_no_nul(root.as_os_str());
     while wide.len() > 3 && wide.last().is_some_and(|c| SEPARATORS.contains(c)) {
         wide.pop();
