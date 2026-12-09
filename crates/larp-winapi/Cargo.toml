@@ -9,6 +9,7 @@ publish.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true }
+windows-sys = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
 larp-vk = { path = "../larp-vk" }

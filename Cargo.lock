@@ -387,6 +387,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-win64"
+version = "0.1.0"
+dependencies = [
+ "larp-pe",
+ "libc",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "larp-winapi"
 version = "0.1.0"
 dependencies = [
@@ -395,6 +405,7 @@ dependencies = [
  "larp-vk",
  "larp-window",
  "windows",
+ "windows-sys",
 ]
 
 [[package]]
