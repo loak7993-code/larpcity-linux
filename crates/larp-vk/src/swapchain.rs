@@ -194,7 +194,7 @@ pub struct Swapchain {
     /// Signalled when an acquired image is ready to draw into.
     acquire: BinarySemaphore,
     /// Signalled when drawing into an image is done, waited by present.
-    present: BinarySemaphore,
+    present: Vec<BinarySemaphore>,
     /// The image index the last acquire returned.
     acquired: Option<u32>,
 }
@@ -208,6 +208,8 @@ pub struct SwapchainOptions {
     pub present_mode: vk::PresentModeKHR,
     /// Prefer this format when the surface has it.
     pub format: Option<vk::Format>,
+    pub color_space: Option<vk::ColorSpaceKHR>,
+    pub image_count: Option<u32>,
     /// Allow transparent presentation.
     pub composite_alpha: vk::CompositeAlphaFlagsKHR,
 }
@@ -219,6 +221,8 @@ impl SwapchainOptions {
             height,
             present_mode: vk::PresentModeKHR::FIFO,
             format: None,
+            color_space: None,
+            image_count: None,
             composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
         }
     }
@@ -259,7 +263,10 @@ impl Swapchain {
         );
         let physical = device.physical();
         let capabilities = surface.capabilities(physical)?;
-        let formats = surface.formats(physical)?;
+        let mut formats = surface.formats(physical)?;
+        if let Some(space) = options.color_space {
+            formats.retain(|candidate| candidate.color_space == space && options.format.is_none_or(|format| candidate.format == format));
+        }
         let format = options
             .format
             .and_then(|wanted| formats.iter().copied().find(|f| f.format == wanted))
@@ -292,7 +299,7 @@ impl Swapchain {
                     .clamp(capabilities.min_image_extent.height, capabilities.max_image_extent.height),
             }
         };
-        let wanted = capabilities.min_image_count + 1;
+        let wanted = options.image_count.unwrap_or(capabilities.min_image_count + 1).max(capabilities.min_image_count);
         let image_count = if capabilities.max_image_count > 0 {
             wanted.min(capabilities.max_image_count)
         } else {
@@ -324,44 +331,34 @@ impl Swapchain {
             .old_swapchain(old);
         // SAFETY: the surface and device are alive and the create info is
         // valid.
+        let acquire = BinarySemaphore::new(device)?;
         let swapchain = unsafe { loader.create_swapchain(&create_info, None) }
             .map_err(|error| anyhow::anyhow!("creating a swapchain: {error}"))?;
-        let images = unsafe { loader.get_swapchain_images(swapchain) }
-            .map_err(|error| anyhow::anyhow!("listing swapchain images: {error}"))?;
-        let views = images
-            .iter()
-            .map(|image| {
-                let info = vk::ImageViewCreateInfo::default()
-                    .image(*image)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(format.format)
-                    .subresource_range(
-                        vk::ImageSubresourceRange::default()
-                            .aspect_mask(vk::ImageAspectFlags::COLOR)
-                            .base_mip_level(0)
-                            .level_count(1)
-                            .base_array_layer(0)
-                            .layer_count(1),
-                    );
-                // SAFETY: the image belongs to the swapchain.
-                unsafe { device.raw().create_image_view(&info, None) }
-                    .map_err(|error| anyhow::anyhow!("creating a swapchain view: {error}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Self {
-            device: device.clone(),
-            surface,
-            loader,
-            swapchain,
-            images,
-            views,
-            format,
-            extent,
-            present_mode,
-            acquire: BinarySemaphore::new(device)?,
-            present: BinarySemaphore::new(device)?,
-            acquired: None,
-        })
+        // From this point the owner cleans up partially constructed views and semaphores.
+        let mut result = Self {
+            device: device.clone(), surface, loader, swapchain,
+            images: Vec::new(), views: Vec::new(), format, extent, present_mode,
+            acquire, present: Vec::new(), acquired: None,
+        };
+        result.images = unsafe { result.loader.get_swapchain_images(swapchain) }?;
+        for &image in &result.images {
+            let info = vk::ImageViewCreateInfo::default().image(image)
+                .view_type(vk::ImageViewType::TYPE_2D).format(format.format)
+                .subresource_range(vk::ImageSubresourceRange::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1));
+            result.views.push(unsafe { device.raw().create_image_view(&info, None) }?);
+            result.present.push(BinarySemaphore::new(device)?);
+        }
+        Ok(result)
+    }
+
+    pub fn supports_format(&self, format: vk::Format, space: vk::ColorSpaceKHR) -> bool {
+        self.surface.formats(self.device.physical()).is_ok_and(|formats|
+            formats.iter().any(|candidate| candidate.format == format && candidate.color_space == space))
+    }
+
+    pub fn supports_present_mode(&self, mode: vk::PresentModeKHR) -> bool {
+        self.surface.present_modes(self.device.physical()).is_ok_and(|modes| modes.contains(&mode))
     }
 
     pub fn handle(&self) -> vk::SwapchainKHR {
@@ -396,7 +393,7 @@ impl Swapchain {
 
     /// The semaphore the draw into the acquired image must signal.
     pub fn present_semaphore(&self) -> vk::Semaphore {
-        self.present.handle()
+        self.present[self.acquired.expect("present semaphore requires an acquired image") as usize].handle()
     }
 
     /// Acquires the next image. Returns `None` when the swapchain is out of
@@ -432,7 +429,7 @@ impl Swapchain {
             .ok_or_else(|| anyhow::anyhow!("present without an acquired image"))?;
         let swapchains = [self.swapchain];
         let indices = [index];
-        let wait = [self.present.handle()];
+        let wait = [self.present[index as usize].handle()];
         let present = vk::PresentInfoKHR::default()
             .wait_semaphores(&wait)
             .swapchains(&swapchains)
@@ -454,17 +451,7 @@ impl Swapchain {
         self.device.wait_idle()?;
         // Retire the old swapchain in the same call: a surface cannot have
         // two live swapchains.
-        let old_views = std::mem::take(&mut self.views);
-        let old = std::mem::replace(&mut self.swapchain, vk::SwapchainKHR::null());
-        let new = Self::create(&self.device, self.surface.clone(), options, old)?;
-        // SAFETY: the device is idle and the old views belong to the old
-        // swapchain.
-        unsafe {
-            for view in old_views {
-                self.device.raw().destroy_image_view(view, None);
-            }
-            self.loader.destroy_swapchain(old, None);
-        }
+        let new = Self::create(&self.device, self.surface.clone(), options, self.swapchain)?;
         *self = new;
         Ok(())
     }
