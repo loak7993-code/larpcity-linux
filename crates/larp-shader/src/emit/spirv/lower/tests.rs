@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
-use crate::native::{HwStage, NativeProgram, StageIo};
+use crate::native::{
+    ComputeIo, HwStage, NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo,
+    UsedResource, Usage,
+};
 use crate::spirv::{MAGIC, Module};
 use crate::{io, ir, structure};
 
@@ -93,6 +96,130 @@ impl Asm {
     /// A SOPP instruction with no target.
     fn sopp(&mut self, op: u16, imm: i16) {
         self.word(0xBF80_0000 | u32::from(op) << 16 | u32::from(imm as u16));
+    }
+
+    /// An SMEM instruction (`s_load_dword*`, `s_store_dword*`).
+    fn smem(&mut self, op: u16, data: u8, base: u8, soffset: u8, offset: i32) {
+        self.word(
+            0x3D << 26
+                | u32::from(op) << 18
+                | u32::from(data & 0x7F) << 6
+                | u32::from(base >> 1),
+        );
+        self.word((offset as u32 & 0x1F_FFFF) | u32::from(soffset) << 25);
+    }
+
+    /// A MUBUF instruction (`op` 0x1c is `buffer_store_dword`, 0x0c
+    /// `buffer_load_dword`, 0x32 `buffer_atomic_add`).
+    fn mubuf(
+        &mut self,
+        op: u16,
+        data: u8,
+        addr: u8,
+        srsrc: u8,
+        offen: bool,
+        idxen: bool,
+        offset: u16,
+        glc: bool,
+    ) {
+        self.word(
+            0x38 << 26
+                | u32::from(op >> 7 & 1) << 25
+                | u32::from(op & 0x7F) << 18
+                | u32::from(offset & 0xFFF)
+                | u32::from(offen) << 12
+                | u32::from(idxen) << 13
+                | u32::from(glc) << 14,
+        );
+        self.word(
+            u32::from(srsrc >> 2 & 0x1F) << 16
+                | u32::from(data) << 8
+                | u32::from(addr),
+        );
+    }
+
+    /// A MTBUF instruction (`op` 0..3 load x-xyzw, 4..7 store x-xyzw).
+    fn mtbuf(&mut self, op: u16, data: u8, srsrc: u8, format: u8) {
+        self.word(
+            0x3A << 26
+                | u32::from(format & 0x7F) << 19
+                | u32::from(op & 7) << 16,
+        );
+        self.word(
+            u32::from(op >> 3 & 1) << 21
+                | u32::from(srsrc >> 2 & 0x1F) << 16
+                | u32::from(data) << 8,
+        );
+    }
+
+    /// A MIMG instruction (`dim` 1 is 2D; the address VGPR count comes from
+    /// the opcode and dimension).
+    #[allow(clippy::too_many_arguments)]
+    fn mimg(
+        &mut self,
+        op: u16,
+        dim: u8,
+        dmask: u8,
+        data: u8,
+        addr: u8,
+        srsrc: u8,
+        sampler: u8,
+        glc: bool,
+    ) {
+        self.word(
+            0x3C << 26
+                | u32::from(op & 0x7F) << 18
+                | u32::from(op >> 7 & 1)
+                | u32::from(dim & 7) << 3
+                | u32::from(dmask & 0xF) << 8
+                | u32::from(glc) << 13,
+        );
+        self.word(
+            u32::from(sampler >> 2 & 0x1F) << 21
+                | u32::from(srsrc >> 2 & 0x1F) << 16
+                | u32::from(data) << 8
+                | u32::from(addr),
+        );
+    }
+
+    /// A GLOBAL (`segment` 2) or SCRATCH (1) or FLAT (0) instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn flat(
+        &mut self,
+        segment: u8,
+        op: u16,
+        dst: u8,
+        addr: u8,
+        data: u8,
+        saddr: u8,
+        offset: i16,
+        glc: bool,
+    ) {
+        self.word(
+            0x37 << 26
+                | u32::from(op & 0x7F) << 18
+                | u32::from(segment & 3) << 14
+                | (offset as u32 & 0xFFF)
+                | u32::from(glc) << 16,
+        );
+        self.word(
+            u32::from(dst) << 24
+                | u32::from(saddr) << 16
+                | u32::from(data) << 8
+                | u32::from(addr),
+        );
+    }
+
+    /// A VINTRP instruction (`op` 0 p1, 1 p2, 2 mov; `src` `p0` is 2).
+    fn vintrp(&mut self, op: u16, dst: u8, src: u8, attr: u8, chan: u8) {
+        self.word(
+            0x32 << 26
+                | u32::from(op) << 16
+                | u32::from(dst) << 18
+                | u32::from(attr & 0x3F) << 10
+                | u32::from(chan & 3) << 8
+                | u32::from(src),
+        );
     }
 
     /// A SOPP branch to a label (relative to the next instruction).
@@ -182,9 +309,17 @@ fn validate_with_spirv_val(module: &Module) {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&path, module.to_bytes()).expect("write the module");
+    // Descriptor indexing (`RuntimeDescriptorArray`) and buffer device
+    // addresses (`PhysicalStorageBufferAddresses`) are Vulkan 1.2.
+    let words = module.assemble();
+    let modern = (5..words.len()).any(|i| {
+        words[i] >> 16 == 2
+            && words[i] & 0xffff == 17
+            && matches!(words[i + 1], 5302 | 5347)
+    });
     let out = std::process::Command::new("spirv-val")
         .arg("--target-env")
-        .arg("vulkan1.1")
+        .arg(if modern { "vulkan1.2" } else { "vulkan1.1" })
         .arg(&path)
         .output();
     if std::env::var_os("LARP_SPIRV_KEEP").is_some() {
@@ -654,4 +789,611 @@ fn an_unsupported_op_names_itself() {
     a.sopp(S_ENDPGM, 0);
     let err = lower_code(a.finish(), HwStage::Cs).expect_err("a barrier is a gap");
     assert!(err.to_string().contains("s_barrier"), "{err}");
+}
+
+/// Lowers a fully described native program through the real front end.
+fn lower_native(native: NativeProgram) -> Result<Module, ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let io = io::raise(&p, &native).expect("io::raise");
+    super::lower(&super::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+    })
+}
+
+fn compute(code: Vec<u8>, layout: Vec<RootParam>, used: Vec<UsedResource>, user_sgprs: u8) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: u32::from(user_sgprs) << 1,
+            threads: [1, 1, 1],
+        }),
+        code,
+    }
+}
+
+fn pixel(code: Vec<u8>, inputs: Vec<PsInput>, input_addr: u32) -> NativeProgram {
+    NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: Vec::new(),
+        used: Vec::new(),
+        io: StageIo::Ps {
+            inputs,
+            input_addr,
+            db_shader_control: 0,
+            patches: Vec::new(),
+        },
+        code,
+    }
+}
+
+fn constant_param(user_data: u8, sgprs: u32, slot: u8) -> RootParam {
+    RootParam {
+        root: RootType::Constants,
+        table_offset_dwords: 0,
+        sgprs,
+        base_register: 0,
+        user_data,
+        slot,
+    }
+}
+
+fn table_param(user_data: u8, slot: u8) -> RootParam {
+    RootParam {
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot,
+    }
+}
+
+fn used(kind: ResourceType, user_data: u8, dwords: u8, stride: u32, slot: u8) -> UsedResource {
+    UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data,
+        slot,
+    }
+}
+
+/// User data (push constants) and a raw storage buffer: `s_load` of a root
+/// constant, `s_store` back into the push block, and the descriptor's bytes
+/// through a raw buffer store and load.
+#[test]
+fn lowers_user_data_and_a_storage_buffer() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0 (the table address's high half)
+    a.sop1(0x003, 1, 128); // s1 = 0 (the root constant address's high half)
+    a.smem(0x002, 8, 4, 125, 0); // s_load_dwordx4 s[8:11], s[4:5]
+    a.smem(0x000, 12, 0, 125, 4); // s_load_dword s12, s[0:1], offset 4
+    a.smem(0x010, 12, 0, 125, 8); // s_store_dword s12, s[0:1], offset 8
+    a.vop1(0x001, 2, 12, None); // v_mov_b32 v2, s12
+    a.vop1(0x001, 4, 2, None); // v_mov_b32 v4, s2 (a root-constant SGPR)
+    a.mubuf(0x01c, 2, 0, 8, false, false, 0, false); // buffer_store_dword v2
+    a.mubuf(0x01c, 4, 0, 8, false, false, 8, false); // buffer_store_dword v4
+    a.mubuf(0x00c, 3, 0, 8, false, false, 0, false); // buffer_load_dword v3
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![constant_param(0, 4, 0), table_param(4, 1)],
+        vec![used(ResourceType::Uav, 4, 4, 0, 1)],
+        5,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    // A push-constant access and a storage-buffer access are both present.
+    let op = |opcode: u32| words.iter().any(|w| w & 0xffff == opcode);
+    assert!(op(59), "OpVariable");
+    assert!(op(61), "OpLoad");
+    assert!(op(62), "OpStore");
+    assert!(op(65), "OpAccessChain");
+}
+
+/// A typed buffer in a 32-bit float format, and the d16 packed form.
+#[test]
+fn lowers_typed_and_d16_buffer_accesses() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0 (the table address's high half)
+    a.smem(0x002, 8, 4, 125, 0); // s_load_dwordx4 s[8:11], s[4:5]
+    for (n, s) in [(1u8, 0u8), (2, 1), (3, 2), (4, 3)] {
+        a.vop1(0x001, n, s.into(), None); // v_n = s_n
+    }
+    a.mtbuf(3, 1, 8, 77); // tbuffer_load_format_xyzw v[1:4], format FLOAT
+    a.mtbuf(7, 1, 8, 77); // tbuffer_store_format_xyzw v[1:4]
+    a.mtbuf(0x0b, 5, 8, 71); // tbuffer_load_format_d16_xyzw v[5:6], Rgba16f
+    a.mtbuf(0x0f, 5, 8, 71); // tbuffer_store_format_d16_xyzw v[5:6]
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![constant_param(0, 4, 0), table_param(4, 1)],
+        vec![used(ResourceType::Srv, 4, 8, 0, 1)],
+        5,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(
+        words.iter().any(|w| w & 0xffff == 98),
+        "OpImageRead for the typed load"
+    );
+    assert!(
+        words.iter().any(|w| w & 0xffff == 99),
+        "OpImageWrite for the typed store"
+    );
+    assert!(
+        words.windows(3).any(|w| w[0] & 0xffff == 22 && w[2] == 16),
+        "the 16-bit conversion type"
+    );
+}
+
+/// A pixel shader sampling a 2D texture with its sampler.
+#[test]
+fn lowers_a_sampled_image() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 1, 128); // s1 = 0 (image table high half)
+    a.sop1(0x003, 3, 128); // s3 = 0 (sampler table high half)
+    a.smem(0x003, 8, 0, 125, 0); // s_load_dwordx8 s[8:15], s[0:1]
+    a.smem(0x002, 16, 2, 125, 0); // s_load_dwordx4 s[16:19], s[2:3]
+    float_const(&mut a, 0, 0.5);
+    float_const(&mut a, 1, 0.5);
+    a.mimg(0x20, 1, 0xF, 1, 0, 8, 16, false); // image_sample v[1:4], v[0:1]
+    a.exp(0, [Some(1), Some(2), Some(3), Some(4)]);
+    a.sopp(S_ENDPGM, 0);
+    let mut native = pixel(a.finish(), Vec::new(), 0);
+    native.layout = vec![table_param(0, 0), table_param(2, 1)];
+    native.used = vec![
+        used(ResourceType::Srv, 0, 8, 0, 0),
+        used(ResourceType::Sampler, 2, 4, 0, 1),
+    ];
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(
+        words.iter().any(|w| w & 0xffff == 87),
+        "OpImageSampleImplicitLod"
+    );
+    assert!(words.iter().any(|w| w & 0xffff == 86), "OpSampledImage");
+}
+
+/// A storage image: `image_load`, `image_store` and `image_get_resinfo`.
+#[test]
+fn lowers_a_storage_image() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 1, 128); // s1 = 0 (image table high half)
+    a.smem(0x003, 8, 0, 125, 0); // s_load_dwordx8 s[8:15], s[0:1]
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    a.mimg(0x00, 1, 0xF, 1, 0, 8, 0, false); // image_load v[1:4]
+    a.mimg(0x08, 1, 0xF, 5, 0, 8, 0, false); // image_store v[5:8]
+    a.mimg(0x0e, 1, 0xF, 9, 0, 8, 0, false); // image_get_resinfo v[9:12]
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![table_param(0, 0)],
+        vec![used(ResourceType::Uav, 0, 8, 0, 0)],
+        1,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(words.iter().any(|w| w & 0xffff == 98), "OpImageRead");
+    assert!(words.iter().any(|w| w & 0xffff == 99), "OpImageWrite");
+    assert!(words.iter().any(|w| w & 0xffff == 104), "OpImageQuerySize");
+    assert!(words.iter().any(|w| w & 0xffff == 50), "ImageQuery capability");
+}
+
+/// An image atomic: the texel pointer and the integer atomic.
+#[test]
+fn lowers_an_image_atomic() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 1, 128); // s1 = 0 (image table high half)
+    a.smem(0x003, 8, 0, 125, 0); // s_load_dwordx8 s[8:15], s[0:1]
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    float_const(&mut a, 2, 1.0);
+    a.mimg(0x11, 1, 1, 2, 0, 8, 0, true); // image_atomic_add v2 (glc)
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![table_param(0, 0)],
+        vec![used(ResourceType::Uav, 0, 8, 0, 0)],
+        1,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(words.iter().any(|w| w & 0xffff == 60), "OpImageTexelPointer");
+    assert!(words.iter().any(|w| w & 0xffff == 234), "OpAtomicIAdd");
+}
+
+/// A raw buffer atomic, with its result.
+#[test]
+fn lowers_a_buffer_atomic() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0 (the table address's high half)
+    a.smem(0x002, 8, 4, 125, 0); // s_load_dwordx4 s[8:11], s[4:5]
+    float_const(&mut a, 1, 1.0);
+    a.mubuf(0x032, 1, 0, 8, false, false, 0, true); // buffer_atomic_add v1
+    a.mubuf(0x01c, 1, 0, 8, false, false, 4, false); // buffer_store_dword v1
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![constant_param(0, 4, 0), table_param(4, 1)],
+        vec![used(ResourceType::Uav, 4, 4, 0, 1)],
+        5,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(words.iter().any(|w| w & 0xffff == 234), "OpAtomicIAdd");
+}
+
+/// Title GPU addresses: `global_load`/`global_store`/`global_atomic` become
+/// physical storage buffer accesses.
+#[test]
+fn lowers_global_memory() {
+    let mut a = Asm::new();
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    float_const(&mut a, 2, 1.0);
+    // saddr = NULL: the two address dwords are v0 and v1.
+    a.flat(2, 0x00c, 2, 0, 2, 125, 0, false); // global_load_dword v2, v[0:1]
+    a.flat(2, 0x01c, 0, 0, 2, 125, 4, false); // global_store_dword v2, v[0:1], 4
+    a.flat(2, 0x018, 0, 0, 2, 125, 1, false); // global_store_byte v2, v[0:1], 1
+    a.flat(2, 0x008, 3, 0, 0, 125, 1, false); // global_load_ubyte v3, v[0:1], 1
+    a.flat(2, 0x032, 2, 0, 2, 125, 8, true); // global_atomic_add v2, v[0:1], 8
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(a.finish(), Vec::new(), Vec::new(), 0);
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(words.iter().any(|w| w & 0xffff == 120), "OpConvertUToPtr");
+    assert!(
+        words
+            .windows(3)
+            .any(|w| w[0] & 0xffff == 14 && w[1] == 5348),
+        "the PhysicalStorageBuffer64 addressing model"
+    );
+}
+
+/// Per-invocation scratch: private memory at the computed byte offset.
+#[test]
+fn lowers_scratch_memory() {
+    let mut a = Asm::new();
+    float_const(&mut a, 0, 64.0);
+    float_const(&mut a, 1, 7.0);
+    a.flat(1, 0x01c, 0, 0, 1, 125, 4, false); // scratch_store_dword v1, v0, 4
+    a.flat(1, 0x00c, 2, 0, 0, 125, 8, false); // scratch_load_dword v2, v0, 8
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(a.finish(), Vec::new(), Vec::new(), 0);
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    // Private storage class (6) on the scratch variable's pointer.
+    let words = module.assemble();
+    assert!(
+        words
+            .windows(3)
+            .any(|w| w[0] & 0xffff == 32 && w[2] == 6),
+        "a Private pointer"
+    );
+}
+
+fn interp_input(row: u8, attr: u8, flat: bool) -> PsInput {
+    PsInput {
+        usage: Usage::Generic,
+        row,
+        mask: 1,
+        attr,
+        flat,
+        fp16: false,
+        pack2: false,
+        row2: 0,
+    }
+}
+
+/// A perspective interpolation: the p1 half is dead (the p2 half fetches the
+/// declared input, which Vulkan interpolates), and the p2 result is the
+/// attribute at Location 3.
+#[test]
+fn lowers_a_perspective_interpolation() {
+    let mut a = Asm::new();
+    a.vintrp(0, 2, 0, 0, 0); // v_interp_p1_f32 v2, v0, attr0
+    a.vintrp(1, 2, 1, 0, 0); // v_interp_p2_f32 v2, v1, attr0
+    a.exp(0, [Some(2), Some(2), Some(2), Some(2)]);
+    a.sopp(S_ENDPGM, 0);
+    let native = pixel(a.finish(), vec![interp_input(3, 0, false)], 1 << 1);
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    // Decoration 30 (Location) with operand 3.
+    assert!(
+        words.windows(4).any(|w| w[0] & 0xffff == 71 && w[2] == 30 && w[3] == 3),
+        "Location 3 on the interpolated input"
+    );
+}
+
+/// A flat interpolation (`v_interp_mov_f32`'s provoking vertex): the input
+/// variable is decorated `Flat` and read directly.
+#[test]
+fn lowers_a_flat_interpolation() {
+    let mut a = Asm::new();
+    a.vintrp(2, 1, 2, 0, 0); // v_interp_mov_f32 v1, p0, attr0
+    a.exp(0, [Some(1), Some(1), Some(1), Some(1)]);
+    a.sopp(S_ENDPGM, 0);
+    let native = pixel(a.finish(), vec![interp_input(2, 0, true)], 0);
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(
+        words.windows(3).any(|w| w[0] & 0xffff == 71 && w[2] == 14),
+        "Flat decoration on the input"
+    );
+}
+
+/// A descriptor read from a table at a computed address becomes an element
+/// of a runtime descriptor array (`NonUniform` on the access chain).
+#[test]
+fn lowers_a_heap_indexed_image() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0 (the table address's high half)
+    a.smem(0x003, 8, 4, 1, 0); // s_load_dwordx8 s[8:15], s[4:5], s1
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    a.mimg(0x00, 1, 0xF, 1, 0, 8, 0, false); // image_load v[1:4]
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![constant_param(0, 4, 0), table_param(4, 1)],
+        vec![used(ResourceType::Uav, 4, 8, 0, 1)],
+        5,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(
+        words.windows(2).any(|w| w[0] & 0xffff == 17 && w[1] == 5302),
+        "RuntimeDescriptorArray"
+    );
+    assert!(
+        words.iter().any(|w| w & 0xffff == 71) && words.iter().any(|w| w & 0xffff == 5300),
+        "a NonUniform decoration"
+    );
+    assert!(words.iter().any(|w| w & 0xffff == 29), "OpTypeRuntimeArray");
+}
+
+/// Narrow raw buffer accesses: a byte and a 16-bit field, read and written
+/// inside a dword.
+#[test]
+fn lowers_narrow_buffer_accesses() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0
+    a.smem(0x002, 8, 4, 125, 0); // s_load_dwordx4 s[8:11], s[4:5]
+    float_const(&mut a, 2, 300.0);
+    a.mubuf(0x018, 2, 0, 8, false, false, 1, false); // buffer_store_byte v2
+    a.mubuf(0x008, 4, 0, 8, false, false, 1, false); // buffer_load_ubyte v4
+    a.mubuf(0x01a, 2, 0, 8, false, false, 2, false); // buffer_store_short v2
+    a.mubuf(0x01a, 2, 0, 8, false, false, 3, false); // a straddling 16-bit store
+    a.mubuf(0x00a, 4, 0, 8, false, false, 2, false); // buffer_load_ushort v4
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![constant_param(0, 4, 0), table_param(4, 1)],
+        vec![used(ResourceType::Uav, 4, 4, 0, 1)],
+        5,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(words.iter().any(|w| w & 0xffff == 240), "OpAtomicAnd");
+    assert!(words.iter().any(|w| w & 0xffff == 241), "OpAtomicOr");
+}
+
+#[test]
+fn generic_flat_addresses_name_their_op() {
+    let mut a = Asm::new();
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    a.flat(0, 0x00c, 2, 0, 2, 125, 0, false); // flat_load_dword v2, v[0:1]
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(a.finish(), Vec::new(), Vec::new(), 0);
+    let err = lower_native(native).expect_err("a generic address is a gap");
+    assert!(err.to_string().contains("flat_load_dword"), "{err}");
+}
+
+/// The image dimensions: 3D, cube and arrayed, plus an explicit mip level.
+#[test]
+fn lowers_3d_cube_and_arrayed_images() {
+    let mut a = Asm::new();
+    for high in [5u8, 7, 9, 11, 13] {
+        a.sop1(0x003, high, 128); // table address high halves
+    }
+    a.smem(0x003, 16, 4, 125, 0); // s_load_dwordx8 s[16:23], s[4:5]
+    a.smem(0x003, 24, 6, 125, 0); // s_load_dwordx8 s[24:31], s[6:7]
+    a.smem(0x003, 32, 8, 125, 0); // s_load_dwordx8 s[32:39], s[8:9]
+    a.smem(0x003, 40, 10, 125, 0); // s_load_dwordx8 s[40:47], s[10:11]
+    a.smem(0x002, 48, 12, 125, 0); // s_load_dwordx4 s[48:51], s[12:13]
+    for v in 0..4u8 {
+        float_const(&mut a, v, 0.5);
+    }
+    a.mimg(0x20, 1, 0xF, 3, 0, 16, 48, false); // 2D: v0, v1
+    a.mimg(0x24, 2, 0xF, 4, 0, 24, 48, false); // 3D with LOD: v0..v3
+    a.mimg(0x20, 3, 0xF, 8, 0, 32, 48, false); // cube: s,t,face in v0..v2
+    a.mimg(0x20, 5, 0xF, 12, 0, 40, 48, false); // 2D array: v0..v2
+    a.exp(0, [Some(3), Some(4), Some(5), Some(6)]);
+    a.sopp(S_ENDPGM, 0);
+    let mut native = pixel(a.finish(), Vec::new(), 0);
+    native.vgprs = 24;
+    native.layout = vec![
+        constant_param(0, 4, 0),
+        table_param(4, 1),
+        table_param(6, 2),
+        table_param(8, 3),
+        table_param(10, 4),
+        table_param(12, 5),
+    ];
+    native.used = vec![
+        used(ResourceType::Srv, 4, 8, 0, 1),
+        used(ResourceType::Srv, 6, 8, 0, 2),
+        used(ResourceType::Srv, 8, 8, 0, 3),
+        used(ResourceType::Srv, 10, 8, 0, 4),
+        used(ResourceType::Sampler, 12, 4, 0, 5),
+    ];
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    let images: Vec<&[u32]> = words
+        .windows(9)
+        .filter(|w| w[0] & 0xffff == 25)
+        .map(|w| &w[..9])
+        .collect();
+    assert!(
+        images.iter().any(|w| w[3] == 2 && w[5] == 0),
+        "a 3D image"
+    );
+    assert!(
+        images.iter().any(|w| w[3] == 3),
+        "a cube image"
+    );
+    assert!(
+        images.iter().any(|w| w[3] == 1 && w[5] == 1),
+        "an arrayed 2D image"
+    );
+    assert!(
+        words.iter().any(|w| w & 0xffff == 88),
+        "OpImageSampleExplicitLod for the mip"
+    );
+}
+
+/// Physical addressing and the fragment stage's Function variables in one
+/// module.
+#[test]
+fn lowers_global_memory_in_a_pixel_shader() {
+    let mut a = Asm::new();
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    a.flat(2, 0x00c, 2, 0, 0, 125, 0, false); // global_load_dword v2, v[0:1]
+    a.exp(0, [Some(2), Some(2), Some(2), Some(2)]);
+    a.sopp(S_ENDPGM, 0);
+    let native = pixel(a.finish(), Vec::new(), 0);
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+}
+
+#[test]
+fn a_descriptor_dword_read_as_data_is_refused() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0
+    a.smem(0x002, 8, 4, 125, 0); // s_load_dwordx4 s[8:11], s[4:5]
+    a.sop2(0x000, 12, 8, 9); // s_add_u32 s12, s8, s9
+    a.mubuf(0x00c, 1, 0, 8, false, false, 0, false); // buffer_load_dword v1
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![table_param(4, 0)],
+        vec![used(ResourceType::Uav, 4, 4, 0, 0)],
+        5,
+    );
+    let err = lower_native(native).expect_err("descriptor bits are not numbers");
+    assert!(
+        err.to_string().contains("descriptor dword read as data"),
+        "{err}"
+    );
+}
+
+/// `s_buffer_load`/`s_buffer_store`: scalar accesses through a descriptor's
+/// buffer binding.
+#[test]
+fn lowers_scalar_buffer_accesses() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 9, 128); // s9 = 0 (the table address's high half)
+    a.smem(0x002, 4, 8, 125, 0); // s_load_dwordx4 s[4:7], s[8:9]
+    a.smem(0x00a, 12, 4, 125, 16); // s_buffer_load_dwordx4 s[12:15], s[4:7], 16
+    a.smem(0x01a, 12, 4, 125, 16); // s_buffer_store_dwordx4 s[12:15], s[4:7], 16
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(a.finish(), vec![table_param(8, 0)], Vec::new(), 9);
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(words.iter().any(|w| w & 0xffff == 65), "OpAccessChain");
+    assert!(words.iter().any(|w| w & 0xffff == 61), "OpLoad");
+    assert!(words.iter().any(|w| w & 0xffff == 62), "OpStore");
+}
+
+/// The shared-buffer typed forms (`buffer_load_format_*`): the format is in
+/// the descriptor, so the module's storage texel buffer has the Unknown
+/// format.
+#[test]
+fn lowers_a_descriptor_format_buffer_access() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 5, 128); // s5 = 0
+    a.smem(0x002, 8, 4, 125, 0); // s_load_dwordx4 s[8:11], s[4:5]
+    float_const(&mut a, 1, 1.0);
+    a.mubuf(0x000, 1, 0, 8, false, false, 0, false); // buffer_load_format_x v1
+    a.mubuf(0x007, 1, 0, 8, false, false, 0, false); // buffer_store_format_xyzw v1
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![table_param(4, 0)],
+        vec![used(ResourceType::Srv, 4, 4, 0, 0)],
+        5,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert!(
+        words.windows(2).any(|w| w[0] & 0xffff == 17 && w[1] == 55),
+        "StorageImageReadWithoutFormat"
+    );
+    assert!(
+        words.iter().any(|w| w & 0xffff == 25),
+        "a storage texel buffer type"
+    );
+}
+
+/// A sampled image's texel fetch (`image_load` on an SRV) and its mip form.
+#[test]
+fn lowers_sampled_image_fetches() {
+    let mut a = Asm::new();
+    a.sop1(0x003, 1, 128); // s1 = 0 (the table address's high half)
+    a.smem(0x003, 8, 0, 125, 0); // s_load_dwordx8 s[8:15], s[0:1]
+    float_const(&mut a, 0, 0.0);
+    float_const(&mut a, 1, 0.0);
+    float_const(&mut a, 2, 0.0);
+    a.mimg(0x00, 1, 0xF, 1, 0, 8, 0, false); // image_load v[1:4], v0/v1
+    a.mimg(0x01, 1, 0xF, 5, 0, 8, 0, false); // image_load_mip v[5:8], v0..v2
+    a.sopp(S_ENDPGM, 0);
+    let native = compute(
+        a.finish(),
+        vec![table_param(0, 0)],
+        vec![used(ResourceType::Srv, 0, 8, 0, 0)],
+        1,
+    );
+    let module = lower_native(native).expect("lower");
+    validate_with_spirv_val(&module);
+    let words = module.assemble();
+    assert_eq!(
+        words.iter().filter(|w| *w & 0xffff == 95).count(),
+        2,
+        "two OpImageFetch instructions"
+    );
+    assert!(
+        words.iter().any(|w| *w & 0xffff == 2),
+        "a LOD image operand on the fetches"
+    );
 }

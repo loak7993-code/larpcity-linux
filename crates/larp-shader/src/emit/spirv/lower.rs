@@ -31,14 +31,115 @@
 //!   synthetic continue block, selections get `OpSelectionMerge`, and every
 //!   join gets `OpPhi` (data joins and lane-mask joins alike).
 //!
+//! # Descriptors
+//!
+//! The module's pipeline layout is fixed, and the host builds it from the
+//! module's decorations:
+//!
+//! * **Set 0, binding 0** is the push-constant block: a `Block` struct with
+//!   one member, `uint user_data[N]` (`ArrayStride` 4, `Offset` 0). `N` is
+//!   the user-data dwords the root signature's layout covers (the largest
+//!   `user_data + sgprs` of [`crate::native::RootParam`], and every dword a
+//!   constant-root `s_load`/`s_store` reads). Vulkan's `PushConstant` storage
+//!   is read-only, so the entry block copies the block to a `Private`
+//!   `uint[N]` window once; every user-data read and write, including the
+//!   hardware SGPRs the layout names (see [`Lower::emit_entry`]), uses that
+//!   window. The copy is `N` loads and stores; a store updates the local
+//!   window only, as the console's user-data registers are registers.
+//! * **Set 1** holds the resources, one binding per entry of
+//!   [`crate::resource::Resources::descriptors`], in that order: binding `i`
+//!   is the descriptor the tracker recorded at `descriptors[i].site`. A
+//!   descriptor read at one place is therefore one binding even when the
+//!   same title view feeds several instructions (each use is its own entry,
+//!   and the host may bind the same range at several bindings).
+//!   - A buffer read raw or with dwords (`buffer_load_dword*`,
+//!     `buffer_store_*`, `s_buffer_load_*`) is a `StorageBuffer` block of
+//!     one `uint[]`; `s_buffer_load` reads it too. A typed buffer
+//!     (`buffer_load_format_*`, `tbuffer_*`) is a storage texel buffer, an
+//!     `OpTypeImage` with `Dim` `Buffer` and `Sampled` 2, its format from
+//!     the instruction's format field where it has one.
+//!   - An image read through a sampler is a sampled image (`Sampled` 1) and
+//!     the sampler of the same site is a separate binding of `OpTypeSampler`;
+//!     a store or atomic goes through a storage image (`Sampled` 2). The
+//!     dimension, arrayedness and MSAA-ness come from the mimg `dim` field,
+//!     so 1D, 2D, 3D, cube, arrayed and MSAA images all map to the same
+//!     Vulkan type the title's view has.
+//!   - A descriptor loaded from a *table at a computed address* (the view
+//!     heap a root parameter points at) becomes a `RuntimeDescriptorArray`
+//!     binding (an unbounded array of the same element type) only when its
+//!     address is dynamic; the index is the descriptor's byte address in
+//!     that heap over 32 (the D3D12 descriptor increment), i.e. the array
+//!     index is the descriptor's ordinal in the range the root parameter
+//!     describes. The index is decorated `NonUniform` so drivers keep the
+//!     array access divergent; `SPV_EXT_descriptor_indexing` is declared.
+//!   - Samplers follow the same rule (`OpTypeSampler`, arrayed when the
+//!     address is dynamic).
+//!
+//! A `s_load_*` at a table or heap address is the code reading a descriptor
+//! as data. When every reader of those dwords builds a descriptor operand
+//! (which the tracker resolves to one of the bindings above) the load emits
+//! nothing and its registers are opaque; a consumer that reads one as a
+//! number is refused. Title memory a compute program reaches through a
+//! descriptor's base address (`MEMORY`) is a gap.
+//!
+//! `global_*` accesses use `PhysicalStorageBuffer` pointers built from the
+//! 64-bit title address with `OpConvertUToPtr`, under the
+//! `PhysicalStorageBufferAddresses` capability and the
+//! `PhysicalStorageBuffer64` addressing model (Vulkan 1.2 buffer device
+//! addresses: the host must map the title's GPU address space there).
+//! `flat_*` generic addresses are refused (the LDS/global split is not
+//! known); `scratch_*` is `Private` storage per invocation, a fixed 4 KiB
+//! window (the console's compiler spills only small values).
+//!
 //! # Gaps (returned as `Err` naming the op, never as a panic)
 //!
-//! * Memory: `buffer_load/store`, `image_*`, `ds_*`, `s_load`/`s_store`,
-//!   `global_*`, `scratch_*`, `flat_*`. Resource tracking and the view model
-//!   are not part of this milestone.
-//! * Interpolation: `v_interp_*` (`v_interp` declarations exist, the fetch
-//!   does not). Barycentric and pixel system inputs beyond `FragCoord` and
-//!   `FrontFacing` are `Missing`.
+//! * Descriptors the tracker cannot place at one binding: `Source::Lanes`,
+//!   `Source::LanePhi`, `Source::Select`/`Phi` of several addresses, and a
+//!   descriptor built from constants or a root descriptor's address. A
+//!   descriptor whose dwords are read as numbers (sizes, formats) is
+//!   refused: the host does not expose the D3D12 descriptor layout, so the
+//!   size fields `getDimensions`-style code reads cannot be rebuilt yet.
+//! * `s_load`/`s_store` at a descriptor's own address (`RESOURCE` memory) or
+//!   at the program's code (`CODE`); a title address a compute program
+//!   computes (`MEMORY`) is only a user-data base when a root-constant SGPR
+//!   names it, otherwise refused.
+//! * A raw or typed *buffer* picked from a heap by a computed address: only
+//!   images and samplers get runtime descriptor arrays (a buffer array needs
+//!   an opaque block array the SPIR-V layout does not describe). `flat_*`
+//!   generic addresses are refused too: whether the address is LDS or global
+//!   is not known, and LDS (`ds_*`) is not lowered.
+//! * `global_*` uses physical storage buffers, but a title GPU address is
+//!   only a host address when the host maps the title's address space (a
+//!   later host milestone); `s_scratch_*` ignores the wave's scratch base
+//!   (Private storage is already per invocation).
+//! * Images: cube-array and gather (`image_gather4*`), comparison sampling
+//!   and gradients (`image_sample_c*`, `image_sample_d*`), programmable
+//!   offsets (`_o`), `image_store_mip`, MSAA sampling, `unorm` texel
+//!   coordinates (`a16` coordinates elsewhere), 64-bit image atomics, and
+//!   formats the SPIR-V image format list does not carry (10-bit packed,
+//!   uscaled and sscaled) are refused. Raw dword stores to typed float views
+//!   are taken as `uint`; integer and float views of one UAV need distinct
+//!   host views. Buffer atomics take the 32-bit forms only (`_x2`,
+//!   `fmin`/`fmax`/`fcmpswap` refused).
+//! * Typed accesses whose format is only in the descriptor (`buffer_*_format_*`)
+//!   and sampled integer textures are typed as 32-bit unsigned/float views
+//!   respectively; a host view of the other component type needs its own
+//!   binding. Non-format `d16` forms (`buffer_load_ubyte_d16`...) are refused,
+//!   as are user-data reads through a *copy* of a root-constant SGPR (only
+//!   the layout's own SGPRs are recognised).
+//! * `d16` data through typed buffer/image paths is packed/unpacked with
+//!   `OpFConvert` (relies on `Float16` for the conversion only; no f16
+//!   arithmetic is used).
+//! * `ds_*` (LDS, cross-lane data exchange), `s_barrier` and other
+//!   workgroup operations.
+//! * Interpolation: `v_interp_p*` fetches the declared attribute variable
+//!   with the mode its first interpolation declared, so plain perspective,
+//!   linear, centroid and sample inputs and the provoking vertex
+//!   (`v_interp_mov_f32` P0) are lowered. Barycentrics the program computes
+//!   itself (`Interp::Weighted`, P10/P20 moves) are refused: Vulkan needs
+//!   per-vertex inputs (`PerVertexKHR`) for them. The barycentric VGPRs
+//!   (`Input::Barycentric`) and packed 16-bit input signatures are not
+//!   declared; only the direct interpolation fetch is lowered.
 //! * Cross-lane operations: `v_readlane`, `v_readfirstlane`, `v_writelane`,
 //!   DPP, `v_mbcnt`, ballots, subgroup operations. Lane masks as *data* are
 //!   refused (`Atom::Opaque` and constant masks included).
@@ -53,8 +154,6 @@
 //!   declared as `vec4` floats.
 //! * Divisions (`v_div_scale/fmas/fixup`), transcendental instructions
 //!   (`v_sin/cos/log/exp`) are not lowered; `v_rcp_f32` is lowered as `1/x`.
-//! * Root parameters (user SGPRs) are not bound: a read of a hardware SGPR no
-//!   input names is `Missing` (the resource/user-data model is a later step).
 //! * Float-to-integer conversions are plain `OpConvertFToS/U` (Vulkan leaves
 //!   out-of-range results undefined; the console saturates).
 //! * The wave size (`SubgroupSize`) is not declared.
@@ -72,18 +171,26 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use super::function::FunctionBuilder;
 use super::module::Decorate;
 use super::{
-    BlockId, BuiltIn, Capability, ExecutionMode, ExecutionModel, Id, LoopControl, Merge, Module,
-    Op, StorageClass, Version,
+    AddressingModel, BlockId, BuiltIn, Capability, Dim, ExecutionMode, ExecutionModel, Id,
+    ImageFormat, ImageOperands, LoopControl, MemoryAccess, MemorySemantics, Merge, Module, Op,
+    Scope, StorageClass, Version,
 };
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
 use crate::io::{Attribute, Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
-use crate::native::{HwStage, NativeProgram, StageIo};
+use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo};
+use crate::resource::{self, Address, Descriptor, Resources, Role, Source, CODE, MEMORY};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
+
+/// A resource instruction's place in the program.
+type Site = (usize, usize);
 
 #[cfg(test)]
 mod tests;
+
+/// The dwords of per-invocation scratch storage (4 KiB).
+const SCRATCH_DWORDS: u32 = 1024;
 
 /// GLSL.std.450 numbers the lowering uses.
 const GLSL_ROUND_EVEN: u32 = 2;
@@ -121,9 +228,27 @@ pub fn lower(parts: &Parts<'_>) -> Result<Module, ShaderError> {
         HwStage::Es => return Err(unsupported_at(0, "the export stage")),
     };
 
+    // `global_*` pointers are title GPU addresses: the module then uses the
+    // physical addressing model so an `OpConvertUToPtr` can make them.
+    let physical = parts.p.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            matches!(i.fields, Fields::Flat { .. }) && i.name().starts_with("global_")
+        })
+    });
     let mut module = Module::new(Version::V1_3);
     module.capability(Capability::Shader);
-    module.memory_model(super::AddressingModel::Logical, super::MemoryModel::GLSL450);
+    if physical {
+        module.capability(Capability::PhysicalStorageBufferAddresses);
+        module.extension("SPV_EXT_physical_storage_buffer");
+    }
+    module.memory_model(
+        if physical {
+            AddressingModel::PhysicalStorageBuffer64
+        } else {
+            AddressingModel::Logical
+        },
+        super::MemoryModel::GLSL450,
+    );
 
     let void = module.void();
     let fn_ty = module.function_type(void, &[]);
@@ -148,6 +273,306 @@ pub fn lower(parts: &Parts<'_>) -> Result<Module, ShaderError> {
 
 fn unsupported_at(offset: usize, what: &'static str) -> ShaderError {
     ShaderError::Unsupported { offset, what }
+}
+
+/// The dword count a `s_load_dword*`/`s_store_dword*` suffix names.
+fn smem_dwords(suffix: &str) -> Option<u32> {
+    Some(match suffix {
+        "" => 1,
+        "x2" => 2,
+        "x4" => 4,
+        "x8" => 8,
+        "x16" => 16,
+        _ => return None,
+    })
+}
+
+/// How many dwords a scalar memory instruction reads or writes, for the
+/// push-constant block's size.
+fn smem_count(inst: &Inst) -> u32 {
+    let name = inst.name();
+    if let Some(rest) = name.strip_prefix("s_load_dword") {
+        return smem_dwords(rest).unwrap_or(1);
+    }
+    if let Some(rest) = name.strip_prefix("s_store_dword") {
+        return smem_dwords(rest).unwrap_or(1);
+    }
+    1
+}
+
+/// The image type an mimg instruction needs. `sampled` is 1 unless the
+/// instruction writes or atomically updates the image; the caller turns an
+/// `image_load` through a UAV descriptor into a storage image as well.
+fn image_shape(inst: &Inst) -> Result<ImageShape, ShaderError> {
+    let Fields::Image { dim, .. } = &inst.fields else {
+        return Err(unsupported_at(inst.machine.offset, "an image instruction"));
+    };
+    let name = inst.name();
+    let storage = name.starts_with("image_store") || name.starts_with("image_atomic");
+    let source = *dim;
+    let (dim, arrayed) = match source {
+        0 => (Dim::D1, false),
+        1 => (Dim::D2, false),
+        2 => (Dim::D3, false),
+        3 => (Dim::Cube, false),
+        4 => (Dim::D1, true),
+        5 => (Dim::D2, true),
+        6 => (Dim::D2, false),
+        7 => (Dim::D2, true),
+        _ => return Err(unsupported_at(inst.machine.offset, "an image dimension")),
+    };
+    let ms = source >= 6;
+    Ok(ImageShape {
+        dim,
+        arrayed,
+        ms,
+        sampled: if storage { 2 } else { 1 },
+        component: if storage { Component::Uint } else { Component::Float },
+        format: ImageFormat::Unknown,
+    })
+}
+
+/// The buffer atomic operations the IR distinguishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicOp {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Smin,
+    Smax,
+    Umin,
+    Umax,
+    Swap,
+    Cmpswap,
+}
+
+fn atomic_op(name: &str) -> Option<AtomicOp> {
+    let rest = name
+        .strip_prefix("buffer_atomic_")
+        .or_else(|| name.strip_prefix("global_atomic_"))?;
+    Some(match rest {
+        "add" => AtomicOp::Add,
+        "sub" => AtomicOp::Sub,
+        "and" => AtomicOp::And,
+        "or" => AtomicOp::Or,
+        "xor" => AtomicOp::Xor,
+        "smin" => AtomicOp::Smin,
+        "smax" => AtomicOp::Smax,
+        "umin" => AtomicOp::Umin,
+        "umax" => AtomicOp::Umax,
+        "swap" => AtomicOp::Swap,
+        "cmpswap" => AtomicOp::Cmpswap,
+        _ => return None,
+    })
+}
+
+/// A narrow raw buffer access: bits, whether a load extends the sign, and
+/// whether the value sits in the high half of the dword.
+fn narrow_width(name: &str) -> Option<(u32, bool, bool)> {
+    Some(match name {
+        "buffer_load_ubyte" | "scratch_load_ubyte" => (8, false, false),
+        "buffer_load_sbyte" | "scratch_load_sbyte" => (8, true, false),
+        "buffer_load_ushort" | "scratch_load_ushort" => (16, false, false),
+        "buffer_load_sshort" | "scratch_load_sshort" => (16, true, false),
+        "buffer_store_byte" | "scratch_store_byte" => (8, false, false),
+        "buffer_store_short" | "scratch_store_short" => (16, false, false),
+        _ => return None,
+    })
+}
+
+/// Whether a scalar operand is the inline zero (`null` or constant 0).
+fn is_zero_scalar(op: &Operand) -> bool {
+    matches!(op, Operand::Scalar { code: crate::gfx10::NULL, .. } | Operand::Const(128))
+}
+
+/// The direction and channel count of a raw/typed buffer opcode.
+fn buffer_shape(name: &str) -> Option<(bool, u32)> {
+    if name.contains("_atomic_") {
+        return Some((false, 1));
+    }
+    let (store, rest) = if let Some(r) = name.strip_prefix("buffer_store_") {
+        (true, r)
+    } else if let Some(r) = name.strip_prefix("tbuffer_store_") {
+        (true, r)
+    } else if let Some(r) = name.strip_prefix("buffer_load_") {
+        (false, r)
+    } else if let Some(r) = name.strip_prefix("tbuffer_load_") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let count = match rest {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx3" => 3,
+        "dwordx4" => 4,
+        "format_x" => 1,
+        "format_xy" => 2,
+        "format_xyz" => 3,
+        "format_xyzw" => 4,
+        "ubyte" | "sbyte" | "ushort" | "sshort" | "byte" | "short" => 1,
+        _ => return None,
+    };
+    Some((store, count))
+}
+
+/// The direction and dword count of a `global_*` access.
+fn global_shape(name: &str) -> Option<(bool, u32)> {
+    let (load, rest) = if let Some(r) = name.strip_prefix("global_load_") {
+        (true, r)
+    } else if let Some(r) = name.strip_prefix("global_store_") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let count = match rest {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx3" => 3,
+        "dwordx4" => 4,
+        "ubyte" | "sbyte" | "ushort" | "sshort" | "byte" | "short" => 1,
+        _ => return None,
+    };
+    Some((load, count))
+}
+
+/// The width and signedness of a narrow `global_*` access.
+fn global_narrow(name: &str) -> Option<(u32, bool)> {
+    Some(match name {
+        "global_load_ubyte" => (8, false),
+        "global_load_sbyte" => (8, true),
+        "global_load_ushort" => (16, false),
+        "global_load_sshort" => (16, true),
+        "global_store_byte" => (8, false),
+        "global_store_short" => (16, false),
+        _ => return None,
+    })
+}
+
+/// The direction and dword count of a `scratch_*` access.
+fn scratch_shape(name: &str) -> Option<(bool, u32)> {
+    let (load, rest) = if let Some(r) = name.strip_prefix("scratch_load_") {
+        (true, r)
+    } else if let Some(r) = name.strip_prefix("scratch_store_") {
+        (false, r)
+    } else {
+        return None;
+    };
+    let count = match rest {
+        "dword" => 1,
+        "dwordx2" => 2,
+        "dwordx3" => 3,
+        "dwordx4" => 4,
+        _ => return None,
+    };
+    Some((load, count))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Numeric {
+    Unorm,
+    Snorm,
+    Uscaled,
+    Sscaled,
+    Uint,
+    Sint,
+    Float,
+}
+
+/// A GFX10 format's SPIR-V image format, component type and channel width.
+/// The numbering is the console's (LLVM's `UfmtGFX10`, as the DXIL emitter's
+/// `buffer_format`): families in bit order, each with its numeric formats.
+fn texel_format(format: u8) -> Option<(ImageFormat, Component, u32)> {
+    use Numeric::*;
+    const NORM: &[Numeric] = &[Unorm, Snorm, Uscaled, Sscaled, Uint, Sint];
+    const ALL: &[Numeric] = &[Unorm, Snorm, Uscaled, Sscaled, Uint, Sint, Float];
+    const WIDE: &[Numeric] = &[Uint, Sint, Float];
+    const FAMILIES: [(&[u32], &[Numeric]); 14] = [
+        (&[8], NORM),
+        (&[16], ALL),
+        (&[8, 8], NORM),
+        (&[32], WIDE),
+        (&[16, 16], ALL),
+        (&[11, 11, 10], ALL),
+        (&[10, 11, 11], ALL),
+        (&[2, 10, 10, 10], NORM),
+        (&[10, 10, 10, 2], NORM),
+        (&[8, 8, 8, 8], NORM),
+        (&[32, 32], WIDE),
+        (&[16, 16, 16, 16], ALL),
+        (&[32, 32, 32], WIDE),
+        (&[32, 32, 32, 32], WIDE),
+    ];
+    let mut n = usize::from(format.checked_sub(1)?);
+    for (widths, numerics) in FAMILIES {
+        if n < numerics.len() {
+            let (fmt, component) = match (widths, numerics[n]) {
+                (&[8], Unorm) => (ImageFormat::R8, Component::Float),
+                (&[8], Snorm) => (ImageFormat::R8Snorm, Component::Float),
+                (&[8], Uint) => (ImageFormat::R8ui, Component::Uint),
+                (&[8], Sint) => (ImageFormat::R8i, Component::Sint),
+                (&[16], Unorm) => (ImageFormat::R16, Component::Float),
+                (&[16], Snorm) => (ImageFormat::R16Snorm, Component::Float),
+                (&[16], Uint) => (ImageFormat::R16ui, Component::Uint),
+                (&[16], Sint) => (ImageFormat::R16i, Component::Sint),
+                (&[16], Float) => (ImageFormat::R16f, Component::Float),
+                (&[8, 8], Unorm) => (ImageFormat::Rg8, Component::Float),
+                (&[8, 8], Snorm) => (ImageFormat::Rg8Snorm, Component::Float),
+                (&[8, 8], Uint) => (ImageFormat::Rg8ui, Component::Uint),
+                (&[8, 8], Sint) => (ImageFormat::Rg8i, Component::Sint),
+                (&[32], Uint) => (ImageFormat::R32ui, Component::Uint),
+                (&[32], Sint) => (ImageFormat::R32i, Component::Sint),
+                (&[32], Float) => (ImageFormat::R32f, Component::Float),
+                (&[16, 16], Unorm) => (ImageFormat::Rg16, Component::Float),
+                (&[16, 16], Snorm) => (ImageFormat::Rg16Snorm, Component::Float),
+                (&[16, 16], Uint) => (ImageFormat::Rg16ui, Component::Uint),
+                (&[16, 16], Sint) => (ImageFormat::Rg16i, Component::Sint),
+                (&[16, 16], Float) => (ImageFormat::Rg16f, Component::Float),
+                (&[8, 8, 8, 8], Unorm) => (ImageFormat::Rgba8, Component::Float),
+                (&[8, 8, 8, 8], Snorm) => (ImageFormat::Rgba8Snorm, Component::Float),
+                (&[8, 8, 8, 8], Uint) => (ImageFormat::Rgba8ui, Component::Uint),
+                (&[8, 8, 8, 8], Sint) => (ImageFormat::Rgba8i, Component::Sint),
+                (&[32, 32], Uint) => (ImageFormat::Rg32ui, Component::Uint),
+                (&[32, 32], Sint) => (ImageFormat::Rg32i, Component::Sint),
+                (&[32, 32], Float) => (ImageFormat::Rg32f, Component::Float),
+                (&[16, 16, 16, 16], Unorm) => (ImageFormat::Rgba16, Component::Float),
+                (&[16, 16, 16, 16], Snorm) => (ImageFormat::Rgba16Snorm, Component::Float),
+                (&[16, 16, 16, 16], Uint) => (ImageFormat::Rgba16ui, Component::Uint),
+                (&[16, 16, 16, 16], Sint) => (ImageFormat::Rgba16i, Component::Sint),
+                (&[16, 16, 16, 16], Float) => (ImageFormat::Rgba16f, Component::Float),
+                (&[32, 32, 32, 32], Uint) => (ImageFormat::Rgba32ui, Component::Uint),
+                (&[32, 32, 32, 32], Sint) => (ImageFormat::Rgba32i, Component::Sint),
+                (&[32, 32, 32, 32], Float) => (ImageFormat::Rgba32f, Component::Float),
+                _ => return None,
+            };
+            return Some((fmt, component, widths[0]));
+        }
+        n -= numerics.len();
+    }
+    None
+}
+
+/// The spatial coordinate count of a dimension (a cube's face included in
+/// the integer path; sampled cube coordinates are built by
+/// [`Lower::cube_direction`]).
+fn image_spatial(shape: ImageShape) -> usize {
+    match shape.dim {
+        Dim::D1 => 1,
+        Dim::D2 => 2,
+        Dim::D3 | Dim::Cube => 3,
+        Dim::Buffer => 1,
+        _ => 1,
+    }
+}
+
+/// The result operand of an image instruction.
+fn data_operand(inst: &Inst) -> Option<Operand> {
+    match &inst.fields {
+        Fields::Image { data, .. } => Some(*data),
+        _ => None,
+    }
 }
 
 /// An IR value's SPIR-V form.
@@ -254,9 +679,92 @@ struct Lower<'a, 'f, 'm> {
     input_vars: HashMap<InputKey, Id>,
     /// (value, its variable), for `input_value`.
     inputs: Vec<(crate::io::Input, Value, Id)>,
+
+    /// Resource tracking: where every descriptor and scalar address comes
+    /// from, made once when the first resource instruction is lowered.
+    res: Option<Result<Resources, (usize, &'static str)>>,
+    /// The descriptor reads (`s_load_*` of a table or heap) whose dwords the
+    /// IR only passes on to a resource instruction.
+    descriptor_loads: HashSet<Site>,
+    /// The binding of each resource instruction's descriptor, by site and
+    /// whether it is the sampler of a sampling instruction.
+    bindings: HashMap<(Site, bool), Binding>,
+    /// The runtime descriptor arrays made so far: by root-parameter layout
+    /// index, sampler or not, and the image category.
+    arrays: HashMap<(usize, bool, ArrayKind), Id>,
+    /// The push-constant block variable and the number of dwords it holds.
+    push: Option<Id>,
+    push_words: u32,
+    /// The per-invocation scratch variable.
+    scratch: Option<Id>,
+    /// Cached types: the storage-buffer block and its pointer, a physical
+    /// pointer to a dword, 64-bit integers and the 16-bit pair.
+    buffer_ty: Option<Id>,
+    buffer_ptr: Option<Id>,
+    physical_ptr: Option<Id>,
+    u64_ty: Option<Id>,
+    f16_ty: Option<Id>,
+    v2h_ty: Option<Id>,
     /// The IR block and instruction being lowered.
     cur_ir: usize,
     cur_inst: usize,
+}
+
+/// How one descriptor is reached: a binding of its own, or an element of a
+/// runtime descriptor array (a heap address the program computes).
+#[derive(Debug, Clone, Copy)]
+struct Binding {
+    var: Id,
+    array: bool,
+    /// For an array: the descriptor's byte offset within its range and the
+    /// dword the loaded descriptor starts at.
+    offset: u32,
+    first: u8,
+    /// The program-computed part of the address, when there is one.
+    dynamic: Option<Value>,
+}
+
+/// How a descriptor is reached.
+#[derive(Debug, Clone, Copy)]
+enum Placement {
+    /// One binding of its own.
+    Direct,
+    /// An element of a runtime descriptor array over a table range.
+    Dynamic {
+        param: usize,
+        offset: u32,
+        first: u8,
+        dynamic: Option<Value>,
+    },
+}
+
+/// The kind of element a runtime descriptor array holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArrayKind {
+    Sampler,
+    Image(ImageShape),
+}
+
+/// The SPIR-V image type one access needs, from the mimg fields and the
+/// descriptor's use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ImageShape {
+    dim: Dim,
+    arrayed: bool,
+    ms: bool,
+    /// `Sampled`: 1 for a sampled image, 2 for a storage image.
+    sampled: u32,
+    /// The component type: float for sampled images and float formats,
+    /// unsigned for storage images and integer formats.
+    component: Component,
+    format: ImageFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Component {
+    Float,
+    Uint,
+    Sint,
 }
 
 /// The identity of an input interface variable.
@@ -373,6 +881,19 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             input_vars: HashMap::new(),
             inputs: Vec::new(),
+            res: None,
+            descriptor_loads: HashSet::new(),
+            bindings: HashMap::new(),
+            arrays: HashMap::new(),
+            push: None,
+            push_words: 0,
+            scratch: None,
+            buffer_ty: None,
+            buffer_ptr: None,
+            physical_ptr: None,
+            u64_ty: None,
+            f16_ty: None,
+            v2h_ty: None,
             cur_ir: 0,
             cur_inst: 0,
         };
@@ -508,13 +1029,18 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let interps = self.x.io.interps.clone();
         let mut decorated: HashSet<Id> = HashSet::new();
         for (_, interp) in interps {
-            let Interp::Interpolated {
-                attribute,
-                barycentric,
-                ..
-            } = interp
-            else {
-                continue;
+            let (attribute, barycentric) = match interp {
+                Interp::Interpolated {
+                    attribute,
+                    barycentric,
+                    ..
+                } => (attribute, Some(barycentric)),
+                // The provoking vertex of a `nointerpolation` input.
+                Interp::Vertex {
+                    attribute,
+                    vertex: 2,
+                } => (attribute, None),
+                _ => continue,
             };
             let key = InputKey::Attribute(attribute.row);
             let var = match self.input_vars.get(&key) {
@@ -531,6 +1057,10 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 // declared there fixes its decorations.
                 continue;
             }
+            let Some(barycentric) = barycentric else {
+                self.f.module().decorate(var, Decorate::Flat);
+                continue;
+            };
             match barycentric {
                 Barycentric::LinearSample => {
                     self.f.module().decorate(var, Decorate::NoPerspective);
@@ -1035,6 +1565,12 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             self.depth_stage = Some(var);
         }
 
+        // The writable user-data window, copied from the push constants
+        // after the entry block's variables are all declared.
+        if !self.x.native.layout.is_empty() && self.ensure_resources().is_ok() {
+            let _ = self.push_var()?;
+        }
+
         // Entry values of the registers.
         let inputs = self.x.p.inputs.clone();
         for (reg, value) in inputs {
@@ -1053,6 +1589,30 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 },
             };
             self.vals.insert(value, val);
+        }
+        // User-data dwords the root signature names are the push-constant
+        // block's dwords: an SGPR the code reads directly is one.
+        if !self.x.native.layout.is_empty() && self.ensure_resources().is_ok() {
+            let params: Vec<(Value, usize, u32)> = match &self.res {
+                Some(Ok(res)) => res.params.clone(),
+                _ => Vec::new(),
+            };
+            for (value, param, dword) in params {
+                if self
+                    .vals
+                    .get(&value)
+                    .is_some_and(|v| !matches!(v, Val::Missing(_)))
+                {
+                    continue;
+                }
+                let Some(rp) = self.x.native.layout.get(param).copied() else {
+                    continue;
+                };
+                let index = self.const_i32(u32::from(rp.user_data) + dword);
+                if let Ok(x) = self.push_dword(index) {
+                    self.vals.insert(value, Val::I32(x));
+                }
+            }
         }
         Ok(())
     }
@@ -1563,6 +2123,2693 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         Ok(self.glsl_set.expect("set"))
     }
 
+    // ---- resources ----
+
+    /// Resource tracking, run once when the first resource instruction is
+    /// lowered. Programs without one never pay for it.
+    fn ensure_resources(&mut self) -> Result<(), ShaderError> {
+        if self.res.is_none() {
+            let tracked = resource::track(
+                self.x.p,
+                &self.x.native.layout,
+                self.x.native.stage,
+                Some(self.x.st),
+            );
+            let mut loads = HashSet::new();
+            let mut words = 0u32;
+            if let Ok(res) = &tracked {
+                for d in &res.descriptors {
+                    for leaf in d.source.leaves() {
+                        if let Source::Loaded { load, .. } | Source::Fetched { load, .. } = leaf {
+                            loads.insert(*load);
+                        }
+                    }
+                }
+                for (value, param, dword) in &res.params {
+                    let _ = value;
+                    if let Some(rp) = self.x.native.layout.get(*param) {
+                        words = words.max(u32::from(rp.user_data) + dword + 1);
+                    }
+                }
+                for (site, address) in &res.scalar {
+                    let Some(rp) = self.x.native.layout.get(address.param) else {
+                        continue;
+                    };
+                    if rp.root != RootType::Constants || address.offset % 4 != 0 {
+                        continue;
+                    }
+                    let count = smem_count(&self.x.p.blocks[site.0].insts[site.1]);
+                    let base = u32::from(rp.user_data) + address.offset / 4;
+                    words = words.max(base + count);
+                }
+                // A constant-root base the tracker took for no address (the
+                // root-constant SGPR pair) counts every dword the access
+                // moves too, including `s_load_dwordx16`.
+                for block in &self.x.p.blocks {
+                    for inst in &block.insts {
+                        let Fields::Smem { base, offset, .. } = &inst.fields else {
+                            continue;
+                        };
+                        let Operand::Scalar { code, .. } = *base else {
+                            continue;
+                        };
+                        let Some(value) = inst.read(Reg::S(code)) else {
+                            continue;
+                        };
+                        let Some((_, param, dword)) =
+                            res.params.iter().find(|(v, _, _)| *v == value)
+                        else {
+                            continue;
+                        };
+                        let Some(rp) = self.x.native.layout.get(*param) else {
+                            continue;
+                        };
+                        if rp.root != RootType::Constants || offset.rem_euclid(4) != 0 {
+                            continue;
+                        }
+                        let base = u32::from(rp.user_data) + dword + (*offset as u32) / 4;
+                        words = words.max(base + smem_count(inst));
+                    }
+                }
+            }
+            for rp in &self.x.native.layout {
+                words = words.max(u32::from(rp.user_data) + rp.sgprs);
+            }
+            self.push_words = words;
+            self.descriptor_loads = loads;
+            self.res = Some(match tracked {
+                Ok(res) => Ok(res),
+                Err(ShaderError::Unsupported { offset, what }) => Err((offset, what)),
+                Err(_) => Err((0, "resource tracking")),
+            });
+        }
+        match &self.res {
+            Some(Ok(_)) => Ok(()),
+            Some(Err((offset, what))) => Err(unsupported_at(*offset, what)),
+            None => unreachable!(),
+        }
+    }
+
+    /// The tracked descriptor of `role` at `site`, with its binding number
+    /// (its index in [`Resources::descriptors`]).
+    fn descriptor_at(
+        &mut self,
+        site: Site,
+        role: Role,
+        what: &'static str,
+    ) -> Result<(usize, Descriptor), ShaderError> {
+        self.ensure_resources()?;
+        let (index, d) = {
+            let res = match &self.res {
+                Some(Ok(res)) => res,
+                _ => unreachable!(),
+            };
+            match res
+                .descriptors
+                .iter()
+                .enumerate()
+                .find(|(_, d)| d.site == site && d.role == role)
+            {
+                Some((i, d)) => (i, d.clone()),
+                None => return Err(unsupported_at(0, what)),
+            }
+        };
+        Ok((index, d))
+    }
+
+    fn scalar_address(&mut self, site: Site) -> Result<Address, ShaderError> {
+        self.ensure_resources()?;
+        let res = match &self.res {
+            Some(Ok(res)) => res,
+            _ => unreachable!(),
+        };
+        res.scalar
+            .iter()
+            .find(|(s, _)| *s == site)
+            .map(|(_, a)| *a)
+            .ok_or_else(|| unsupported_at(0, "a scalar memory address the tracker did not record"))
+    }
+
+    /// How a descriptor is reached: at one binding, or through a runtime
+    /// array at the address the code computes.
+    fn placement(&mut self, d: &Descriptor) -> Result<Placement, ShaderError> {
+        let from_address = |l: &mut Self, address: Address, first: u8| {
+            if address.param == CODE || address.param == MEMORY {
+                return Err(unsupported_at(0, "a descriptor in the program's code or title memory"));
+            }
+            let Some(rp) = l.x.native.layout.get(address.param) else {
+                return Err(unsupported_at(0, "a descriptor outside the root signature"));
+            };
+            match address.dynamic {
+                None => Ok(Placement::Direct),
+                Some(dynamic) if rp.root == RootType::Table => Ok(Placement::Dynamic {
+                    param: address.param,
+                    offset: address.offset,
+                    first,
+                    dynamic: Some(dynamic),
+                }),
+                Some(_) => Err(unsupported_at(
+                    0,
+                    "a descriptor address computed from a root descriptor",
+                )),
+            }
+        };
+        match &d.source {
+            Source::Loaded { load, first } => {
+                let address = self.scalar_address(*load)?;
+                let Some(rp) = self.x.native.layout.get(address.param) else {
+                    return Err(unsupported_at(0, "a descriptor outside the root signature"));
+                };
+                if address.dynamic.is_none() && rp.root != RootType::Table && rp.root != RootType::ResourceHeap {
+                    // A root descriptor built in the code is bound directly.
+                    return Ok(Placement::Direct);
+                }
+                from_address(self, address, *first)
+            }
+            Source::Built { address, .. } => {
+                if address.dynamic.is_none() {
+                    Ok(Placement::Direct)
+                } else {
+                    from_address(self, *address, 0)
+                }
+            }
+            Source::Constant(_) => Err(unsupported_at(
+                0,
+                "a descriptor built from constants (it names no host view)",
+            )),
+            _ => Err(unsupported_at(
+                0,
+                "a descriptor that differs between lanes or paths",
+            )),
+        }
+    }
+
+    /// The binding number of a direct descriptor: its index in the tracker's
+    /// descriptor list, which keeps every binding stable across the module.
+    fn direct_binding(&mut self, site: Site, role: Role, what: &'static str) -> Result<(usize, Descriptor, Placement), ShaderError> {
+        let (index, d) = self.descriptor_at(site, role, what)?;
+        let placement = self.placement(&d)?;
+        Ok((index, d, placement))
+    }
+
+    fn make_binding(&mut self, set: u32, binding: u32, ty: Id) -> Id {
+        let ptr = self.f.module().pointer(StorageClass::UniformConstant, ty);
+        let var = self.f.module().variable(ptr, StorageClass::UniformConstant, None);
+        self.f.module().descriptor(var, set, binding);
+        var
+    }
+
+    /// A storage-buffer binding: `StorageBuffer` storage, a `Block` struct.
+    fn make_storage_binding(&mut self, binding: u32, block: Id) -> Id {
+        let ptr = self.f.module().pointer(StorageClass::StorageBuffer, block);
+        let var = self.f.module().variable(ptr, StorageClass::StorageBuffer, None);
+        self.f.module().descriptor(var, 1, binding);
+        var
+    }
+
+    /// The index expression of a dynamic descriptor array: the descriptor's
+    /// byte address in the heap over the 32-byte D3D12 increment.
+    fn binding_index(
+        &mut self,
+        offset: u32,
+        first: u8,
+        dynamic: Option<Value>,
+    ) -> Result<Id, ShaderError> {
+        let base = offset.wrapping_add(u32::from(first) * 4);
+        let mut byte = self.const_i32(base);
+        if let Some(v) = dynamic {
+            let x = self.get_i32(v)?;
+            byte = self.f.iadd(self.i32_ty, byte, x);
+        }
+        let step = self.f.constant_u32(32);
+        let u = self.f.bitcast(self.u32_ty, byte);
+        let d = self.f.udiv(self.u32_ty, u, step);
+        Ok(self.f.bitcast(self.i32_ty, d))
+    }
+
+    /// The image type of `shape`, declaring the capabilities it needs.
+    fn image_type(&mut self, shape: ImageShape) -> Id {
+        let component = match shape.component {
+            Component::Float => self.f32_ty,
+            Component::Uint => self.u32_ty,
+            Component::Sint => self.i32_ty,
+        };
+        let m = self.f.module();
+        match shape.dim {
+            Dim::D1 if shape.sampled == 1 => m.capability(Capability::Sampled1D),
+            Dim::D1 => m.capability(Capability::Image1D),
+            Dim::Buffer if shape.sampled == 1 => m.capability(Capability::SampledBuffer),
+            Dim::Buffer => {
+                m.capability(Capability::SampledBuffer);
+                m.capability(Capability::ImageBuffer);
+            }
+            _ => {}
+        }
+        if shape.sampled == 2 && shape.format == ImageFormat::Unknown {
+            m.capability(Capability::StorageImageReadWithoutFormat);
+            m.capability(Capability::StorageImageWriteWithoutFormat);
+        }
+        if shape.sampled == 2
+            && !matches!(
+                shape.format,
+                ImageFormat::Unknown | ImageFormat::R32f | ImageFormat::R32i | ImageFormat::R32ui
+            )
+        {
+            m.capability(Capability::StorageImageExtendedFormats);
+        }
+        m.image(
+            component,
+            shape.dim,
+            0,
+            shape.arrayed,
+            shape.ms,
+            shape.sampled,
+            shape.format,
+        )
+    }
+
+    /// The image binding of the resource descriptor at `site`, declaring the
+    /// variable (or its runtime array) the first time the site is lowered.
+    fn image_binding(&mut self, inst: &Inst, site: Site) -> Result<(Binding, ImageShape), ShaderError> {
+        let mut shape = image_shape(inst)?;
+        if let Some(&b) = self.bindings.get(&(site, false)) {
+            return Ok((b, shape));
+        }
+        let (index, d, placement) = self.direct_binding(site, Role::Resource, "an untracked image")?;
+        let name = inst.name();
+        if (name.starts_with("image_load") || name == "image_get_resinfo")
+            && self
+                .used_resource(&d.source)
+                .is_some_and(|u| u.kind == ResourceType::Uav)
+        {
+            shape.sampled = 2;
+            shape.component = Component::Uint;
+        }
+        if name.starts_with("image_atomic") {
+            // Vulkan only allows texel pointers into R32f/R32i/R32ui images.
+            shape.sampled = 2;
+            shape.component = Component::Uint;
+            shape.format = ImageFormat::R32ui;
+        }
+        let b = match placement {
+            Placement::Direct => {
+                let ty = self.image_type(shape);
+                let var = self.make_binding(1, index as u32, ty);
+                Binding { var, array: false, offset: 0, first: 0, dynamic: None }
+            }
+            Placement::Dynamic { param, offset, first, dynamic } => {
+                let ty = self.image_type(shape);
+                let kind = ArrayKind::Image(shape);
+                let key = (param, false, kind);
+                let var = match self.arrays.get(&key) {
+                    Some(&v) => v,
+                    None => {
+                        let m = self.f.module();
+                        m.capability(Capability::RuntimeDescriptorArray);
+                        m.capability(Capability::ShaderNonUniform);
+                        m.extension("SPV_EXT_descriptor_indexing");
+                        let rt = m.runtime_array(ty);
+                        let ptr = m.pointer(StorageClass::UniformConstant, rt);
+                        let var = m.variable(ptr, StorageClass::UniformConstant, None);
+                        m.descriptor(var, 1, index as u32);
+                        self.arrays.insert(key, var);
+                        var
+                    }
+                };
+                Binding { var, array: true, offset, first, dynamic }
+            }
+        };
+        self.bindings.insert((site, false), b);
+        Ok((b, shape))
+    }
+
+    /// The sampler binding of the sampler descriptor at `site`.
+    fn sampler_binding(&mut self, site: Site) -> Result<Binding, ShaderError> {
+        if let Some(&b) = self.bindings.get(&(site, true)) {
+            return Ok(b);
+        }
+        let (index, _d, placement) = self.direct_binding(site, Role::Sampler, "an untracked sampler")?;
+        let b = match placement {
+            Placement::Direct => {
+                let ty = self.f.module().sampler();
+                let var = self.make_binding(1, index as u32, ty);
+                Binding { var, array: false, offset: 0, first: 0, dynamic: None }
+            }
+            Placement::Dynamic { param, offset, first, dynamic } => {
+                let key = (param, true, ArrayKind::Sampler);
+                let var = match self.arrays.get(&key) {
+                    Some(&v) => v,
+                    None => {
+                        let m = self.f.module();
+                        m.capability(Capability::RuntimeDescriptorArray);
+                        m.capability(Capability::ShaderNonUniform);
+                        m.extension("SPV_EXT_descriptor_indexing");
+                        let smp = m.sampler();
+                        let rt = m.runtime_array(smp);
+                        let ptr = m.pointer(StorageClass::UniformConstant, rt);
+                        let var = m.variable(ptr, StorageClass::UniformConstant, None);
+                        m.descriptor(var, 1, index as u32);
+                        self.arrays.insert(key, var);
+                        var
+                    }
+                };
+                Binding { var, array: true, offset, first, dynamic }
+            }
+        };
+        self.bindings.insert((site, true), b);
+        Ok(b)
+    }
+
+    /// The handle a binding names at this point in the program.
+    fn binding_value(&mut self, b: Binding, ty: Id) -> Result<Id, ShaderError> {
+        if !b.array {
+            return Ok(self.f.load(ty, b.var));
+        }
+        let index = self.binding_index(b.offset, b.first, b.dynamic)?;
+        let ptr = self.f.module().pointer(StorageClass::UniformConstant, ty);
+        let p = self.f.access_chain(ptr, b.var, &[index]);
+        self.f.module().decorate(p, Decorate::NonUniform);
+        Ok(self.f.load(ty, p))
+    }
+
+    /// The writable user-data window, declared on first use: the
+    /// push-constant block (`set 0, binding 0`) is copied to a `Private`
+    /// array on entry, because Vulkan's `PushConstant` storage is read-only
+    /// while the console's `s_store` writes user data.
+    fn push_var(&mut self) -> Result<Id, ShaderError> {
+        if let Some(v) = self.push {
+            return Ok(v);
+        }
+        self.ensure_resources()?;
+        let n = self.push_words.max(1);
+        let uint = self.u32_ty;
+        let m = self.f.module();
+        let arr = m.array_of(uint, n);
+        m.decorate(arr, Decorate::ArrayStride(4));
+        let block = m.struct_type(&[arr]);
+        m.decorate(block, Decorate::Block);
+        m.member_decorate(block, 0, Decorate::Offset(0));
+        let ptr = m.pointer(StorageClass::PushConstant, block);
+        let push = m.variable(ptr, StorageClass::PushConstant, None);
+        m.name(push, "user_data");
+        let local = m.array_of(uint, n);
+        let lptr = m.pointer(StorageClass::Private, local);
+        let var = m.variable(lptr, StorageClass::Private, None);
+        m.name(var, "user_data_copy");
+        let pc_ptr = self.f.module().pointer(StorageClass::PushConstant, uint);
+        let lc_ptr = self.f.module().pointer(StorageClass::Private, uint);
+        let zero = self.const_i32(0);
+        for k in 0..n {
+            let index = self.const_i32(k);
+            let p = self.f.access_chain(pc_ptr, push, &[zero, index]);
+            let x = self
+                .f
+                .load_with(self.u32_ty, p, MemoryAccess::ALIGNED, &[4]);
+            let q = self.f.access_chain(lc_ptr, var, &[index]);
+            self.f.store_with(q, x, MemoryAccess::ALIGNED, &[4]);
+        }
+        self.push = Some(var);
+        Ok(var)
+    }
+
+    /// The dword at `index` of the user-data window.
+    fn push_dword(&mut self, index: Id) -> Result<Id, ShaderError> {
+        let var = self.push_var()?;
+        let ptr = self.f.module().pointer(StorageClass::Private, self.u32_ty);
+        let p = self.f.access_chain(ptr, var, &[index]);
+        let x = self
+            .f
+            .load_with(self.u32_ty, p, MemoryAccess::ALIGNED, &[4]);
+        Ok(self.f.bitcast(self.i32_ty, x))
+    }
+
+    fn push_store(&mut self, index: Id, value: Id) -> Result<(), ShaderError> {
+        let var = self.push_var()?;
+        let ptr = self.f.module().pointer(StorageClass::Private, self.u32_ty);
+        let p = self.f.access_chain(ptr, var, &[index]);
+        let value = self.f.bitcast(self.u32_ty, value);
+        self.f.store_with(p, value, MemoryAccess::ALIGNED, &[4]);
+        Ok(())
+    }
+
+    /// The storage-buffer block type and its pointer (one `uint[]`).
+    fn buffer_types(&mut self) -> (Id, Id) {
+        if let (Some(ty), Some(ptr)) = (self.buffer_ty, self.buffer_ptr) {
+            return (ty, ptr);
+        }
+        let uint = self.u32_ty;
+        let m = self.f.module();
+        let rt = m.runtime_array(uint);
+        m.decorate(rt, Decorate::ArrayStride(4));
+        let block = m.struct_type(&[rt]);
+        m.decorate(block, Decorate::Block);
+        m.member_decorate(block, 0, Decorate::Offset(0));
+        let ptr = m.pointer(StorageClass::StorageBuffer, block);
+        self.buffer_ty = Some(block);
+        self.buffer_ptr = Some(ptr);
+        (block, ptr)
+    }
+
+    /// A pointer to dword `index` of the storage buffer `b`.
+    fn buffer_dword_ptr(&mut self, b: Binding, index: Id) -> Id {
+        self.buffer_types();
+        let zero = self.const_i32(0);
+        let uint = self.u32_ty;
+        let p = self.f.module().pointer(StorageClass::StorageBuffer, uint);
+        self.f.access_chain(p, b.var, &[zero, index])
+    }
+
+    /// The dword index of a byte offset (an unsigned divide by four).
+    fn byte_index(&mut self, byte: Id) -> Id {
+        let four = self.f.constant_u32(4);
+        let u = self.f.bitcast(self.u32_ty, byte);
+        let d = self.f.udiv(self.u32_ty, u, four);
+        self.f.bitcast(self.i32_ty, d)
+    }
+
+    /// The `<id> Scope` operand of an atomic (a constant, not a literal).
+    fn scope_id(&mut self) -> Id {
+        self.f.constant_u32(Scope::Device as u32)
+    }
+
+    /// The `<id> MemorySemantics` operand of an atomic.
+    fn semantics_id(&mut self, image: bool) -> Id {
+        let mut sem = MemorySemantics::NONE;
+        if image {
+            sem = MemorySemantics::ACQUIRE_RELEASE.union(MemorySemantics::IMAGE_MEMORY);
+        }
+        self.f.constant_u32(sem.bits())
+    }
+
+    fn load_dword(&mut self, ptr: Id) -> Id {
+        let x = self
+            .f
+            .load_with(self.u32_ty, ptr, MemoryAccess::ALIGNED, &[4]);
+        self.f.bitcast(self.i32_ty, x)
+    }
+
+    fn store_dword(&mut self, ptr: Id, value: Id) {
+        let value = self.f.bitcast(self.u32_ty, value);
+        self.f.store_with(ptr, value, MemoryAccess::ALIGNED, &[4]);
+    }
+
+    /// Runs `body` with the memory effect only where `guard` is true: the
+    /// branch is a real (possibly divergent) selection, because a store,
+    /// atomic or out-of-range load must not run for a lane outside EXEC.
+    /// Returns the values `body` defines, phi-merged with undef on the
+    /// guard's false edge (a caller that keeps the old register selects
+    /// them again, as every VGPR write under a guard does).
+    fn guarded(
+        &mut self,
+        guard: Option<Id>,
+        body: impl FnOnce(&mut Self) -> Result<Vec<(Id, Id)>, ShaderError>,
+    ) -> Result<Vec<Id>, ShaderError> {
+        let Some(g) = guard else {
+            return Ok(body(self)?.into_iter().map(|(_, v)| v).collect());
+        };
+        if g == self.const_bool(true) {
+            return Ok(body(self)?.into_iter().map(|(_, v)| v).collect());
+        }
+        if g == self.const_bool(false) {
+            return Ok(Vec::new());
+        }
+        let start = self.f.current();
+        let then = self.f.new_block();
+        let join = self.f.new_block();
+        self.f.selection_merge(join);
+        self.f.branch_if(g, then, join);
+        self.f.select_block(then);
+        let values = body(self)?;
+        // A nested guard's last block (not `then`) is what reaches the
+        // join, so name the block the phi's second pair comes from.
+        let from = self.f.current();
+        self.f.branch(join);
+        self.f.select_block(join);
+        let mut out = Vec::new();
+        for (ty, value) in values {
+            // A constant null is in the types section, not this block: a
+            // phi must be the first instruction of the join.
+            let none = self.f.module().constant_null(ty);
+            let phi = self.f.phi(ty, &[(start, none), (from, value)]);
+            out.push(phi);
+        }
+        Ok(out)
+    }
+
+    // ---- scalar memory ----
+
+    /// The push-constant dword a scalar access through a root-constant SGPR
+    /// pair names: `(first dword, computed dword offset)`. `None` when the
+    /// base is not a root constant the layout or the tracker recorded.
+    fn user_data_index(&mut self, inst: &Inst) -> Option<(u32, Option<Id>)> {
+        let Fields::Smem { base, offset, soffset, .. } = &inst.fields else {
+            return None;
+        };
+        let Operand::Scalar { code, .. } = *base else {
+            return None;
+        };
+        let value = inst.read(Reg::S(code))?;
+        let params = match &self.res {
+            Some(Ok(res)) => res.params.clone(),
+            _ => return None,
+        };
+        let (_, param, dword) = params.iter().copied().find(|(v, _, _)| *v == value)?;
+        let rp = *self.x.native.layout.get(param)?;
+        if rp.root != RootType::Constants || offset.rem_euclid(4) != 0 {
+            return None;
+        }
+        let base = u32::from(rp.user_data) + dword + (*offset as u32) / 4;
+        let dynamic = if is_zero_scalar(soffset) {
+            None
+        } else {
+            let x = self.value_of(inst, *soffset).ok()?;
+            let four = self.const_i32(4);
+            Some(self.f.udiv(self.i32_ty, x, four))
+        };
+        Some((base, dynamic))
+    }
+
+    /// A scalar memory instruction: user data through the push-constant
+    /// block, a constant buffer through its storage-buffer binding, or a
+    /// descriptor read the resource instructions consume as a handle.
+    fn smem(&mut self, inst: &Inst, site: Site) -> Result<(), ShaderError> {
+        let name = inst.name();
+        let at = inst.machine.offset;
+        let Fields::Smem { data, offset, soffset, .. } = &inst.fields else {
+            unreachable!()
+        };
+        if self.descriptor_loads.contains(&site) {
+            // The dwords of a descriptor the code loads and passes to a
+            // resource instruction: the binding comes from the tracker, not
+            // from the descriptor's bytes. Reading one as a number is a gap.
+            for (_, v) in &inst.writes {
+                self.vals
+                    .insert(*v, Val::Missing("a descriptor dword read as data"));
+            }
+            return Ok(());
+        }
+        if let Some(rest) = name.strip_prefix("s_buffer_load_dword") {
+            let count = smem_dwords(rest).ok_or_else(|| unsupported_at(at, name))?;
+            return self.s_buffer_load(inst, site, count, *offset, soffset);
+        }
+        if let Some(rest) = name.strip_prefix("s_buffer_store_dword") {
+            let count = smem_dwords(rest).ok_or_else(|| unsupported_at(at, name))?;
+            return self.s_buffer_store(inst, site, count, *offset, soffset);
+        }
+        if name.starts_with("s_scratch_") {
+            return self.s_scratch(inst, name);
+        }
+        let count = if name == "s_store_dword" || name == "s_load_dword" {
+            1
+        } else {
+            let stem = if let Some(rest) = name.strip_prefix("s_load_dword") {
+                rest
+            } else if let Some(rest) = name.strip_prefix("s_store_dword") {
+                rest
+            } else {
+                return Err(unsupported_at(at, name));
+            };
+            smem_dwords(stem).ok_or_else(|| unsupported_at(at, name))?
+        };
+        let store = name.starts_with("s_store");
+        let Some(Operand::Scalar { code, .. }) = *data else {
+            return Err(unsupported_at(at, "a scalar memory result"));
+        };
+        let address = self.scalar_address(site)?;
+        // The tracker takes a root-constant base for no address (its value is
+        // the user data itself, not a pointer): read the dword the base
+        // register names as a push-constant dword.
+        let (base, delta) = if address.param == MEMORY || address.param == CODE {
+            let Some((base, dynamic)) = self.user_data_index(inst) else {
+                return Err(unsupported_at(at, name));
+            };
+            (base, dynamic)
+        } else {
+            let Some(rp) = self.x.native.layout.get(address.param).copied() else {
+                return Err(unsupported_at(at, "a scalar address outside the root signature"));
+            };
+            if rp.root != RootType::Constants {
+                return Err(unsupported_at(
+                    at,
+                    "scalar memory at a root descriptor or table address",
+                ));
+            }
+            if address.offset % 4 != 0 {
+                return Err(unsupported_at(at, "an unaligned scalar memory access"));
+            }
+            let delta = match address.dynamic {
+                Some(v) => {
+                    let x = self.get_i32(v)?;
+                    let four = self.const_i32(4);
+                    Some(self.f.udiv(self.i32_ty, x, four))
+                }
+                None => None,
+            };
+            (u32::from(rp.user_data) + address.offset / 4, delta)
+        };
+        let index = |l: &mut Self, k: u32| -> Id {
+            let mut x = l.const_i32(base + k);
+            if let Some(d) = delta {
+                x = l.f.iadd(l.i32_ty, x, d);
+            }
+            x
+        };
+        for k in 0..count {
+            if store {
+                let v = inst
+                    .read(Reg::S(code + k as u8))
+                    .ok_or_else(|| unsupported_at(at, "a scalar store value"))?;
+                let x = self.get_i32(v)?;
+                let i = index(self, k);
+                self.push_store(i, x)?;
+            } else {
+                let i = index(self, k);
+                let x = self.push_dword(i)?;
+                if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                    self.vals.insert(v, Val::I32(x));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn s_buffer_load(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        count: u32,
+        offset: i32,
+        soffset: &Operand,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let Fields::Smem { data, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Scalar { code, .. }) = *data else {
+            return Err(unsupported_at(at, "a scalar buffer load result"));
+        };
+        let binding = self.buffer_binding(site, at)?;
+        let mut byte = self.const_i32(offset as u32);
+        if !matches!(soffset, Operand::Scalar { code: crate::gfx10::NULL, .. }) {
+            let so = self.value_of(inst, *soffset)?;
+            byte = self.f.iadd(self.i32_ty, byte, so);
+        }
+        let first = self.byte_index(byte);
+        for k in 0..count {
+            let idx = if k == 0 {
+                first
+            } else {
+                let k = self.const_i32(k);
+                self.f.iadd(self.i32_ty, first, k)
+            };
+            let p = self.buffer_dword_ptr(binding, idx);
+            let x = self.load_dword(p);
+            if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                self.vals.insert(v, Val::I32(x));
+            }
+        }
+        Ok(())
+    }
+
+    fn s_buffer_store(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        count: u32,
+        offset: i32,
+        soffset: &Operand,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let Fields::Smem { data, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Scalar { code, .. }) = *data else {
+            return Err(unsupported_at(at, "a scalar buffer store value"));
+        };
+        let binding = self.buffer_binding(site, at)?;
+        let mut byte = self.const_i32(offset as u32);
+        if !matches!(soffset, Operand::Scalar { code: crate::gfx10::NULL, .. }) {
+            let so = self.value_of(inst, *soffset)?;
+            byte = self.f.iadd(self.i32_ty, byte, so);
+        }
+        let first = self.byte_index(byte);
+        for k in 0..count {
+            let v = inst
+                .read(Reg::S(code + k as u8))
+                .ok_or_else(|| unsupported_at(at, "a scalar buffer store value"))?;
+            let x = self.get_i32(v)?;
+            let idx = if k == 0 {
+                first
+            } else {
+                let k = self.const_i32(k);
+                self.f.iadd(self.i32_ty, first, k)
+            };
+            let p = self.buffer_dword_ptr(binding, idx);
+            self.store_dword(p, x);
+        }
+        Ok(())
+    }
+
+    /// Scalar scratch (`s_scratch_*`): the same per-invocation window the
+    /// vector scratch accesses use, at the byte offset the SGPR base and
+    /// soffset compute.
+    fn s_scratch(&mut self, inst: &Inst, name: &'static str) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let Fields::Smem { data, offset, soffset, base, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let count = if name.ends_with("x2") {
+            2
+        } else if name.ends_with("x4") {
+            4
+        } else {
+            1
+        };
+        let Some(Operand::Scalar { code, .. }) = *data else {
+            return Err(unsupported_at(at, "a scalar scratch operand"));
+        };
+        // The base pair is the wave's scratch offset; Private storage is
+        // already per invocation, so only the instruction's offset counts.
+        let _ = base;
+        let mut byte = self.const_i32(*offset as u32);
+        if !matches!(soffset, Operand::Scalar { code: crate::gfx10::NULL, .. }) {
+            let so = self.value_of(inst, *soffset)?;
+            byte = self.f.iadd(self.i32_ty, byte, so);
+        }
+        let first = self.byte_index(byte);
+        let var = self.scratch_var();
+        let store = name.starts_with("s_scratch_store");
+        for k in 0..count {
+            let idx = if k == 0 {
+                first
+            } else {
+                let k = self.const_i32(k);
+                self.f.iadd(self.i32_ty, first, k)
+            };
+            let ptr = self.f.module().pointer(StorageClass::Private, self.u32_ty);
+            let p = self.f.access_chain(ptr, var, &[idx]);
+            if store {
+                let v = inst
+                    .read(Reg::S(code + k as u8))
+                    .ok_or_else(|| unsupported_at(at, "a scalar scratch store value"))?;
+                let x = self.get_i32(v)?;
+                self.store_dword(p, x);
+            } else {
+                let x = self.load_dword(p);
+                if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                    self.vals.insert(v, Val::I32(x));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scratch_var(&mut self) -> Id {
+        if let Some(v) = self.scratch {
+            return v;
+        }
+        // 4 KiB per invocation: the compiler spills a few dwords, and a
+        // Private array needs a static size.
+        let arr = self.f.module().array_of(self.u32_ty, SCRATCH_DWORDS);
+        let ptr = self.f.module().pointer(StorageClass::Private, arr);
+        let var = self.f.module().variable(ptr, StorageClass::Private, None);
+        self.f.module().name(var, "scratch");
+        self.scratch = Some(var);
+        var
+    }
+
+    fn buffer_binding(&mut self, site: Site, at: usize) -> Result<Binding, ShaderError> {
+        if let Some(&b) = self.bindings.get(&(site, false)) {
+            return Ok(b);
+        }
+        let (index, _d, placement) =
+            self.direct_binding(site, Role::Resource, "an untracked buffer")?;
+        let b = match placement {
+            Placement::Direct => {
+                let (ty, _) = self.buffer_types();
+                let var = self.make_storage_binding(index as u32, ty);
+                Binding { var, array: false, offset: 0, first: 0, dynamic: None }
+            }
+            Placement::Dynamic { .. } => {
+                return Err(unsupported_at(
+                    at,
+                    "a buffer picked from a heap by a computed address",
+                ));
+            }
+        };
+        self.bindings.insert((site, false), b);
+        Ok(b)
+    }
+
+    // ---- buffers ----
+
+    /// The used-resource entry a descriptor source falls in (the DXIL
+    /// emitter's `used_kind`, copied): it carries the element stride a
+    /// structured buffer access multiplies its index by.
+    fn used_resource(&self, src: &Source) -> Option<crate::native::UsedResource> {
+        match src {
+            Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+                self.used_resource(args.first()?)
+            }
+            Source::LanePhi { args, .. } => {
+                args.iter().flatten().find_map(|a| self.used_resource(a))
+            }
+            Source::Built { address, .. } => {
+                let rp = self.x.native.layout.get(address.param)?;
+                self.x
+                    .native
+                    .used
+                    .iter()
+                    .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+                    .copied()
+            }
+            Source::Loaded { load, first } | Source::Fetched { load, first } => {
+                let res = match &self.res {
+                    Some(Ok(res)) => res,
+                    _ => return None,
+                };
+                let a = res.scalar.iter().find(|(s, _)| s == load)?.1;
+                let rp = self.x.native.layout.get(a.param)?;
+                if rp.root != RootType::Table {
+                    return None;
+                }
+                let dword = a.offset / 4 + u32::from(*first);
+                self.x
+                    .native
+                    .used
+                    .iter()
+                    .filter(|u| {
+                        u.root == RootType::Table
+                            && u.user_data == rp.user_data
+                            && u.table_offset_dwords <= dword
+                    })
+                    .max_by_key(|u| u.table_offset_dwords)
+                    .copied()
+            }
+            Source::Constant(_) => None,
+        }
+    }
+
+    /// A buffer instruction: raw dwords through a storage buffer, typed
+    /// formats through a storage texel buffer, and atomics.
+    fn buffer(&mut self, inst: &Inst, site: Site) -> Result<(), ShaderError> {
+        let Fields::Buffer {
+            data,
+            addr,
+            soffset,
+            offset,
+            offen,
+            idxen,
+            format,
+            lds,
+            tfe,
+            ..
+        } = &inst.fields
+        else {
+            unreachable!()
+        };
+        let at = inst.machine.offset;
+        let name = inst.name();
+        if name.ends_with("_inv") {
+            return Ok(());
+        }
+        if *lds || *tfe {
+            return Err(unsupported_at(at, "a buffer access to LDS or with tfe"));
+        }
+        let guard = self.guard(self.cur_ir, self.cur_inst)?;
+        let d16 = name.contains("_format_d16_");
+        let plain = if d16 {
+            name.replace("_format_d16_", "_format_")
+        } else {
+            name.to_owned()
+        };
+        let (store, count) = buffer_shape(&plain).ok_or_else(|| unsupported_at(at, name))?;
+        let atomic = atomic_op(name);
+        if name.contains("_atomic_") && atomic.is_none() {
+            return Err(unsupported_at(at, name));
+        }
+        let typed = name.starts_with("tbuffer_") || name.contains("format");
+        let Operand::Vector { reg: areg, .. } = *addr else {
+            return Err(unsupported_at(at, "a buffer address"));
+        };
+        let element = if *idxen {
+            let v = inst
+                .read(Reg::V(areg))
+                .ok_or_else(|| unsupported_at(at, "a buffer index"))?;
+            Some(self.get_i32(v)?)
+        } else {
+            None
+        };
+        let (binding_index, desc, placement) =
+            self.direct_binding(site, Role::Resource, "an untracked buffer")?;
+        if typed {
+            if *offen || *offset != 0 {
+                return Err(unsupported_at(at, "a typed buffer access at an offset"));
+            }
+            let Placement::Direct = placement else {
+                return Err(unsupported_at(
+                    at,
+                    "a typed buffer picked from a heap by a computed address",
+                ));
+            };
+            return self.typed_buffer(
+                inst,
+                binding_index,
+                *format,
+                d16,
+                count,
+                element,
+                store,
+                guard,
+            );
+        }
+        let mut byte = self.const_i32(u32::from(*offset));
+        if *offen {
+            let v = inst
+                .read(Reg::V(areg + u8::from(*idxen)))
+                .ok_or_else(|| unsupported_at(at, "a buffer offset"))?;
+            let x = self.get_i32(v)?;
+            byte = self.f.iadd(self.i32_ty, byte, x);
+        }
+        if !is_zero_scalar(soffset) {
+            let x = self.value_of(inst, *soffset)?;
+            byte = self.f.iadd(self.i32_ty, byte, x);
+        }
+        let binding = match self.bindings.get(&(site, false)) {
+            Some(&b) => b,
+            None => {
+                let Placement::Direct = placement else {
+                    return Err(unsupported_at(
+                        at,
+                        "a buffer picked from a heap by a computed address",
+                    ));
+                };
+                let (ty, _) = self.buffer_types();
+                let var = self.make_storage_binding(binding_index as u32, ty);
+                let b = Binding { var, array: false, offset: 0, first: 0, dynamic: None };
+                self.bindings.insert((site, false), b);
+                b
+            }
+        };
+        let stride = self.used_resource(&desc.source).map(|u| u.stride).filter(|s| *s > 0);
+        if let Some(e) = element {
+            let Some(stride) = stride else {
+                return Err(unsupported_at(
+                    at,
+                    "a buffer indexed by an element of unknown stride",
+                ));
+            };
+            let s = self.const_i32(stride);
+            let at_byte = self.f.imul(self.i32_ty, e, s);
+            byte = self.f.iadd(self.i32_ty, byte, at_byte);
+        }
+        if let Some(op) = atomic {
+            return self.buffer_atomic(inst, binding, op, byte, guard);
+        }
+        let dword = self.byte_index(byte);
+        if let Some((bits, signed, high)) = narrow_width(name) {
+            if high {
+                return Err(unsupported_at(at, name));
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err(unsupported_at(at, "a buffer narrow access"));
+            };
+            if store {
+                let v = inst
+                    .read(Reg::V(reg))
+                    .ok_or_else(|| unsupported_at(at, "a buffer store value"))?;
+                let x = self.get_i32(v)?;
+                self.narrow_store(binding, byte, x, bits, guard)?;
+            } else {
+                let values = self.guarded(guard, |l| {
+                    let x = l.narrow_load(binding, byte, bits, signed)?;
+                    Ok(vec![(l.i32_ty, x)])
+                })?;
+                if let Some(&x) = values.first() {
+                    self.write_vec(inst, Reg::V(reg), x, guard)?;
+                }
+            }
+            return Ok(());
+        }
+        if store {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err(unsupported_at(at, "a buffer store value"));
+            };
+            let values: Vec<Id> = (0..count)
+                .map(|k| {
+                    let v = inst
+                        .read(Reg::V(reg + k as u8))
+                        .ok_or_else(|| unsupported_at(at, "a buffer store value"))?;
+                    self.get_i32(v)
+                })
+                .collect::<Result<_, _>>()?;
+            self.guarded(guard, |l| {
+                for (k, x) in values.into_iter().enumerate() {
+                    let idx = if k == 0 {
+                        dword
+                    } else {
+                        let k = l.const_i32(k as u32);
+                        l.f.iadd(l.i32_ty, dword, k)
+                    };
+                    let p = l.buffer_dword_ptr(binding, idx);
+                    l.store_dword(p, x);
+                }
+                Ok(Vec::new())
+            })?;
+            return Ok(());
+        }
+        let Some(Operand::Vector { reg, .. }) = *data else {
+            return Err(unsupported_at(at, "a buffer load result"));
+        };
+        let values = self.guarded(guard, |l| {
+            let mut out = Vec::new();
+            for k in 0..count {
+                let idx = if k == 0 {
+                    dword
+                } else {
+                    let k = l.const_i32(k as u32);
+                    l.f.iadd(l.i32_ty, dword, k)
+                };
+                let p = l.buffer_dword_ptr(binding, idx);
+                let x = l.load_dword(p);
+                out.push((l.i32_ty, x));
+            }
+            Ok(out)
+        })?;
+        for (k, x) in values.into_iter().enumerate() {
+            self.write_vec(inst, Reg::V(reg + k as u8), x, guard)?;
+        }
+        Ok(())
+    }
+
+    /// A typed buffer access through a storage texel buffer. `channels` are
+    /// the format's channels the instruction moves (1 to 4); `d16` packs two
+    /// 16-bit channels per dword.
+    #[allow(clippy::too_many_arguments)]
+    fn typed_buffer(
+        &mut self,
+        inst: &Inst,
+        binding: usize,
+        format: Option<u8>,
+        d16: bool,
+        channels: u32,
+        element: Option<Id>,
+        store: bool,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let (fmt, component, width) = match format {
+            Some(f) => texel_format(f).ok_or_else(|| unsupported_at(at, "a buffer format"))?,
+            // The descriptor carries the format: the host view's is the
+            // module-visible Unknown one, taken as 32-bit integers.
+            None => (ImageFormat::Unknown, Component::Uint, 32),
+        };
+        if d16 && width != 16 {
+            return Err(unsupported_at(at, "a d16 access of a format that is not 16-bit"));
+        }
+        let shape = ImageShape {
+            dim: Dim::Buffer,
+            arrayed: false,
+            ms: false,
+            sampled: 2,
+            component,
+            format: fmt,
+        };
+        let ty = self.image_type(shape);
+        let var = self.make_binding(1, binding as u32, ty);
+        let image = self.f.load(ty, var);
+        let index = match element {
+            Some(x) => x,
+            None => self.const_i32(0),
+        };
+        let Fields::Buffer { data, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg, .. }) = *data else {
+            return Err(unsupported_at(at, "a typed buffer operand"));
+        };
+        let dwords = if d16 { channels.div_ceil(2) } else { channels };
+        let vec_ty = match component {
+            Component::Float => self.v4_ty,
+            Component::Uint => self.f.module().vector(self.u32_ty, 4),
+            Component::Sint => self.f.module().vector(self.i32_ty, 4),
+        };
+        if store {
+            let values: Vec<Id> = (0..dwords)
+                .map(|k| {
+                    let v = inst
+                        .read(Reg::V(reg + k as u8))
+                        .ok_or_else(|| unsupported_at(at, "a typed buffer store value"))?;
+                    self.get_i32(v)
+                })
+                .collect::<Result<_, _>>()?;
+            self.guarded(guard, |l| {
+                let texel = l.texel_from_dwords(component, d16, channels, &values)?;
+                l.f.inst(Op::ImageWrite, &[image.0, index.0, texel.0]);
+                Ok(Vec::new())
+            })?;
+            return Ok(());
+        }
+        let values = self.guarded(guard, |l| {
+            let texel = l.f.inst_result(Op::ImageRead, vec_ty, &[image.0, index.0]);
+            let mut out = Vec::new();
+            if d16 {
+                for k in 0..dwords {
+                    let x = l.texel_pack(component, texel, 2 * k, 2 * k + 1)?;
+                    out.push((l.i32_ty, x));
+                }
+            } else {
+                for k in 0..channels {
+                    let x = l.texel_channel(component, texel, k)?;
+                    out.push((l.i32_ty, x));
+                }
+            }
+            Ok(out)
+        })?;
+        for (k, x) in values.into_iter().enumerate() {
+            self.write_vec(inst, Reg::V(reg + k as u8), x, guard)?;
+        }
+        Ok(())
+    }
+
+    /// One channel of a texel read, as register bits.
+    fn texel_channel(&mut self, component: Component, texel: Id, k: u32) -> Result<Id, ShaderError> {
+        let ty = match component {
+            Component::Float => self.f32_ty,
+            Component::Uint => self.u32_ty,
+            Component::Sint => self.i32_ty,
+        };
+        let x = self.f.composite_extract(ty, texel, &[k]);
+        Ok(match component {
+            Component::Float | Component::Uint => self.f.bitcast(self.i32_ty, x),
+            Component::Sint => x,
+        })
+    }
+
+    /// Two 16-bit texel channels packed into one dword, low channel first.
+    fn texel_pack(
+        &mut self,
+        component: Component,
+        texel: Id,
+        low: u32,
+        high: u32,
+    ) -> Result<Id, ShaderError> {
+        let a = self.texel_channel(component, texel, low)?;
+        let b = self.texel_channel(component, texel, high)?;
+        match component {
+            Component::Float => {
+                let (h, v2h) = self.f16_types();
+                let fa = self.f.bitcast(self.f32_ty, a);
+                let fb = self.f.bitcast(self.f32_ty, b);
+                let ha = self.f.f_convert(h, fa);
+                let hb = self.f.f_convert(h, fb);
+                let pair = self.f.composite_construct(v2h, &[ha, hb]);
+                let bits = self.f.bitcast(self.u32_ty, pair);
+                Ok(self.f.bitcast(self.i32_ty, bits))
+            }
+            Component::Uint | Component::Sint => {
+                let mask = self.const_i32(0xFFFF);
+                let lo = self.f.and(self.i32_ty, a, mask);
+                let sixteen = self.const_i32(16);
+                let hi = self.f.shl(self.i32_ty, b, sixteen);
+                Ok(self.f.or(self.i32_ty, lo, hi))
+            }
+        }
+    }
+
+    /// A texel vec4 built from `dwords` register values (d16 pairs unpacked
+    /// when needed). Channels the format does not move are zero.
+    fn texel_from_dwords(
+        &mut self,
+        component: Component,
+        d16: bool,
+        channels: u32,
+        dwords: &[Id],
+    ) -> Result<Id, ShaderError> {
+        let ty = match component {
+            Component::Float => self.f32_ty,
+            Component::Uint => self.u32_ty,
+            Component::Sint => self.i32_ty,
+        };
+        let vec_ty = match component {
+            Component::Float => self.v4_ty,
+            Component::Uint => self.f.module().vector(self.u32_ty, 4),
+            Component::Sint => self.f.module().vector(self.i32_ty, 4),
+        };
+        let mut parts = Vec::with_capacity(4);
+        let mut k = 0u32;
+        while k < 4 {
+            if k >= channels {
+                parts.push(self.zero_of(ty));
+                k += 1;
+                continue;
+            }
+            let word = dwords[(k / if d16 { 2 } else { 1 }) as usize];
+            let lane = if d16 { k % 2 } else { 0 };
+            let bits = if d16 && lane == 1 {
+                let sixteen = self.const_i32(16);
+                self.f.shr_u(self.i32_ty, word, sixteen)
+            } else {
+                word
+            };
+            let x = match component {
+                Component::Float if d16 => {
+                    let (h, v2h) = self.f16_types();
+                    let bits = self.f.bitcast(self.u32_ty, word);
+                    let pair = self.f.bitcast(v2h, bits);
+                    let hv = self.f.composite_extract(h, pair, &[lane]);
+                    self.f.f_convert(self.f32_ty, hv)
+                }
+                Component::Float => self.f.bitcast(self.f32_ty, bits),
+                Component::Uint if d16 => {
+                    let mask = self.const_i32(0xFFFF);
+                    let t = self.f.and(self.i32_ty, bits, mask);
+                    self.f.bitcast(self.u32_ty, t)
+                }
+                Component::Uint => self.f.bitcast(self.u32_ty, bits),
+                Component::Sint if d16 => {
+                    let mask = self.const_i32(0xFFFF);
+                    self.f.and(self.i32_ty, bits, mask)
+                }
+                Component::Sint => bits,
+            };
+            parts.push(x);
+            k += 1;
+        }
+        Ok(self.f.composite_construct(vec_ty, &parts))
+    }
+
+    fn zero_of(&mut self, ty: Id) -> Id {
+        match ty {
+            t if t == self.f32_ty => self.f.constant_f32(0.0),
+            t if t == self.u32_ty => self.f.constant_u32(0),
+            _ => self.const_i32(0),
+        }
+    }
+
+    fn f16_types(&mut self) -> (Id, Id) {
+        if let (Some(f), Some(v)) = (self.f16_ty, self.v2h_ty) {
+            return (f, v);
+        }
+        let m = self.f.module();
+        m.capability(Capability::Float16);
+        let f = m.float(16);
+        let v = m.vector(f, 2);
+        self.f16_ty = Some(f);
+        self.v2h_ty = Some(v);
+        (f, v)
+    }
+
+    fn buffer_atomic(
+        &mut self,
+        inst: &Inst,
+        binding: Binding,
+        op: AtomicOp,
+        byte: Id,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let Fields::Buffer { data, cache, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg, .. }) = *data else {
+            return Err(unsupported_at(at, "a buffer atomic value"));
+        };
+        let cmpswap = matches!(op, AtomicOp::Cmpswap);
+        let values: Vec<Id> = (0..if cmpswap { 2 } else { 1 })
+            .map(|k| {
+                let v = inst
+                    .read(Reg::V(reg + k))
+                    .ok_or_else(|| unsupported_at(at, "a buffer atomic value"))?;
+                self.get_i32(v)
+            })
+            .collect::<Result<_, _>>()?;
+        let values: Vec<Id> = values
+            .into_iter()
+            .map(|v| self.f.bitcast(self.u32_ty, v))
+            .collect();
+        let dword = self.byte_index(byte);
+        let p = self.buffer_dword_ptr(binding, dword);
+        let scope = self.scope_id();
+        let semantics = self.semantics_id(false);
+        let old = self.guarded(guard, |l| {
+            let r = match op {
+                AtomicOp::Add => l.f.inst_result(Op::AtomicIAdd, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Sub => l.f.inst_result(Op::AtomicISub, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::And => l.f.inst_result(Op::AtomicAnd, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Or => l.f.inst_result(Op::AtomicOr, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Xor => l.f.inst_result(Op::AtomicXor, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Smin => l.f.inst_result(Op::AtomicSMin, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Smax => l.f.inst_result(Op::AtomicSMax, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Umin => l.f.inst_result(Op::AtomicUMin, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Umax => l.f.inst_result(Op::AtomicUMax, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Swap => l.f.inst_result(Op::AtomicExchange, l.u32_ty, &[p.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Cmpswap => l.f.inst_result(
+                    Op::AtomicCompareExchange,
+                    l.u32_ty,
+                    &[p.0, scope.0, semantics.0, values[0].0, values[1].0],
+                ),
+            };
+            let r = l.f.bitcast(l.i32_ty, r);
+            Ok(vec![(l.i32_ty, r)])
+        })?;
+        if cache.glc && let Some(&r) = old.first() {
+            self.write_vec(inst, Reg::V(reg), r, guard)?;
+        }
+        Ok(())
+    }
+
+    fn narrow_load(
+        &mut self,
+        binding: Binding,
+        byte: Id,
+        bits: u32,
+        signed: bool,
+    ) -> Result<Id, ShaderError> {
+        let three = self.const_i32(3);
+        let not_three = self.const_i32(!3);
+        let within = self.f.and(self.i32_ty, byte, three);
+        let aligned_byte = self.f.and(self.i32_ty, byte, not_three);
+        let aligned = self.byte_index(aligned_byte);
+        let p = self.buffer_dword_ptr(binding, aligned);
+        let low = self.load_dword(p);
+        let shift = self.f.shl(self.i32_ty, within, three);
+        let mut x = self.f.shr_u(self.i32_ty, low, shift);
+        if bits == 16 {
+            let straddles = self.f.i_equal(within, three);
+            let one = self.const_i32(1);
+            let next = self.f.iadd(self.i32_ty, aligned, one);
+            let p = self.buffer_dword_ptr(binding, next);
+            let high = self.load_dword(p);
+            let eight = self.const_i32(8);
+            let high = self.f.shl(self.i32_ty, high, eight);
+            x = self.f.select(self.i32_ty, straddles, high, x);
+        }
+        let ones = self.const_i32(if bits == 8 { 0xFF } else { 0xFFFF });
+        let x = self.f.and(self.i32_ty, x, ones);
+        if signed {
+            let up = self.const_i32(32 - bits);
+            let t = self.f.shl(self.i32_ty, x, up);
+            Ok(self.f.shr_s(self.i32_ty, t, up))
+        } else {
+            Ok(x)
+        }
+    }
+
+    fn narrow_store(
+        &mut self,
+        binding: Binding,
+        byte: Id,
+        value: Id,
+        bits: u32,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let three = self.const_i32(3);
+        let not_three = self.const_i32(!3);
+        let within = self.f.and(self.i32_ty, byte, three);
+        let aligned_byte = self.f.and(self.i32_ty, byte, not_three);
+        let aligned = self.byte_index(aligned_byte);
+        let shift = self.f.shl(self.i32_ty, within, three);
+        let ones = self.const_i32(if bits == 8 { 0xFF } else { 0xFFFF });
+        let v = self.f.and(self.i32_ty, value, ones);
+        let all = self.const_i32(u32::MAX);
+        let clear = self.f.shl(self.i32_ty, ones, shift);
+        let keep = self.f.xor(self.i32_ty, clear, all);
+        let set = self.f.shl(self.i32_ty, v, shift);
+        let straddles = (bits == 16).then(|| self.f.i_equal(within, three));
+        let one = self.const_i32(1);
+        let next = self.f.iadd(self.i32_ty, aligned, one);
+        let eight = self.const_i32(8);
+        let keep_next = self.const_i32(0xFFFF_FF00);
+        let set_next = self.f.shr_u(self.i32_ty, v, eight);
+        let p = self.buffer_dword_ptr(binding, aligned);
+        let q = self.buffer_dword_ptr(binding, next);
+        let scope = self.scope_id();
+        let sem = self.semantics_id(false);
+        self.guarded(guard, |l| {
+            let atomic = |l: &mut Self, ptr: Id, op: Op, x: Id| {
+                let x = l.f.bitcast(l.u32_ty, x);
+                l.f.inst_result(op, l.u32_ty, &[ptr.0, scope.0, sem.0, x.0]);
+            };
+            atomic(l, p, Op::AtomicAnd, keep);
+            atomic(l, p, Op::AtomicOr, set);
+            if let Some(straddles) = straddles {
+                let inner = l.guarded(Some(straddles), |l| {
+                    atomic(l, q, Op::AtomicAnd, keep_next);
+                    atomic(l, q, Op::AtomicOr, set_next);
+                    Ok(Vec::new())
+                })?;
+                let _ = inner;
+            }
+            Ok(Vec::new())
+        })?;
+        Ok(())
+    }
+
+    // ---- images ----
+
+    /// One dword of an image address as register bits.
+    fn image_word(&mut self, inst: &Inst, regs: &[u8], k: usize) -> Result<Id, ShaderError> {
+        let at = inst.machine.offset;
+        let r = *regs
+            .get(k)
+            .ok_or_else(|| unsupported_at(at, "an image address"))?;
+        let v = inst
+            .read(Reg::V(r))
+            .ok_or_else(|| unsupported_at(at, "an image address"))?;
+        self.get_i32(v)
+    }
+
+    fn image_float(&mut self, inst: &Inst, regs: &[u8], k: usize) -> Result<Id, ShaderError> {
+        let x = self.image_word(inst, regs, k)?;
+        Ok(self.f.bitcast(self.f32_ty, x))
+    }
+
+    /// The float coordinates of a sampled image (and a cube's face
+    /// direction), from address word `offset`.
+    fn sample_coords(
+        &mut self,
+        inst: &Inst,
+        regs: &[u8],
+        shape: ImageShape,
+        offset: usize,
+    ) -> Result<Id, ShaderError> {
+        let mut values = Vec::new();
+        match shape.dim {
+            Dim::Cube => {
+                let s = self.image_float(inst, regs, offset)?;
+                let t = self.image_float(inst, regs, offset + 1)?;
+                let face = self.image_word(inst, regs, offset + 2)?;
+                return self.cube_direction(s, t, face);
+            }
+            Dim::D1 => values.push(self.image_float(inst, regs, offset)?),
+            Dim::D2 => {
+                values.push(self.image_float(inst, regs, offset)?);
+                values.push(self.image_float(inst, regs, offset + 1)?);
+            }
+            Dim::D3 => {
+                for k in 0..3 {
+                    values.push(self.image_float(inst, regs, offset + k)?);
+                }
+            }
+            _ => return Err(unsupported_at(inst.machine.offset, "an image dimension")),
+        }
+        if shape.arrayed {
+            // Array layers are the last coordinate; the console keeps the
+            // integer layer in the bits of a float.
+            values.push(self.image_float(inst, regs, offset + values.len())?);
+        }
+        Ok(self.vector_of(self.f32_ty, &values))
+    }
+
+    /// The integer coordinates of an image read/store/atomic from address
+    /// word `offset` (array layers included; a cube's face included).
+    fn int_coords(
+        &mut self,
+        inst: &Inst,
+        regs: &[u8],
+        shape: ImageShape,
+        offset: usize,
+    ) -> Result<Id, ShaderError> {
+        let mut values = Vec::new();
+        let count = match shape.dim {
+            Dim::D1 => 1,
+            Dim::D2 => 2,
+            Dim::D3 | Dim::Cube => 3,
+            Dim::Buffer => {
+                values.push(self.image_word(inst, regs, offset)?);
+                return Ok(values[0]);
+            }
+            _ => return Err(unsupported_at(inst.machine.offset, "an image dimension")),
+        };
+        for k in 0..count {
+            values.push(self.image_word(inst, regs, offset + k)?);
+        }
+        if shape.arrayed && shape.dim != Dim::Cube {
+            values.push(self.image_word(inst, regs, offset + count)?);
+        }
+        Ok(self.vector_of(self.i32_ty, &values))
+    }
+
+    fn vector_of(&mut self, component: Id, values: &[Id]) -> Id {
+        if values.len() == 1 {
+            return values[0];
+        }
+        let ty = self.f.module().vector(component, values.len() as u32);
+        self.f.composite_construct(ty, values)
+    }
+
+    /// A cube's `(s, t, face)` to the direction vector Vulkan samples with
+    /// (the DXIL emitter's `cube_direction`).
+    fn cube_direction(&mut self, s: Id, t: Id, face: Id) -> Result<Id, ShaderError> {
+        let two = self.f.constant_f32(2.0);
+        let three = self.f.constant_f32(3.0);
+        let one = self.f.constant_f32(1.0);
+        let mone = self.f.constant_f32(-1.0);
+        let su = self.f.fmul(self.f32_ty, s, two);
+        let tv = self.f.fmul(self.f32_ty, t, two);
+        let u = self.f.fsub(self.f32_ty, su, three);
+        let v = self.f.fsub(self.f32_ty, tv, three);
+        let z = self.f.constant_f32(-0.0);
+        let nu = self.f.fsub(self.f32_ty, z, u);
+        let nv = self.f.fsub(self.f32_ty, z, v);
+        let face_bits = self.f.bitcast(self.f32_ty, face);
+        let f = self.f.convert_f_to_u(self.u32_ty, face_bits);
+        let rows: [[Id; 6]; 3] = [
+            [one, mone, u, u, u, nu],
+            [nv, nv, one, mone, nv, nv],
+            [nu, u, v, nv, one, mone],
+        ];
+        let mut out = [one; 3];
+        for (axis, row) in rows.into_iter().enumerate() {
+            let mut r = row[0];
+            for (n, &x) in row.iter().enumerate().skip(1) {
+                let k = self.f.constant_u32(n as u32);
+                let is = self.f.i_equal(f, k);
+                r = self.f.select(self.f32_ty, is, x, r);
+            }
+            out[axis] = r;
+        }
+        Ok(self.vector_of(self.f32_ty, &out))
+    }
+
+    /// An image instruction: sample, load/fetch, store, atomics and the two
+    /// queries.
+    fn image(&mut self, inst: &Inst, site: Site) -> Result<(), ShaderError> {
+        let Fields::Image {
+            data,
+            addr,
+            dmask,
+            a16,
+            d16,
+            tfe,
+            lwe,
+            cache,
+            ..
+        } = &inst.fields
+        else {
+            unreachable!()
+        };
+        let at = inst.machine.offset;
+        let name = inst.name();
+        if *tfe || *lwe {
+            return Err(unsupported_at(at, "an image access with tfe or lwe"));
+        }
+        if name.contains("_pck") {
+            return Err(unsupported_at(at, "a packed image format access"));
+        }
+        if *a16 {
+            return Err(unsupported_at(at, "16-bit image coordinates"));
+        }
+        let dmask = if *dmask == 0 { 1 } else { *dmask };
+        let guard = self.guard(self.cur_ir, self.cur_inst)?;
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        let (binding, shape) = self.image_binding(inst, site)?;
+        if shape.ms
+            && (name.starts_with("image_sample")
+                || name.starts_with("image_store")
+                || name.starts_with("image_atomic"))
+        {
+            return Err(unsupported_at(at, "a multisampled image access of this kind"));
+        }
+        let ty = self.image_type(shape);
+        let image = self.binding_value(binding, ty)?;
+        if let Some(op) = name.strip_prefix("image_atomic_") {
+            if binding.array {
+                return Err(unsupported_at(at, "an image atomic through a descriptor array"));
+            }
+            if dmask == 3 && op != "cmpswap" {
+                return Err(unsupported_at(at, "a 64-bit image atomic"));
+            }
+            return self.image_atomic(inst, regs, shape, binding.var, dmask, op, cache.glc, guard);
+        }
+        if name == "image_get_resinfo" {
+            return self.image_resinfo(inst, regs, shape, image, dmask, guard);
+        }
+        if name.starts_with("image_store") {
+            if name == "image_store_mip" {
+                return Err(unsupported_at(at, name));
+            }
+            if dmask != 0xF {
+                return Err(unsupported_at(at, "an image store of some channels"));
+            }
+            let Operand::Vector { reg, .. } = *data else {
+                return Err(unsupported_at(at, "an image store value"));
+            };
+            let dwords = if *d16 { 2 } else { 4 };
+            let values: Vec<Id> = (0..dwords)
+                .map(|k| {
+                    let v = inst
+                        .read(Reg::V(reg + k))
+                        .ok_or_else(|| unsupported_at(at, "an image store value"))?;
+                    self.get_i32(v)
+                })
+                .collect::<Result<_, _>>()?;
+            let coords = self.int_coords(inst, &regs, shape, 0)?;
+            let texel = self.texel_from_dwords(shape.component, *d16, 4, &values)?;
+            self.guarded(guard, |l| {
+                l.f.inst(Op::ImageWrite, &[image.0, coords.0, texel.0]);
+                Ok(Vec::new())
+            })?;
+            return Ok(());
+        }
+        if name.starts_with("image_sample") {
+            return self.image_sample(inst, site, regs, shape, image, dmask, d16, guard);
+        }
+        if name == "image_get_lod" {
+            return self.image_lod(inst, site, regs, shape, image, dmask, guard);
+        }
+        if name.starts_with("image_load") {
+            return self.image_load(inst, regs, shape, image, dmask, *d16, guard);
+        }
+        Err(unsupported_at(at, name))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_sample(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        regs: Vec<u8>,
+        shape: ImageShape,
+        image: Id,
+        dmask: u8,
+        d16: &bool,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let name = inst.name();
+        let (bias, lod, coord_offset) = match name {
+            "image_sample" => (false, None, 0),
+            "image_sample_lz" => (false, Some(false), 0),
+            "image_sample_l" => (false, Some(true), 0),
+            "image_sample_b" => (true, None, 1),
+            _ => {
+                return Err(unsupported_at(
+                    at,
+                    "an image sample form (gradients, comparison or offset)",
+                ));
+            }
+        };
+        if self.x.native.stage != HwStage::Ps && lod.is_none() {
+            return Err(unsupported_at(
+                at,
+                "implicit image derivatives outside a pixel shader",
+            ));
+        }
+        let coords = self.sample_coords(inst, &regs, shape, coord_offset)?;
+        let (s_binding, _) = (self.sampler_binding(site)?, ());
+        let smp_ty = self.f.module().sampler();
+        let smp = self.binding_value(s_binding, smp_ty)?;
+        let img_ty = self.image_type(shape);
+        let si_ty = self.f.module().sampled_image(img_ty);
+        let si = self.f.inst_result(Op::SampledImage, si_ty, &[image.0, smp.0]);
+        let result_ty = self.v4_ty;
+        let x = self.guarded(guard, |l| {
+            let (op, operands) = match (bias, lod) {
+                (true, _) => {
+                    let b = l.image_float(inst, &regs, 0)?;
+                    (Op::ImageSampleImplicitLod, Some((ImageOperands::BIAS, vec![b])))
+                }
+                (false, Some(explicit)) => {
+                    let lod = if explicit {
+                        let dwords = image_spatial(shape);
+                        l.image_float(inst, &regs, dwords)?
+                    } else {
+                        l.f.constant_f32(0.0)
+                    };
+                    (Op::ImageSampleExplicitLod, Some((ImageOperands::LOD, vec![lod])))
+                }
+                (false, None) => (Op::ImageSampleImplicitLod, None),
+            };
+            let mut ops = vec![si.0, coords.0];
+            if let Some((mask, operands)) = operands {
+                ops.push(mask.bits());
+                ops.extend(operands.iter().map(|x| x.0));
+            }
+            let id = l.f.inst_result(op, result_ty, &ops);
+            Ok(vec![(result_ty, id)])
+        })?;
+        let Some(texel) = x.first().copied() else {
+            return Ok(());
+        };
+        self.write_channels(inst, dmask, texel, Component::Float, *d16, guard)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_load(
+        &mut self,
+        inst: &Inst,
+        regs: Vec<u8>,
+        shape: ImageShape,
+        image: Id,
+        dmask: u8,
+        d16: bool,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let name = inst.name();
+        let mip = name == "image_load_mip";
+        let coords = self.int_coords(inst, &regs, shape, 0)?;
+        let ms = shape.ms;
+        let sample = if ms {
+            let k = image_spatial(shape) + usize::from(shape.arrayed);
+            Some(self.image_word(inst, &regs, k)?)
+        } else {
+            None
+        };
+        let lod = if mip {
+            let k = image_spatial(shape) + usize::from(shape.arrayed);
+            Some(self.image_word(inst, &regs, k)?)
+        } else {
+            None
+        };
+        let storage = shape.sampled == 2;
+        let component = shape.component;
+        let result_ty = match component {
+            Component::Float => self.v4_ty,
+            Component::Uint => self.f.module().vector(self.u32_ty, 4),
+            Component::Sint => self.f.module().vector(self.i32_ty, 4),
+        };
+        let x = self.guarded(guard, |l| {
+            if storage {
+                let mut ops = vec![image.0, coords.0];
+                if let Some(sample) = sample {
+                    ops.push(ImageOperands::SAMPLE.bits());
+                    ops.push(sample.0);
+                }
+                let id = l.f.inst_result(Op::ImageRead, result_ty, &ops);
+                return Ok(vec![(result_ty, id)]);
+            }
+            let mut ops = vec![image.0, coords.0];
+            if shape.dim != Dim::Buffer {
+                let lod = match lod {
+                    Some(l) => l,
+                    None => l.const_i32(0),
+                };
+                ops.push(ImageOperands::LOD.bits());
+                ops.push(lod.0);
+            }
+            if let Some(sample) = sample {
+                ops.push(ImageOperands::SAMPLE.bits());
+                ops.push(sample.0);
+            }
+            let id = l.f.inst_result(Op::ImageFetch, result_ty, &ops);
+            Ok(vec![(result_ty, id)])
+        })?;
+        let Some(texel) = x.first().copied() else {
+            return Ok(());
+        };
+        let _ = at;
+        self.write_channels(inst, dmask, texel, component, d16, guard)
+    }
+
+    fn image_resinfo(
+        &mut self,
+        inst: &Inst,
+        regs: Vec<u8>,
+        shape: ImageShape,
+        image: Id,
+        dmask: u8,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        self.f.module().capability(Capability::ImageQuery);
+        let base = match shape.dim {
+            Dim::D1 => 1u32,
+            Dim::D2 | Dim::Cube => 2,
+            Dim::D3 => 3,
+            Dim::Buffer => 1,
+            _ => return Err(unsupported_at(at, "an image dimension")),
+        };
+        let n = base + u32::from(shape.arrayed);
+        let qty = if n == 1 {
+            self.u32_ty
+        } else {
+            self.f.module().vector(self.u32_ty, n)
+        };
+        let storage = shape.sampled == 2;
+        let queried = self.guarded(guard, |l| {
+            let q = if storage {
+                l.f.inst_result(Op::ImageQuerySize, qty, &[image.0])
+            } else {
+                let lod = l.image_word(inst, &regs, 0)?;
+                l.f.inst_result(Op::ImageQuerySizeLod, qty, &[image.0, lod.0])
+            };
+            let comp = |l: &mut Self, k: u32| -> Id {
+                if n == 1 {
+                    q
+                } else {
+                    l.f.composite_extract(l.u32_ty, q, &[k])
+                }
+            };
+            let width = comp(l, 0);
+            let height = if n >= 2 { comp(l, 1) } else { l.const_i32(1) };
+            let depth = match shape.dim {
+                Dim::D3 => comp(l, 2),
+                _ if shape.arrayed => comp(l, base),
+                _ => l.const_i32(1),
+            };
+            let levels = if storage {
+                l.const_i32(1)
+            } else {
+                l.f.inst_result(Op::ImageQueryLevels, l.u32_ty, &[image.0])
+            };
+            Ok(vec![
+                (l.u32_ty, width),
+                (l.u32_ty, height),
+                (l.u32_ty, depth),
+                (l.u32_ty, levels),
+            ])
+        })?;
+        if queried.len() < 4 {
+            return Ok(());
+        }
+        let width = queried[0];
+        let height = queried[1];
+        let depth = queried[2];
+        let levels = queried[3];
+        let values = [width, height, depth, levels];
+        let Some(Operand::Vector { reg, .. }) = data_operand(inst) else {
+            return Err(unsupported_at(at, "an image result"));
+        };
+        let mut n = 0u8;
+        for ch in 0..4u8 {
+            if dmask >> ch & 1 == 0 {
+                continue;
+            }
+            if let Some(&x) = values.get(ch as usize) {
+                let bits = self.f.bitcast(self.i32_ty, x);
+                self.write_vec(inst, Reg::V(reg + n), bits, guard)?;
+            }
+            n += 1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_lod(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        regs: Vec<u8>,
+        shape: ImageShape,
+        image: Id,
+        dmask: u8,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        if self.x.native.stage != HwStage::Ps {
+            return Err(unsupported_at(at, "an image level query outside a pixel shader"));
+        }
+        self.f.module().capability(Capability::ImageQuery);
+        let coords = self.sample_coords(inst, &regs, shape, 0)?;
+        let s_binding = self.sampler_binding(site)?;
+        let smp_ty = self.f.module().sampler();
+        let smp = self.binding_value(s_binding, smp_ty)?;
+        let img_ty = self.image_type(shape);
+        let si_ty = self.f.module().sampled_image(img_ty);
+        let si = self.f.inst_result(Op::SampledImage, si_ty, &[image.0, smp.0]);
+        let v2 = self.f.module().vector(self.f32_ty, 2);
+        let x = self.guarded(guard, |l| {
+            let q = l.f.inst_result(Op::ImageQueryLod, v2, &[si.0, coords.0]);
+            Ok(vec![(v2, q)])
+        })?;
+        let Some(q) = x.first().copied() else {
+            return Ok(());
+        };
+        let Some(Operand::Vector { reg, .. }) = data_operand(inst) else {
+            return Err(unsupported_at(at, "an image result"));
+        };
+        let mut n = 0u8;
+        for ch in 0..2u8 {
+            if dmask >> ch & 1 == 0 {
+                continue;
+            }
+            let f = self.f.composite_extract(self.f32_ty, q, &[u32::from(ch)]);
+            let bits = self.f.bitcast(self.i32_ty, f);
+            self.write_vec(inst, Reg::V(reg + n), bits, guard)?;
+            n += 1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn image_atomic(
+        &mut self,
+        inst: &Inst,
+        regs: Vec<u8>,
+        shape: ImageShape,
+        image: Id,
+        dmask: u8,
+        op: &str,
+        glc: bool,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let op = match op {
+            "add" => AtomicOp::Add,
+            "sub" => AtomicOp::Sub,
+            "and" => AtomicOp::And,
+            "or" => AtomicOp::Or,
+            "xor" => AtomicOp::Xor,
+            "smin" => AtomicOp::Smin,
+            "smax" => AtomicOp::Smax,
+            "umin" => AtomicOp::Umin,
+            "umax" => AtomicOp::Umax,
+            "swap" => AtomicOp::Swap,
+            "cmpswap" => AtomicOp::Cmpswap,
+            _ => return Err(unsupported_at(at, "an image atomic")),
+        };
+        if dmask != 1 && dmask != 3 {
+            return Err(unsupported_at(at, "an image atomic data mask"));
+        }
+        let coords = self.int_coords(inst, &regs, shape, 0)?;
+        let sample = if shape.ms {
+            let k = image_spatial(shape) + usize::from(shape.arrayed);
+            Some(self.image_word(inst, &regs, k)?)
+        } else {
+            None
+        };
+        let Fields::Image { data, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let Operand::Vector { reg, .. } = *data else {
+            return Err(unsupported_at(at, "an image atomic value"));
+        };
+        let cmpswap = matches!(op, AtomicOp::Cmpswap);
+        let values: Vec<Id> = (0..if cmpswap { 2 } else { 1 })
+            .map(|k| {
+                let v = inst
+                    .read(Reg::V(reg + k))
+                    .ok_or_else(|| unsupported_at(at, "an image atomic value"))?;
+                self.get_i32(v)
+            })
+            .collect::<Result<_, _>>()?;
+        let ptr = self.f.module().pointer(StorageClass::Image, self.u32_ty);
+        let sample_id = match sample {
+            Some(s) => s,
+            None => self.const_i32(0),
+        };
+        let ptr = self.f.inst_result(
+            Op::ImageTexelPointer,
+            ptr,
+            &[image.0, coords.0, sample_id.0],
+        );
+        let values: Vec<Id> = values
+            .into_iter()
+            .map(|v| self.f.bitcast(self.u32_ty, v))
+            .collect();
+        let scope = self.scope_id();
+        let semantics = self.semantics_id(true);
+        let old = self.guarded(guard, |l| {
+            let r = match op {
+                AtomicOp::Add => l.f.inst_result(Op::AtomicIAdd, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Sub => l.f.inst_result(Op::AtomicISub, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::And => l.f.inst_result(Op::AtomicAnd, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Or => l.f.inst_result(Op::AtomicOr, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Xor => l.f.inst_result(Op::AtomicXor, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Smin => l.f.inst_result(Op::AtomicSMin, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Smax => l.f.inst_result(Op::AtomicSMax, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Umin => l.f.inst_result(Op::AtomicUMin, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Umax => l.f.inst_result(Op::AtomicUMax, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Swap => l.f.inst_result(Op::AtomicExchange, l.u32_ty, &[ptr.0, scope.0, semantics.0, values[0].0]),
+                AtomicOp::Cmpswap => l.f.inst_result(
+                    Op::AtomicCompareExchange,
+                    l.u32_ty,
+                    &[ptr.0, scope.0, semantics.0, values[0].0, values[1].0],
+                ),
+            };
+            let r = l.f.bitcast(l.i32_ty, r);
+            Ok(vec![(l.i32_ty, r)])
+        })?;
+        if glc && let Some(&r) = old.first() {
+            self.write_vec(inst, Reg::V(reg), r, guard)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the channels `dmask` enables of `texel` to the instruction's
+    /// result registers, packing two 16-bit channels per dword for d16.
+    fn write_channels(
+        &mut self,
+        inst: &Inst,
+        dmask: u8,
+        texel: Id,
+        component: Component,
+        d16: bool,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let Some(Operand::Vector { reg, .. }) = data_operand(inst) else {
+            return Err(unsupported_at(at, "an image result"));
+        };
+        if d16 {
+            let channels = dmask.count_ones();
+            let dwords = channels.div_ceil(2);
+            for k in 0..dwords {
+                let low = 2 * k;
+                let high = low + 1;
+                let x = if high < 4 {
+                    self.texel_pack(component, texel, low, high)?
+                } else {
+                    self.texel_channel(component, texel, low)?
+                };
+                self.write_vec(inst, Reg::V(reg + k as u8), x, guard)?;
+            }
+            return Ok(());
+        }
+        let mut n = 0u8;
+        for ch in 0..4u32 {
+            if dmask >> ch & 1 == 0 {
+                continue;
+            }
+            let x = self.texel_channel(component, texel, ch)?;
+            self.write_vec(inst, Reg::V(reg + n), x, guard)?;
+            n += 1;
+        }
+        Ok(())
+    }
+    // ---- global and scratch memory ----
+
+    fn u64_type(&mut self) -> Id {
+        if let Some(t) = self.u64_ty {
+            return t;
+        }
+        self.f.module().capability(Capability::Int64);
+        let t = self.f.module().uint(64);
+        self.u64_ty = Some(t);
+        t
+    }
+
+    fn combine64(&mut self, lo: Id, hi: Id) -> Id {
+        let u64 = self.u64_type();
+        let lo = self.f.u_convert(u64, lo);
+        let hi = self.f.u_convert(u64, hi);
+        let shift = self.f.module().constant_u64(32);
+        let hi = self.f.shl(u64, hi, shift);
+        self.f.or(u64, lo, hi)
+    }
+
+    fn add64_const(&mut self, value: Id, c: i64) -> Id {
+        let u64 = self.u64_type();
+        let k = self.f.module().constant_u64(c as u64);
+        self.f.iadd(u64, value, k)
+    }
+
+    fn physical_u32_ptr(&mut self, address: Id) -> Id {
+        if let Some(ptr) = self.physical_ptr {
+            return self.f.inst_result(Op::ConvertUToPtr, ptr, &[address.0]);
+        }
+        let ptr = self.f.module().pointer(StorageClass::PhysicalStorageBuffer, self.u32_ty);
+        self.physical_ptr = Some(ptr);
+        self.f.inst_result(Op::ConvertUToPtr, ptr, &[address.0])
+    }
+
+    fn load_physical_dword(&mut self, address: Id) -> Id {
+        let p = self.physical_u32_ptr(address);
+        let x = self
+            .f
+            .load_with(self.u32_ty, p, MemoryAccess::ALIGNED, &[4]);
+        self.f.bitcast(self.i32_ty, x)
+    }
+
+    fn store_physical_dword(&mut self, address: Id, value: Id) {
+        let p = self.physical_u32_ptr(address);
+        let v = self.f.bitcast(self.u32_ty, value);
+        self.f.store_with(p, v, MemoryAccess::ALIGNED, &[4]);
+    }
+
+    /// The 64-bit title address of a `global_*` access: an SGPR pair plus a
+    /// VGPR byte offset, or a VGPR pair, plus the signed immediate.
+    fn global_address(
+        &mut self,
+        inst: &Inst,
+        addr: Option<Operand>,
+        saddr: Option<Operand>,
+        offset: i16,
+    ) -> Result<Id, ShaderError> {
+        let at = inst.machine.offset;
+        let word = |l: &mut Self, reg: Reg| -> Result<Id, ShaderError> {
+            let v = inst
+                .read(reg)
+                .ok_or_else(|| unsupported_at(at, "a global address"))?;
+            l.get_i32(v)
+        };
+        let base = match saddr {
+            Some(Operand::Scalar { code, .. }) if code != crate::gfx10::NULL => {
+                let lo = word(self, Reg::S(code))?;
+                let hi = word(self, Reg::S(code + 1))?;
+                let mut a = self.combine64(lo, hi);
+                if let Some(Operand::Vector { reg, .. }) = addr {
+                    let x = word(self, Reg::V(reg))?;
+                    let u64 = self.u64_type();
+                    let x = self.f.u_convert(u64, x);
+                    a = self.f.iadd(u64, a, x);
+                }
+                a
+            }
+            _ => {
+                let Some(Operand::Vector { reg, .. }) = addr else {
+                    return Err(unsupported_at(at, "a global address"));
+                };
+                let lo = word(self, Reg::V(reg))?;
+                let hi = word(self, Reg::V(reg + 1))?;
+                self.combine64(lo, hi)
+            }
+        };
+        Ok(self.add64_const(base, i64::from(offset)))
+    }
+
+    fn flat_memory(&mut self, inst: &Inst, _site: Site) -> Result<(), ShaderError> {
+        let Fields::Flat {
+            dst,
+            addr,
+            data,
+            saddr,
+            offset,
+            lds,
+            ..
+        } = &inst.fields
+        else {
+            unreachable!()
+        };
+        let at = inst.machine.offset;
+        let name = inst.name();
+        if name.starts_with("scratch_") {
+            return self.scratch_memory(inst);
+        }
+        if !name.starts_with("global_") {
+            return Err(unsupported_at(at, name));
+        }
+        if *lds {
+            return Err(unsupported_at(at, "a global access to LDS"));
+        }
+        let guard = self.guard(self.cur_ir, self.cur_inst)?;
+        let address = self.global_address(inst, *addr, *saddr, *offset)?;
+        if let Some(op) = name.strip_prefix("global_atomic_") {
+            return self.global_atomic(inst, op, address, guard);
+        }
+        let (load, count) = global_shape(name).ok_or_else(|| unsupported_at(at, name))?;
+        if let Some((bits, signed)) = global_narrow(name) {
+            if !load {
+                let d = data.as_ref().ok_or_else(|| unsupported_at(at, "a global store value"))?;
+                let Operand::Vector { reg: dreg, .. } = *d else {
+                    return Err(unsupported_at(at, "a global store value"));
+                };
+                let v = inst
+                    .read(Reg::V(dreg))
+                    .ok_or_else(|| unsupported_at(at, "a global store value"))?;
+                let v = self.get_i32(v)?;
+                self.guarded(guard, |l| {
+                    l.narrow_global_store(address, v, bits)?;
+                    Ok(Vec::new())
+                })?;
+                return Ok(());
+            }
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err(unsupported_at(at, "a global load result"));
+            };
+            let values = self.guarded(guard, |l| {
+                let x = l.narrow_global_load(address, bits, signed)?;
+                Ok(vec![(l.i32_ty, x)])
+            })?;
+            if let Some(&x) = values.first() {
+                self.write_vec(inst, Reg::V(reg), x, guard)?;
+            }
+            return Ok(());
+        }
+        if load {
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err(unsupported_at(at, "a global load result"));
+            };
+            let values = self.guarded(guard, |l| {
+                let mut out = Vec::new();
+                for k in 0..count {
+                    let a = if k == 0 {
+                        address
+                    } else {
+                        l.add64_const(address, 4 * i64::from(k))
+                    };
+                    let x = l.load_physical_dword(a);
+                    out.push((l.i32_ty, x));
+                }
+                Ok(out)
+            })?;
+            for (k, x) in values.into_iter().enumerate() {
+                self.write_vec(inst, Reg::V(reg + k as u8), x, guard)?;
+            }
+            return Ok(());
+        }
+        let d = data.as_ref().ok_or_else(|| unsupported_at(at, "a global store value"))?;
+        let Operand::Vector { reg, .. } = *d else {
+            return Err(unsupported_at(at, "a global store value"));
+        };
+        let values: Vec<Id> = (0..count)
+            .map(|k| {
+                let v = inst
+                    .read(Reg::V(reg + k as u8))
+                    .ok_or_else(|| unsupported_at(at, "a global store value"))?;
+                self.get_i32(v)
+            })
+            .collect::<Result<_, _>>()?;
+        self.guarded(guard, |l| {
+            for (k, x) in values.into_iter().enumerate() {
+                let a = if k == 0 {
+                    address
+                } else {
+                    l.add64_const(address, 4 * k as i64)
+                };
+                l.store_physical_dword(a, x);
+            }
+            Ok(Vec::new())
+        })?;
+        Ok(())
+    }
+
+    fn narrow_global_load(
+        &mut self,
+        address: Id,
+        bits: u32,
+        signed: bool,
+    ) -> Result<Id, ShaderError> {
+        let u64 = self.u64_type();
+        let u32_ty = self.u32_ty;
+        let three = self.f.module().constant_u64(3);
+        let not_three = self.f.module().constant_u64(!3);
+        let aligned = self.f.and(u64, address, not_three);
+        let low = self.load_physical_dword(aligned);
+        let within = {
+            let a = self.f.and(u64, address, three);
+            self.f.u_convert(u32_ty, a)
+        };
+        let three32 = self.f.constant_u32(3);
+        let shift = self.f.shl(u32_ty, within, three32);
+        let low = self.f.bitcast(u32_ty, low);
+        let mut x = self.f.shr_u(u32_ty, low, shift);
+        if bits == 16 {
+            let straddles = self.f.i_equal(within, three32);
+            let next = self.add64_const(aligned, 4);
+            let high = self.load_physical_dword(next);
+            let high = self.f.bitcast(u32_ty, high);
+            let eight = self.f.constant_u32(8);
+            let high = self.f.shl(u32_ty, high, eight);
+            x = self.f.select(u32_ty, straddles, high, x);
+        }
+        let ones = self.f.constant_u32(if bits == 8 { 0xFF } else { 0xFFFF });
+        let x = self.f.and(u32_ty, x, ones);
+        let x = self.f.bitcast(self.i32_ty, x);
+        if signed {
+            let up = self.const_i32(32 - bits);
+            let t = self.f.shl(self.i32_ty, x, up);
+            Ok(self.f.shr_s(self.i32_ty, t, up))
+        } else {
+            Ok(x)
+        }
+    }
+
+    fn narrow_global_store(&mut self, address: Id, value: Id, bits: u32) -> Result<(), ShaderError> {
+        let u64 = self.u64_type();
+        let u32_ty = self.u32_ty;
+        let three = self.f.module().constant_u64(3);
+        let within = {
+            let a = self.f.and(u64, address, three);
+            self.f.u_convert(u32_ty, a)
+        };
+        let three32 = self.f.constant_u32(3);
+        let shift = self.f.shl(u32_ty, within, three32);
+        let ones = self.f.constant_u32(if bits == 8 { 0xFF } else { 0xFFFF });
+        let mask = self.const_i32(if bits == 8 { 0xFF } else { 0xFFFF });
+        let v = self.f.and(self.i32_ty, value, mask);
+        let v = self.f.bitcast(u32_ty, v);
+        let all = self.f.constant_u32(u32::MAX);
+        let clear = self.f.shl(u32_ty, ones, shift);
+        let keep = self.f.xor(u32_ty, clear, all);
+        let set = self.f.shl(u32_ty, v, shift);
+        let not_three = self.f.module().constant_u64(!3);
+        let aligned = self.f.and(u64, address, not_three);
+        let p = self.physical_u32_ptr(aligned);
+        let scope = self.scope_id();
+        let sem = self.semantics_id(false);
+        self.f.inst_result(Op::AtomicAnd, u32_ty, &[p.0, scope.0, sem.0, keep.0]);
+        self.f.inst_result(Op::AtomicOr, u32_ty, &[p.0, scope.0, sem.0, set.0]);
+        if bits == 16 {
+            let straddles = self.f.i_equal(within, three32);
+            self.guarded(Some(straddles), |l| {
+                let next = l.add64_const(aligned, 4);
+                let p = l.physical_u32_ptr(next);
+                let eight = l.f.constant_u32(8);
+                let keep_next = l.f.constant_u32(0xFFFF_FF00);
+                let set_next = l.f.shr_u(u32_ty, v, eight);
+                l.f.inst_result(Op::AtomicAnd, u32_ty, &[p.0, scope.0, sem.0, keep_next.0]);
+                l.f.inst_result(Op::AtomicOr, u32_ty, &[p.0, scope.0, sem.0, set_next.0]);
+                Ok(Vec::new())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn global_atomic(
+        &mut self,
+        inst: &Inst,
+        name: &str,
+        address: Id,
+        guard: Option<Id>,
+    ) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let Some(op) = atomic_op(&format!("global_atomic_{name}")) else {
+            return Err(unsupported_at(at, inst.name()));
+        };
+        let Fields::Flat { data, .. } = &inst.fields else {
+            unreachable!()
+        };
+        let d = data
+            .as_ref()
+            .ok_or_else(|| unsupported_at(at, "a global atomic value"))?;
+        let Operand::Vector { reg, .. } = *d else {
+            return Err(unsupported_at(at, "a global atomic value"));
+        };
+        let cmpswap = matches!(op, AtomicOp::Cmpswap);
+        let values: Vec<Id> = (0..if cmpswap { 2 } else { 1 })
+            .map(|k| {
+                let v = inst
+                    .read(Reg::V(reg + k))
+                    .ok_or_else(|| unsupported_at(at, "a global atomic value"))?;
+                self.get_i32(v)
+            })
+            .collect::<Result<_, _>>()?;
+        let values: Vec<Id> = values
+            .into_iter()
+            .map(|v| self.f.bitcast(self.u32_ty, v))
+            .collect();
+        let p = self.physical_u32_ptr(address);
+        let scope = self.scope_id();
+        let sem = self.semantics_id(false);
+        let old = self.guarded(guard, |l| {
+            let r = match op {
+                AtomicOp::Add => l.f.inst_result(Op::AtomicIAdd, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Sub => l.f.inst_result(Op::AtomicISub, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::And => l.f.inst_result(Op::AtomicAnd, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Or => l.f.inst_result(Op::AtomicOr, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Xor => l.f.inst_result(Op::AtomicXor, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Smin => l.f.inst_result(Op::AtomicSMin, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Smax => l.f.inst_result(Op::AtomicSMax, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Umin => l.f.inst_result(Op::AtomicUMin, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Umax => l.f.inst_result(Op::AtomicUMax, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Swap => l.f.inst_result(Op::AtomicExchange, l.u32_ty, &[p.0, scope.0, sem.0, values[0].0]),
+                AtomicOp::Cmpswap => l.f.inst_result(
+                    Op::AtomicCompareExchange,
+                    l.u32_ty,
+                    &[p.0, scope.0, sem.0, values[0].0, values[1].0],
+                ),
+            };
+            let r = l.f.bitcast(l.i32_ty, r);
+            Ok(vec![(l.i32_ty, r)])
+        })?;
+        if let Some(&r) = old.first() {
+            self.write_vec(inst, Reg::V(reg), r, guard)?;
+        }
+        Ok(())
+    }
+
+    fn scratch_memory(&mut self, inst: &Inst) -> Result<(), ShaderError> {
+        let Fields::Flat {
+            dst,
+            addr,
+            data,
+            saddr,
+            offset,
+            ..
+        } = &inst.fields
+        else {
+            unreachable!()
+        };
+        let at = inst.machine.offset;
+        let name = inst.name();
+        let guard = self.guard(self.cur_ir, self.cur_inst)?;
+        // `saddr` is the wave's scratch base, not a per-invocation offset:
+        // Private storage is already per invocation, so only the VGPR byte
+        // offset and the immediate count.
+        let _ = saddr;
+        let byte = match *addr {
+            Some(Operand::Vector { reg, .. }) => {
+                let v = inst
+                    .read(Reg::V(reg))
+                    .ok_or_else(|| unsupported_at(at, "a scratch address"))?;
+                self.get_i32(v)?
+            }
+            _ => self.const_i32(0),
+        };
+        let mut byte = byte;
+        if *offset != 0 {
+            let k = self.const_i32(*offset as u32);
+            byte = self.f.iadd(self.i32_ty, byte, k);
+        }
+        let first = self.byte_index(byte);
+        let var = self.scratch_var();
+        let ptr_ty = self.f.module().pointer(StorageClass::Private, self.u32_ty);
+        if let Some((bits, signed, high)) = narrow_width(name) {
+            if high {
+                return Err(unsupported_at(at, name));
+            }
+            if name.starts_with("scratch_store") {
+                let d = data
+                    .as_ref()
+                    .ok_or_else(|| unsupported_at(at, "a scratch store value"))?;
+                let Operand::Vector { reg, .. } = *d else {
+                    return Err(unsupported_at(at, "a scratch store value"));
+                };
+                let v = inst
+                    .read(Reg::V(reg))
+                    .ok_or_else(|| unsupported_at(at, "a scratch store value"))?;
+                let v = self.get_i32(v)?;
+                let three = self.const_i32(3);
+                let not_three = self.const_i32(!3);
+                let within = self.f.and(self.i32_ty, byte, three);
+                let aligned_byte = self.f.and(self.i32_ty, byte, not_three);
+                let aligned = self.byte_index(aligned_byte);
+                let shift = self.f.shl(self.i32_ty, within, three);
+                let ones = self.const_i32(if bits == 8 { 0xFF } else { 0xFFFF });
+                let v = self.f.and(self.i32_ty, v, ones);
+                let all = self.const_i32(u32::MAX);
+                let clear = self.f.shl(self.i32_ty, ones, shift);
+                let keep = self.f.xor(self.i32_ty, clear, all);
+                let set = self.f.shl(self.i32_ty, v, shift);
+                self.guarded(guard, |l| {
+                    let p = l.f.access_chain(ptr_ty, var, &[aligned]);
+                    let old = l.load_dword(p);
+                    let x = l.f.and(l.i32_ty, old, keep);
+                    let x = l.f.or(l.i32_ty, x, set);
+                    l.store_dword(p, x);
+                    Ok(Vec::new())
+                })?;
+                return Ok(());
+            }
+            let values = self.guarded(guard, |l| {
+                let three = l.const_i32(3);
+                let not_three = l.const_i32(!3);
+                let within = l.f.and(l.i32_ty, byte, three);
+                let aligned_byte = l.f.and(l.i32_ty, byte, not_three);
+                let aligned = l.byte_index(aligned_byte);
+                let p = l.f.access_chain(ptr_ty, var, &[aligned]);
+                let low = l.load_dword(p);
+                let shift = l.f.shl(l.i32_ty, within, three);
+                let mut x = l.f.shr_u(l.i32_ty, low, shift);
+                let ones = l.const_i32(if bits == 8 { 0xFF } else { 0xFFFF });
+                x = l.f.and(l.i32_ty, x, ones);
+                if signed {
+                    let up = l.const_i32(32 - bits);
+                    let t = l.f.shl(l.i32_ty, x, up);
+                    x = l.f.shr_s(l.i32_ty, t, up);
+                }
+                Ok(vec![(l.i32_ty, x)])
+            })?;
+            if let (Some(&x), Some(Operand::Vector { reg, .. })) = (values.first(), *dst) {
+                self.write_vec(inst, Reg::V(reg), x, guard)?;
+            }
+            return Ok(());
+        }
+        let (load, count) = scratch_shape(name).ok_or_else(|| unsupported_at(at, name))?;
+        if load {
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err(unsupported_at(at, "a scratch load result"));
+            };
+            let values = self.guarded(guard, |l| {
+                let mut out = Vec::new();
+                for k in 0..count {
+                    let idx = if k == 0 {
+                        first
+                    } else {
+                        let k = l.const_i32(k as u32);
+                        l.f.iadd(l.i32_ty, first, k)
+                    };
+                    let p = l.f.access_chain(ptr_ty, var, &[idx]);
+                    let x = l.load_dword(p);
+                    out.push((l.i32_ty, x));
+                }
+                Ok(out)
+            })?;
+            for (k, x) in values.into_iter().enumerate() {
+                self.write_vec(inst, Reg::V(reg + k as u8), x, guard)?;
+            }
+            return Ok(());
+        }
+        let d = data
+            .as_ref()
+            .ok_or_else(|| unsupported_at(at, "a scratch store value"))?;
+        let Operand::Vector { reg, .. } = *d else {
+            return Err(unsupported_at(at, "a scratch store value"));
+        };
+        let values: Vec<Id> = (0..count)
+            .map(|k| {
+                let v = inst
+                    .read(Reg::V(reg + k as u8))
+                    .ok_or_else(|| unsupported_at(at, "a scratch store value"))?;
+                self.get_i32(v)
+            })
+            .collect::<Result<_, _>>()?;
+        self.guarded(guard, |l| {
+            for (k, x) in values.into_iter().enumerate() {
+                let idx = if k == 0 {
+                    first
+                } else {
+                    let k = l.const_i32(k as u32);
+                    l.f.iadd(l.i32_ty, first, k)
+                };
+                let p = l.f.access_chain(ptr_ty, var, &[idx]);
+                l.store_dword(p, x);
+            }
+            Ok(Vec::new())
+        })?;
+        Ok(())
+    }
+
+    // ---- interpolation ----
+
+    /// The attribute variable a fetch reads, declared (and decorated) if the
+    /// interpolation raising did not name it.
+    fn attribute_var(&mut self, attribute: Attribute, flat: bool) -> Id {
+        let key = InputKey::Attribute(attribute.row);
+        if let Some(&var) = self.input_vars.get(&key) {
+            return var;
+        }
+        let var = self.declare_attribute(attribute);
+        if flat {
+            self.f.module().decorate(var, Decorate::Flat);
+        }
+        self.input_vars.insert(key, var);
+        self.push_interface(var);
+        var
+    }
+
+    /// `v_interp_*`: fetch the declared input at the location the raising
+    /// resolved. Vulkan does the interpolation the console's barycentrics
+    /// express, so the value the program computed is not read.
+    fn interp(&mut self, inst: &Inst, site: Site) -> Result<(), ShaderError> {
+        let at = inst.machine.offset;
+        let name = inst.name();
+        let (dst, _src) = match &inst.fields {
+            Fields::Vintrp { dst, src, .. } => (*dst, Some(*src)),
+            Fields::Valu(v) => {
+                if v.abs != 0 || v.neg != 0 {
+                    return Err(unsupported_at(at, "interpolation operand modifiers"));
+                }
+                (v.dst.ok_or_else(|| unsupported_at(at, "an interpolation"))?, v.src.get(1).copied())
+            }
+            _ => unreachable!(),
+        };
+        let Operand::Vector { reg, .. } = dst else {
+            return Err(unsupported_at(at, "an interpolation"));
+        };
+        let Some(interp) = self
+            .x
+            .io
+            .interps
+            .iter()
+            .find(|(s, _)| *s == site)
+            .map(|(_, i)| i.clone())
+        else {
+            // A p1 half the paired p2 replaces: its value is never read.
+            if self.x.io.interps.iter().any(|(_, i)| {
+                matches!(i, Interp::Interpolated { first, .. } if first.contains(&site))
+            }) {
+                let zero = self.const_i32(0);
+                return self.write_vec(inst, Reg::V(reg), zero, None);
+            }
+            return Err(unsupported_at(at, "the first half of an interpolation"));
+        };
+        let (attribute, flat) = match &interp {
+            Interp::Interpolated { attribute, .. } => (*attribute, false),
+            Interp::Vertex {
+                attribute,
+                vertex: 2,
+            } => (*attribute, true),
+            Interp::Vertex { .. } => {
+                return Err(unsupported_at(at, "a non-provoking vertex interpolation"));
+            }
+            Interp::Weighted { .. } => {
+                return Err(unsupported_at(
+                    at,
+                    "an interpolation with computed barycentrics",
+                ));
+            }
+        };
+        // A packed 16-bit input signature is a different host input type;
+        // the direct load would need `PerVertexKHR`/f16 locations.
+        if attribute.high {
+            return Err(unsupported_at(at, "a packed 16-bit interpolation half"));
+        }
+        if let StageIo::Ps { inputs, .. } = &self.x.native.io
+            && inputs
+                .iter()
+                .any(|i| i.row == attribute.row && (i.fp16 || i.pack2))
+        {
+            return Err(unsupported_at(at, "an interpolation of a 16-bit input"));
+        }
+        // One location cannot be both flat and smoothly interpolated in
+        // Vulkan; refuse the attribute when the program asks for both.
+        if flat
+            && self.x.io.interps.iter().any(|(_, i)| match i {
+                Interp::Interpolated { attribute: a, .. } => a.row == attribute.row,
+                _ => false,
+            })
+        {
+            return Err(unsupported_at(
+                at,
+                "an attribute read both flat and interpolated",
+            ));
+        }
+        let var = self.attribute_var(attribute, flat);
+        let v = self.f.load(self.v4_ty, var);
+        let ch = u32::from(attribute.channel);
+        let x = self.f.composite_extract(self.f32_ty, v, &[ch]);
+        let f16 = name.ends_with("_f16");
+        let bits = if f16 {
+            if flat {
+                // The flat dword holds both 16-bit halves of the channel.
+                let low = 2 * ch;
+                self.texel_pack(Component::Float, v, low, low + 1)?
+            } else {
+                let (h, v2h) = self.f16_types();
+                let h = self.f.f_convert(h, x);
+                let zero_f = self.f.constant_f32(0.0);
+                let zero = self.f.f_convert(h, zero_f);
+                let pair = self.f.composite_construct(v2h, &[h, zero]);
+                let u = self.f.bitcast(self.u32_ty, pair);
+                self.f.bitcast(self.i32_ty, u)
+            }
+        } else {
+            self.f.bitcast(self.i32_ty, x)
+        };
+        self.write_vec(inst, Reg::V(reg), bits, None)
+    }
+
+
     // ---- instruction lowering ----
 
     fn emit_inst(&mut self, b: usize, i: usize, inst: &Inst) -> Result<(), ShaderError> {
@@ -1579,14 +4826,18 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 }
             }
             Fields::Exp { .. } => self.export(b, i, inst),
+            Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
             Fields::Valu(_) => self.valu(inst),
             Fields::Sop { .. } => self.sop(inst),
-            Fields::Smem { .. }
-            | Fields::Ds { .. }
-            | Fields::Buffer { .. }
-            | Fields::Image { .. }
-            | Fields::Flat { .. }
-            | Fields::Vintrp { .. } => Err(unsupported_at(inst.machine.offset, name)),
+            Fields::Smem { .. } => self.smem(inst, (b, i)),
+            Fields::Buffer { .. } => self.buffer(inst, (b, i)),
+            Fields::Image { .. } if name.starts_with("image_bvh") => {
+                Err(unsupported_at(inst.machine.offset, name))
+            }
+            Fields::Image { .. } => self.image(inst, (b, i)),
+            Fields::Flat { .. } => self.flat_memory(inst, (b, i)),
+            Fields::Vintrp { .. } => self.interp(inst, (b, i)),
+            Fields::Ds { .. } => Err(unsupported_at(inst.machine.offset, name)),
         }
     }
 

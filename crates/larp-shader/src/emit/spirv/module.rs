@@ -85,7 +85,7 @@ enum TypeKey {
     Float { width: u32 },
     Vector { component: Id, count: u32 },
     Matrix { column: Id, count: u32 },
-    Image { sampled: Id, dim: Dim, depth: u32, arrayed: bool, ms: bool, sampled_tex: bool, format: ImageFormat },
+    Image { sampled: Id, dim: Dim, depth: u32, arrayed: bool, ms: bool, sampled_tex: u32, format: ImageFormat },
     Sampler,
     SampledImage { image: Id },
     Array { element: Id, length: Id },
@@ -399,7 +399,8 @@ impl Module {
     }
 
     /// OpTypeImage: `depth` is 0 (not depth), 1 (depth) or 2 (unknown);
-    /// `sampled` is 0 (unknown), 1 (sampled) or 2 (storage image).
+    /// `sampled_tex` is the `Sampled` operand: 1 (sampled image) or 2
+    /// (storage image; Vulkan refuses 0).
     #[allow(clippy::too_many_arguments)]
     pub fn image(
         &mut self,
@@ -408,7 +409,7 @@ impl Module {
         depth: u32,
         arrayed: bool,
         ms: bool,
-        sampled_tex: bool,
+        sampled_tex: u32,
         format: ImageFormat,
     ) -> Id {
         let key = TypeKey::Image { sampled, dim, depth, arrayed, ms, sampled_tex, format };
@@ -418,7 +419,7 @@ impl Module {
             depth,
             u32::from(arrayed),
             u32::from(ms),
-            u32::from(sampled_tex),
+            sampled_tex,
             format as u32,
         ];
         self.types.add(&mut self.ids, &mut self.declarations, key, Op::TypeImage, &operands)
