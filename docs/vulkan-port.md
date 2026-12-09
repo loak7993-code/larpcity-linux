@@ -212,6 +212,31 @@ subsystem at a time. The Win64 ABI is the cross-cutting prerequisite: title
 code and every HLE export use the Windows x64 convention, which is not the
 Linux default.
 
+## Semantics decisions
+
+- **List lifecycle:** `CreateCommandList` returns a recording list; `Reset`
+  resets and re-begins it on the allocator's behalf, `Close` ends it - the
+  observable D3D12 behaviour the host layer relies on.
+- **Barriers:** each resource carries its D3D12 state and Vulkan image
+  layout; `StateBefore == COMMON` is treated as D3D12's promotion hint, and
+  the tracked state wins. UAV and aliasing barriers become full memory
+  barriers.
+- **Queues and fences:** `ExecuteCommandLists` submits the recorded Vulkan
+  lists in order; `Signal`/`Wait` use timeline semaphores so a D3D12 fence
+  value means the same thing. Command buffers stay alive until their
+  submission's value completes.
+- **Descriptors:** root parameters bind through push descriptors (layouts
+  are made for them); descriptor-heap tables bind through descriptor
+  buffers where the layout allows it, with the CPU handle table standing in
+  for GPU addresses.
+- **Presentation:** the DXGI swap chain is a Vulkan swap chain on the X11
+  window; `GetBuffer` hands out a D3D12 resource over the acquired image,
+  `Present` barriers to `PRESENT_SRC`, submits with the acquire/present
+  semaphores and recreates on out-of-date.
+- **Shaders:** the host's DXIL containers are translated to SPIR-V at
+  pipeline creation; a shader outside the lowering leaves a stub pipeline
+  and one warning naming the op, never a panic.
+
 ## Risks
 
 - The descriptor model (free-indexed heap) needs descriptor buffers or
