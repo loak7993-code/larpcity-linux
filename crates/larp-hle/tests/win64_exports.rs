@@ -77,6 +77,22 @@ mod aggregate {
     pub use win64::make as make_win64;
 }
 
+/// An entry with a const parameter, as method tables have (`missing::<SLOT>`
+/// and the like): the wrapper must forward to the same instantiation.
+mod generic {
+    pub extern "system" fn scaled<const FACTOR: u64>(value: u64) -> u64 {
+        value * FACTOR
+    }
+
+    mod win64 {
+        larp_hle::hle_win64! {
+            fn scaled<const FACTOR: u64>(value: u64) -> u64;
+        }
+    }
+
+    pub use win64::scaled as scaled_win64;
+}
+
 /// An export as the title would reach it: looked up in the registry.
 fn export(dll: &str, name: &str) -> Option<usize> {
     larp_hle::registry()
@@ -113,6 +129,16 @@ fn a_large_return_goes_through_the_win64_sret_pointer() {
             second: 9
         }
     );
+}
+
+#[test]
+fn a_const_parameter_entry_keeps_its_instantiation() {
+    // `scaled::<3>` behind a Win64 entry point: 7 * 3, with the argument in
+    // RCX as the title passes it.
+    let seven: usize = 7;
+    let call: extern "win64" fn(u64) -> u64 = generic::scaled_win64::<3>;
+    assert_eq!(call(seven as u64), generic::scaled::<3>(seven as u64));
+    assert_eq!(call(seven as u64), 21);
 }
 
 #[test]

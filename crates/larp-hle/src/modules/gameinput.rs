@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleExport, HleModule};
+use crate::{HleModule, hle_export_win64_as};
 
 pub mod mouse;
 #[cfg(not(windows))]
@@ -768,7 +768,7 @@ impl Drop for Ref {
     }
 }
 
-type DeviceCallback = extern "system" fn(u64, *mut c_void, *const Device, u64, u32, u32);
+type DeviceCallback = extern "win64" fn(u64, *mut c_void, *const Device, u64, u32, u32);
 
 #[derive(Clone, Copy)]
 struct Registration {
@@ -1105,7 +1105,7 @@ type This = *const Object;
 type Out = *mut *const c_void;
 
 /// The DLL's only export (ordinal 1): the input object, static and shared.
-pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
+pub extern "win64" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::debug!("GameInputCreate: called");
     if out.is_null() {
         return E_INVALIDARG;
@@ -1142,21 +1142,21 @@ fn hand(out: Out, reading: Option<&Ref>) -> HRESULT {
     }
 }
 
-extern "system" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
+extern "win64" fn no_interface(_: *const c_void, _iid: *const c_void, out: Out) -> HRESULT {
     tracing::warn!("input: QueryInterface not implemented");
     fail(out, E_NOINTERFACE)
 }
 /// The input object and devices live as long as the process.
-extern "system" fn add_ref(_: *const c_void) -> u32 {
+extern "win64" fn add_ref(_: *const c_void) -> u32 {
     1
 }
 
-extern "system" fn timestamp(_: This) -> u64 {
+extern "win64" fn timestamp(_: This) -> u64 {
     stats::timestamp();
     now()
 }
 
-extern "system" fn current_reading(
+extern "win64" fn current_reading(
     this: This,
     kind: u32,
     device: *const Device,
@@ -1268,7 +1268,7 @@ fn relative(
     counted(&state, Some(index), found, false);
     hand(out, found)
 }
-extern "system" fn next_reading(
+extern "win64" fn next_reading(
     this: This,
     reference: *const Reading,
     kind: u32,
@@ -1277,7 +1277,7 @@ extern "system" fn next_reading(
 ) -> HRESULT {
     relative(this, reference, kind, device, out, true)
 }
-extern "system" fn previous_reading(
+extern "win64" fn previous_reading(
     this: This,
     reference: *const Reading,
     kind: u32,
@@ -1287,7 +1287,7 @@ extern "system" fn previous_reading(
     relative(this, reference, kind, device, out, false)
 }
 /// The device's reading at `time`, among those still kept.
-extern "system" fn temporal_reading(
+extern "win64" fn temporal_reading(
     this: This,
     time: u64,
     device: *const Device,
@@ -1317,7 +1317,7 @@ fn token(out: *mut u64) -> HRESULT {
 
 // shortcut: reading callbacks never run; the title registers none
 // (it polls).
-extern "system" fn register_reading(
+extern "win64" fn register_reading(
     _: This,
     _device: *const c_void,
     _kind: u32,
@@ -1334,7 +1334,7 @@ extern "system" fn register_reading(
 /// Enumeration reports the devices already there: blocking on the caller's
 /// thread before we return (the title registers holding a lock its callback
 /// takes again), asynchronous on the next poll.
-extern "system" fn register_device(
+extern "win64" fn register_device(
     this: This,
     device: *const Device,
     kind: u32,
@@ -1385,7 +1385,7 @@ extern "system" fn register_device(
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.
-extern "system" fn register_other(
+extern "win64" fn register_other(
     _: This,
     _device: *const c_void,
     _context: *mut c_void,
@@ -1400,13 +1400,13 @@ fn forget(this: This, token: u64) {
     state.callbacks.retain(|r| r.token != token);
     state.pending.retain(|e| e.registration.token != token);
 }
-extern "system" fn stop_callback(this: This, token: u64) {
+extern "win64" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
 /// Stops the callback, then waits up to `timeout` µs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
-extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
+extern "win64" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
     forget(this, token);
     let hub = hub(this);
     let me = std::thread::current().id();
@@ -1434,15 +1434,15 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
 }
 
 /// Dispatcher and aggregate device: no title of ours asks for them.
-extern "system" fn create_dispatcher(_: This, out: Out) -> HRESULT {
+extern "win64" fn create_dispatcher(_: This, out: Out) -> HRESULT {
     tracing::warn!("input: dispatcher not implemented");
     fail(out, E_NOTIMPL)
 }
-extern "system" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
+extern "win64" fn create_aggregate(_: This, _kind: u32, out: Out) -> HRESULT {
     tracing::warn!("input: aggregate device not implemented");
     fail(out, E_NOTIMPL)
 }
-extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
+extern "win64" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRESULT {
     if id.is_null() || out.is_null() {
         return fail(out, E_INVALIDARG);
     }
@@ -1459,10 +1459,10 @@ extern "system" fn find_by_id(this: This, id: *const [u8; 32], out: Out) -> HRES
 }
 /// Lookup by object, platform handle or platform string: our devices have
 /// none of these.
-extern "system" fn find_device(_: This, _value: *const c_void, out: Out) -> HRESULT {
+extern "win64" fn find_device(_: This, _value: *const c_void, out: Out) -> HRESULT {
     fail(out, DEVICE_NOT_FOUND)
 }
-extern "system" fn enable_oem_device(
+extern "win64" fn enable_oem_device(
     _: This,
     _vendor: u16,
     _product: u16,
@@ -1471,7 +1471,7 @@ extern "system" fn enable_oem_device(
 ) -> HRESULT {
     S_OK
 }
-extern "system" fn set_focus_policy(_: This, _policy: u32) {}
+extern "win64" fn set_focus_policy(_: This, _policy: u32) {}
 
 static INPUT: Table<22> = Table([
     no_interface as *const (),        // 0x00
@@ -1498,11 +1498,11 @@ static INPUT: Table<22> = Table([
     set_focus_policy as *const (),    // 0xa8
 ]);
 
-extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
+extern "win64" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
     unsafe { &(*this).info }
 }
-extern "system" fn device_status(this: *const Device) -> u32 {
+extern "win64" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.hub().state().slots[device.index].connected {
@@ -1514,7 +1514,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped. XInput has none; SDL drives them
 // (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
 // The title sends trigger levels in slot 0x50.
-extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
+extern "win64" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
     if device.index >= PADS {
@@ -1541,7 +1541,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
 }
 
 const RUMBLE_SET: u64 = 1 << 32;
-extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
+extern "win64" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
         "input device: method not implemented"
@@ -1577,10 +1577,10 @@ fn reading<'a>(this: *const Reading) -> &'a Reading {
     // SAFETY: a reading we handed out and the title still holds.
     unsafe { &*this }
 }
-extern "system" fn reading_add_ref(this: *const Reading) -> u32 {
+extern "win64" fn reading_add_ref(this: *const Reading) -> u32 {
     reading(this).refs.fetch_add(1, Ordering::Relaxed) + 1
 }
-extern "system" fn reading_release(this: *const Reading) -> u32 {
+extern "win64" fn reading_release(this: *const Reading) -> u32 {
     let left = reading(this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
         // SAFETY: the last reference is gone; `Ref::new` boxed it.
@@ -1588,10 +1588,10 @@ extern "system" fn reading_release(this: *const Reading) -> u32 {
     }
     left
 }
-extern "system" fn input_kind(this: *const Reading) -> u32 {
+extern "win64" fn input_kind(this: *const Reading) -> u32 {
     reading(this).kind()
 }
-extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
+extern "win64" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
     let reading = reading(this);
     if reading.kind() & kind != 0 {
         reading.sequence
@@ -1599,22 +1599,22 @@ extern "system" fn sequence_number(this: *const Reading, kind: u32) -> u64 {
         0
     }
 }
-extern "system" fn reading_timestamp(this: *const Reading) -> u64 {
+extern "win64" fn reading_timestamp(this: *const Reading) -> u64 {
     reading(this).timestamp
 }
-extern "system" fn reading_device(this: *const Reading, out: *mut *const Device) {
+extern "win64" fn reading_device(this: *const Reading, out: *mut *const Device) {
     if !out.is_null() {
         // SAFETY: checked non-null; devices need no reference.
         unsafe { out.write(reading(this).device) };
     }
 }
-extern "system" fn key_count(this: *const Reading) -> u32 {
+extern "win64" fn key_count(this: *const Reading) -> u32 {
     match &reading(this).value {
         Value::Keys(keys) => keys.len() as u32,
         Value::Pad(_) => 0,
     }
 }
-extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
+extern "win64" fn key_state(this: *const Reading, count: u32, out: *mut KeyState) -> u32 {
     let Value::Keys(keys) = &reading(this).value else {
         return 0;
     };
@@ -1626,7 +1626,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
     unsafe { std::ptr::copy_nonoverlapping(keys.as_ptr(), out, n) };
     n as u32
 }
-extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
+extern "win64" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
@@ -1637,7 +1637,7 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
     }
 }
 /// Kinds our devices do not have: no count, no state.
-extern "system" fn nothing(_: *const c_void) -> usize {
+extern "win64" fn nothing(_: *const c_void) -> usize {
     0
 }
 
@@ -1674,11 +1674,18 @@ pub(crate) fn module() -> HleModule {
         name: "gameinput",
         dlls: &["gameinput.dll"],
         // Titles import it by ordinal only.
-        exports: vec![HleExport {
-            name: "#1",
-            address: GameInputCreate as *const () as usize,
-        }],
+        exports: vec![hle_export_win64_as!("#1", GameInputCreate)],
     }
+}
+
+/// Win64 entry points of the title-visible functions above. `GameInputCreate`
+/// and every method of the objects it hands out are declared with the Win64
+/// ABI the title calls them with, on Linux as on Windows; this module names
+/// the export entry point for
+/// [`hle_export_win64_as!`](crate::hle_export_win64_as).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    pub use super::GameInputCreate;
 }
 
 /// Host input: XInput pads, the keyboard while our process has focus.

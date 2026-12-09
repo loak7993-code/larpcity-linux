@@ -69,4 +69,76 @@ macro_rules! hle_win64 {
             }
         )*
     };
+    // Entries with a const parameter (`missing::<SLOT>`), forwarding to the
+    // same instantiation of the generic implementation.
+    (
+        $(
+            $(#[$meta:meta])*
+            fn $name:ident < $(const $param:ident : $pty:ty),+ > ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;
+        )*
+    ) => {
+        $(
+            $(#[$meta])*
+            #[allow(non_snake_case)]
+            pub extern "win64" fn $name<$(const $param: $pty),+>($($arg: $ty),*) $(-> $ret)? {
+                super::$name::<$($param),+>($($arg),*)
+            }
+        )*
+    };
+}
+
+/// The title-visible entry point of the implementation `$f`.
+///
+/// On Linux x86-64 that is its Win64 wrapper (`win64::$f`, declared with
+/// [`hle_win64!`](crate::hle_win64)); elsewhere the implementation itself,
+/// which already uses the Windows ABI. For method-table entries and raw
+/// addresses that [`hle_export_win64!`](crate::hle_export_win64) does not
+/// cover.
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+#[macro_export]
+macro_rules! hle_entry {
+    ($f:ident) => {
+        win64::$f
+    };
+    ($f:ident :: < $($arg:tt)* >) => {
+        win64::$f::<$($arg)*>
+    };
+}
+
+/// See the Linux definition: the implementation itself.
+#[cfg(not(all(not(windows), target_arch = "x86_64")))]
+#[macro_export]
+macro_rules! hle_entry {
+    ($f:ident) => {
+        $f
+    };
+    ($f:ident :: < $($arg:tt)* >) => {
+        $f::<$($arg)*>
+    };
+}
+
+/// [`hle_export_win64!`](crate::hle_export_win64) for an export whose
+/// imported name (`$name`) differs from the implementation's Rust name, or
+/// which is imported by ordinal.
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+#[macro_export]
+macro_rules! hle_export_win64_as {
+    ($name:literal, $f:ident) => {
+        $crate::HleExport {
+            name: $name,
+            address: win64::$f as *const () as usize,
+        }
+    };
+}
+
+/// See the Linux definition: the implementation itself.
+#[cfg(not(all(not(windows), target_arch = "x86_64")))]
+#[macro_export]
+macro_rules! hle_export_win64_as {
+    ($name:literal, $f:ident) => {
+        $crate::HleExport {
+            name: $name,
+            address: $f as *const () as usize,
+        }
+    };
 }

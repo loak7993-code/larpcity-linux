@@ -310,7 +310,9 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH
         filter => {
-            type Filter = extern "system" fn(*const c_void) -> i32;
+            // The title's filter is Win64 code on Linux too (and
+            // `extern "system"` is the same ABI on Windows).
+            type Filter = extern "win64" fn(*const c_void) -> i32;
             // SAFETY: the title registered this filter.
             let filter: Filter = unsafe { std::mem::transmute(filter) };
             filter(info)
@@ -428,7 +430,7 @@ pub fn set_title_args(exe: &std::path::Path, args: &[String]) {
 pub extern "C" fn __p___argc() -> *mut i32 {
     match TITLE_ARGS.get() {
         Some(args) => args.argc as *mut i32,
-        None => host!("ucrtbase.dll", "__p___argc": extern "C" fn() -> *mut i32)(),
+        None => host!("ucrtbase.dll", "__p___argc": extern "win64" fn() -> *mut i32)(),
     }
 }
 
@@ -437,7 +439,7 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut std::ffi::c_char {
     match TITLE_ARGS.get() {
         Some(args) => args.argv as *mut *mut *mut std::ffi::c_char,
         None => {
-            host!("ucrtbase.dll", "__p___argv": extern "C" fn() -> *mut *mut *mut std::ffi::c_char)()
+            host!("ucrtbase.dll", "__p___argv": extern "win64" fn() -> *mut *mut *mut std::ffi::c_char)()
         }
     }
 }

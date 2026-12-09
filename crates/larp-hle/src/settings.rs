@@ -1179,7 +1179,9 @@ pub unsafe fn asking(manager: usize) {
     // not keep it.
     let changed = unsafe {
         let vtable = *(manager as *const usize);
-        let set: extern "system" fn(usize, usize) -> u8 =
+        // The title's settings manager is Win64 code (and `extern "system"`
+        // is the same ABI on Windows).
+        let set: extern "win64" fn(usize, usize) -> u8 =
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };

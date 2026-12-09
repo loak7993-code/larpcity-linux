@@ -4,14 +4,15 @@
 
 use std::ffi::c_void;
 
-use larp_gpu::device;
+use larp_gpu::device::{self, configure_virtual_memory};
 use larp_gpu::object::{HRESULT, Iid, Object};
+use larp_gpu::root::{create_deserializer, serialize, serialize_versioned};
 
-use crate::{HleExport, HleModule};
+use crate::{HleExport, HleModule, hle_export_win64_as};
 
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
-extern "system" fn create_device(
+extern "win64" fn create_device(
     adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -68,33 +69,35 @@ pub(crate) fn module() -> HleModule {
         name: "d3d12x",
         dlls: &["d3d12_xs.dll"],
         exports: vec![
-            HleExport {
-                name: "D3D12ConfigureVirtualMemoryX",
-                address: device::configure_virtual_memory as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12XboxCreateDevice",
-                address: create_device as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12SerializeRootSignature",
-                address: larp_gpu::root::serialize as *const () as usize,
-            },
-            HleExport {
-                name: "D3D12SerializeVersionedRootSignature",
-                address: larp_gpu::root::serialize_versioned as *const () as usize,
-            },
+            hle_export_win64_as!("D3D12ConfigureVirtualMemoryX", configure_virtual_memory),
+            hle_export_win64_as!("D3D12XboxCreateDevice", create_device),
+            hle_export_win64_as!("D3D12SerializeRootSignature", serialize),
+            hle_export_win64_as!("D3D12SerializeVersionedRootSignature", serialize_versioned),
             // The AMD upscaler's (Series S).
-            HleExport {
-                name: "D3D12CreateRootSignatureDeserializer",
-                address: larp_gpu::root::create_deserializer as *const () as usize,
-            },
+            hle_export_win64_as!("D3D12CreateRootSignatureDeserializer", create_deserializer),
             // A data import: the title reads the id at this address.
             HleExport {
                 name: "IID_ID3D12Device",
                 address: (&raw const device::IID) as usize,
             },
         ],
+    }
+}
+
+/// Win64 entry points of the exports above: each repeats its export's exact
+/// prototype and forwards to the implementation (`larp-gpu`'s for the
+/// serializers and virtual memory), so the title's arguments are placed by
+/// the Win64 rules no matter how the implementation is declared.
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn configure_virtual_memory(config: *mut larp_gpu::device::VirtualMemory) -> HRESULT;
+        fn create_device(adapter: *const c_void, parameters: *const u32, iid: *const Iid, out: *mut *const Object) -> HRESULT;
+        fn serialize(desc: *const larp_gpu::root::Desc, version: u32, blob: *mut *mut c_void, error: *mut *mut c_void) -> HRESULT;
+        fn serialize_versioned(desc: *const larp_gpu::root::VersionedDesc, blob: *mut *mut c_void, error: *mut *mut c_void) -> HRESULT;
+        fn create_deserializer(blob: *const u8, size: usize, iid: *const Iid, out: *mut *mut c_void) -> HRESULT;
     }
 }
 

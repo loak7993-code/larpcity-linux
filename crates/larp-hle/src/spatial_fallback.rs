@@ -38,8 +38,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// - `r9d`: `device_changed` flag (`0` or `1`)
 /// - `[rsp+0x28]`: `config` pointer
 /// - `eax`: `1` on success, `0` on failure
+/// The title's function is Win64 code on Linux too (and `extern "system"`
+/// is the same ABI on Windows).
 pub type SpatialInitFn =
-    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, *const c_void) -> u32;
+    unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, *const c_void) -> u32;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static FORCE_STEREO_ADDR: AtomicUsize = AtomicUsize::new(0);
@@ -170,7 +172,7 @@ where
     ret
 }
 
-unsafe extern "system" fn hook_spatial_init(
+unsafe extern "win64" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
     headphones: u32,
