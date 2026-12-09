@@ -1,16 +1,18 @@
 //! `Win32::UI::WindowsAndMessaging` and `Win32::UI::Input::KeyboardAndMouse`:
 //! windows, messages and the keyboard.
 //!
-//! There is no window system behind this yet (no X11 or Wayland client
-//! here): a window handle is an id in a process-wide table, and the message
-//! loop, posted messages and window styles behave as Windows' do while
-//! nothing is drawn. The keyboard is not read, and every window call is a
-//! local bookkeeping one.
+//! A window handle is an id in a process-wide table, and the message loop,
+//! posted messages and window styles behave as Windows' do. On Linux each
+//! window is also a real X11 window ([`larp_window::Window`], opened when a
+//! display is reachable), so an `HWND` names a live window a Vulkan surface
+//! can be made on; without a display the table entry still exists and
+//! nothing is drawn. The keyboard is not read, and the remaining window
+//! calls are local bookkeeping.
 
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 // The `windows` face: `PCWSTR` is the newtype, as in the real crate.
 use crate::core::PCWSTR;
@@ -202,7 +204,6 @@ pub const SW_SHOW: SHOW_WINDOW_CMD = SHOW_WINDOW_CMD(5);
 pub const SW_HIDE: SHOW_WINDOW_CMD = SHOW_WINDOW_CMD(0);
 
 /// One window of this process.
-#[derive(Clone)]
 struct Window {
     visible: bool,
     client: (i32, i32),
@@ -211,6 +212,30 @@ struct Window {
     placement: WINDOWPLACEMENT,
     procedure: WNDPROC,
     title: Vec<u16>,
+    /// The X11 window behind the handle, when a display connection could be
+    /// opened. Shared with any swap chain presenting to the handle, which
+    /// keeps the connection alive while its Vulkan surface exists.
+    native: Option<Arc<NativeWindow>>,
+}
+
+/// The X11 window (and the display connection it owns) behind an `HWND`.
+pub struct NativeWindow(larp_window::Window);
+
+// SAFETY: every use of the window, including its Xlib connection, happens
+// under the window table's mutex (or through a swap chain that holds this
+// same mutex-serialized object), so no two threads touch the connection at
+// once; the value is moved between owners, never shared concurrently.
+unsafe impl Send for NativeWindow {}
+// SAFETY: as `Send`: shared access only reads the Xlib handles (under the
+// table's lock) or presents through the Vulkan swap chain, which serializes
+// its own Xlib use; the window is not mutated through a shared reference.
+unsafe impl Sync for NativeWindow {}
+
+impl NativeWindow {
+    /// The X11 window's client size.
+    pub fn size(&self) -> (u32, u32) {
+        self.0.size()
+    }
 }
 
 /// The process's windows, by handle id.
@@ -362,6 +387,9 @@ pub unsafe fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> crate::core::Result<
 }
 
 /// Makes a window, from a class registered with [`RegisterClassExW`].
+///
+/// On Linux the window is also opened on the X server when a display is
+/// reachable; otherwise the handle only lives in the window table, as before.
 #[allow(clippy::too_many_arguments)]
 /// # Safety
 /// `class_name` and `window_name` must be NUL-terminated wide strings; the other pointers are stored or ignored, never freed.
@@ -379,24 +407,40 @@ pub unsafe fn CreateWindowExW(
     instance: Option<HINSTANCE>,
     param: Option<*const core::ffi::c_void>,
 ) -> crate::core::Result<HWND> {
-    let _ = (x, y, parent, menu, instance, param, window_name);
+    let _ = (x, y, parent, menu, instance, param);
     let procedure = classes()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&wide_to_vec(class_name))
         .copied()
         .flatten();
+    // `CW_USEDEFAULT` asks the system to choose; a real window needs a size.
+    let width = if width == CW_USEDEFAULT { 1280 } else { width.max(1) };
+    let height = if height == CW_USEDEFAULT { 720 } else { height.max(1) };
+    let title = wide_to_vec(window_name);
+    let class = wide_to_vec(class_name);
+    let caption = if title.is_empty() {
+        String::from_utf16_lossy(&class)
+    } else {
+        String::from_utf16_lossy(&title)
+    };
+    // The X11 window is best effort: a process without a display (a test,
+    // a server) still gets a working handle and message queue.
+    let native = larp_window::Window::new(&caption, width as u32, height as u32)
+        .ok()
+        .map(|window| Arc::new(NativeWindow(window)));
     let handle = next_window();
     windows().lock().unwrap_or_else(|e| e.into_inner()).insert(
         handle,
         Window {
             visible: style.contains(WS_VISIBLE),
-            client: (width.max(0), height.max(0)),
+            client: (width, height),
             style: style.0 as isize,
             ex_style: ex_style.0 as isize,
             placement: WINDOWPLACEMENT::default(),
             procedure,
-            title: wide_to_vec(window_name),
+            title,
+            native,
         },
     );
     Ok(HWND(handle as *mut core::ffi::c_void))
@@ -420,7 +464,7 @@ pub unsafe fn RegisterClassExW(class: *const WNDCLASSEXW) -> u16 {
     1
 }
 
-/// Destroys a window.
+/// Destroys a window (on Linux, also its X11 window and display connection).
 ///
 /// # Safety
 /// The handle is only looked up in the window table; no pointer is dereferenced.
@@ -428,9 +472,10 @@ pub unsafe fn DestroyWindow(hwnd: HWND) -> BOOL {
     let removed = windows()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&id(hwnd))
-        .is_some();
-    if removed {
+        .remove(&id(hwnd));
+    if removed.is_some() {
+        // The X11 window closes here, outside the table's lock.
+        drop(removed);
         queue().1.notify_all();
         TRUE
     } else {
@@ -671,7 +716,7 @@ pub unsafe fn DispatchMessageW(message: *const MSG) -> LRESULT {
     }
 }
 
-/// A window's title (kept, not drawn).
+/// A window's title (kept; the X11 title is set when the window is made).
 ///
 /// # Safety
 /// `text` must be a NUL-terminated wide string.
@@ -749,6 +794,46 @@ pub unsafe fn SendMessageW(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPA
         Some(procedure) => unsafe { procedure(hwnd, message, wparam, lparam) },
         None => LRESULT(0),
     }
+}
+
+/// The window-system instance extensions an `HWND`'s window needs before a
+/// Vulkan surface can be made on it.
+///
+/// Empty when the window has no X11 connection (no display was reachable),
+/// which callers read as "cannot present here".
+pub fn instance_extensions(hwnd: HWND) -> Vec<&'static std::ffi::CStr> {
+    let windows = windows().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(native) = windows
+        .get(&id(hwnd))
+        .and_then(|window| window.native.as_ref())
+    else {
+        return Vec::new();
+    };
+    let (window, display) = native.0.raw_handles();
+    larp_vk::swapchain::required_instance_extensions(&window, &display)
+}
+
+/// The X11 window behind an `HWND`, shared so a swap chain can keep the
+/// display connection alive while its Vulkan surface exists.
+pub fn native_window(hwnd: HWND) -> Option<Arc<NativeWindow>> {
+    windows()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id(hwnd))
+        .and_then(|window| window.native.clone())
+}
+
+/// Makes a Vulkan surface for an `HWND`'s X11 window on `instance`.
+///
+/// `None` when the window has no X11 connection or the instance was not
+/// made with the extensions [`instance_extensions`] asks for.
+pub fn create_surface(
+    hwnd: HWND,
+    instance: &larp_vk::instance::Instance,
+) -> Option<larp_vk::swapchain::Surface> {
+    let native = native_window(hwnd)?;
+    let (window, display) = native.0.raw_handles();
+    larp_vk::swapchain::Surface::new(instance, &window, &display).ok()
 }
 
 /// The keyboard: `GetAsyncKeyState`, as `windows` spells it.

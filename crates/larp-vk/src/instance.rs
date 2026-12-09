@@ -15,20 +15,24 @@ use crate::{REQUIRED_API, Result};
 pub struct InstanceOptions {
     /// Extra instance extensions (surface extensions, for a window).
     pub extensions: Vec<&'static CStr>,
+    /// Extensions enabled when the loader offers them, for the
+    /// window-system surface extensions a windowed app needs without asking.
+    pub optional_extensions: Vec<&'static CStr>,
     /// Turn on the validation layer (and debug output) when it is
     /// installed. Also read from `LARP_VK_VALIDATION`.
     pub validation: bool,
 }
 
 impl InstanceOptions {
-    /// Options with no extensions, validation on when `LARP_VK_VALIDATION`
-    /// says so.
+    /// Options with the platform's surface extensions when available, and
+    /// validation on when `LARP_VK_VALIDATION` says so.
     pub fn from_env() -> Self {
         let validation = std::env::var("LARP_VK_VALIDATION")
             .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
             .unwrap_or(false);
         Self {
             extensions: Vec::new(),
+            optional_extensions: platform_surface_extensions(),
             validation,
         }
     }
@@ -40,6 +44,24 @@ impl InstanceOptions {
     }
 }
 
+/// The window-system surface extensions of the platform, so an app that
+/// made a window can present even when it did not name them itself (the
+/// loader filters out the ones the driver does not have).
+fn platform_surface_extensions() -> Vec<&'static CStr> {
+    if cfg!(target_os = "linux") {
+        vec![
+            vk::KHR_SURFACE_NAME,
+            vk::KHR_XLIB_SURFACE_NAME,
+            vk::KHR_XCB_SURFACE_NAME,
+            vk::KHR_WAYLAND_SURFACE_NAME,
+        ]
+    } else if cfg!(windows) {
+        vec![vk::KHR_SURFACE_NAME, vk::KHR_WIN32_SURFACE_NAME]
+    } else {
+        Vec::new()
+    }
+}
+
 struct InstanceInner {
     entry: ash::Entry,
     instance: ash::Instance,
@@ -47,6 +69,8 @@ struct InstanceInner {
     debug_loader: Option<ash::ext::debug_utils::Instance>,
     api_version: u32,
     validation: bool,
+    /// The instance extensions that were enabled.
+    extensions: Vec<String>,
 }
 
 impl Drop for InstanceInner {
@@ -124,17 +148,33 @@ impl Instance {
         };
 
         let mut extensions: Vec<*const c_char> = Vec::new();
+        let mut enabled: Vec<String> = Vec::new();
+        let mut enable = |extension: &'static CStr| {
+            let name = extension.to_string_lossy().into_owned();
+            if !enabled.contains(&name) {
+                enabled.push(name);
+                extensions.push(extension.as_ptr());
+            }
+        };
         for extension in &options.extensions {
             anyhow::ensure!(
                 extension_available(extension),
                 "instance extension {} is not available",
                 extension.to_string_lossy()
             );
-            extensions.push(extension.as_ptr());
+            enable(extension);
+        }
+        // The optional ones are the window-system surface extensions: a
+        // headless loader may lack some, and a windowed app only needs the
+        // ones its window handle speaks.
+        for extension in &options.optional_extensions {
+            if extension_available(extension) {
+                enable(extension);
+            }
         }
         let debug_utils = validation && extension_available(c"VK_EXT_debug_utils");
         if debug_utils {
-            extensions.push(c"VK_EXT_debug_utils".as_ptr());
+            enable(c"VK_EXT_debug_utils");
         }
 
         let layers: Vec<*const c_char> = if validation {
@@ -188,6 +228,7 @@ impl Instance {
                 debug_loader,
                 api_version,
                 validation,
+                extensions: enabled,
             }),
         })
     }
@@ -195,6 +236,11 @@ impl Instance {
     /// The raw instance.
     pub fn handle(&self) -> vk::Instance {
         self.inner.instance.handle()
+    }
+
+    /// Whether an instance extension was enabled.
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.inner.extensions.iter().any(|extension| extension == name)
     }
 
     /// The ash instance.

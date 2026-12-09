@@ -337,11 +337,17 @@ impl Device {
         features.device_fault = enable(vk::EXT_DEVICE_FAULT_NAME, true);
         features.diagnostic_checkpoints = enable(vk::NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_NAME, true);
         features.sampler_filter_minmax = enable(vk::EXT_SAMPLER_FILTER_MINMAX_NAME, true);
-        // Swapchain comes from the surface side.
-        if options.surface.is_some() {
-            let wanted = c"VK_KHR_swapchain";
-            anyhow::ensure!(has("VK_KHR_swapchain"), "a surface needs VK_KHR_swapchain");
-            extensions.push(wanted);
+        // Swapchain comes from the surface side: enabled when the instance
+        // can make surfaces at all, so a window can be presented to even
+        // when the device was made before its surface existed.
+        if options.surface.is_some() || instance.has_extension("VK_KHR_surface") {
+            anyhow::ensure!(
+                options.surface.is_none() || has("VK_KHR_swapchain"),
+                "a surface needs VK_KHR_swapchain"
+            );
+            if has("VK_KHR_swapchain") {
+                extensions.push(c"VK_KHR_swapchain");
+            }
         }
         for extra in &options.extensions {
             if !extensions.contains(extra) && has(&extra.to_string_lossy()) {

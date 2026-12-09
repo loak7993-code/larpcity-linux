@@ -283,22 +283,16 @@ impl IDXGIAdapter {
         unimplemented!("IDXGIAdapter::CheckInterfaceSupport")
     }
     pub unsafe fn GetDesc1(&self) -> crate::core::Result<DXGI_ADAPTER_DESC1> {
-        Err(crate::core::Error::from_hresult(E_FAIL))
+        crate::dxgi::adapter_desc1(self)
     }
     pub unsafe fn QueryVideoMemoryInfo(&self, nodeindex: u32, memorysegmentgroup: DXGI_MEMORY_SEGMENT_GROUP, pvideomemoryinfo: *mut DXGI_QUERY_VIDEO_MEMORY_INFO) -> crate::core::Result<()> {
-        // TODO(port): adapter objects over the Vulkan physical devices.
-        let _ = (nodeindex, memorysegmentgroup);
-        if !pvideomemoryinfo.is_null() {
-            // SAFETY: the caller's out pointer.
-            unsafe { *pvideomemoryinfo = DXGI_QUERY_VIDEO_MEMORY_INFO::default() };
-        }
-        Err(crate::core::Error::from_hresult(E_FAIL))
+        crate::dxgi::adapter_memory_info(self, nodeindex, memorysegmentgroup, pvideomemoryinfo)
     }
 }
 
 impl IDXGIAdapter1 {
     pub unsafe fn GetDesc1(&self) -> crate::core::Result<DXGI_ADAPTER_DESC1> {
-        Err(crate::core::Error::from_hresult(E_FAIL))
+        crate::dxgi::adapter_desc1(self)
     }
     /// Output `index` of the adapter.
     ///
@@ -314,15 +308,10 @@ impl IDXGIAdapter3 {
         unimplemented!("IDXGIAdapter3::CheckInterfaceSupport")
     }
     pub unsafe fn GetDesc1(&self) -> crate::core::Result<DXGI_ADAPTER_DESC1> {
-        Err(crate::core::Error::from_hresult(E_FAIL))
+        crate::dxgi::adapter_desc1(self)
     }
     pub unsafe fn QueryVideoMemoryInfo(&self, nodeindex: u32, memorysegmentgroup: DXGI_MEMORY_SEGMENT_GROUP, pvideomemoryinfo: *mut DXGI_QUERY_VIDEO_MEMORY_INFO) -> crate::core::Result<()> {
-        let _ = (nodeindex, memorysegmentgroup);
-        if !pvideomemoryinfo.is_null() {
-            // SAFETY: the caller's out pointer.
-            unsafe { *pvideomemoryinfo = DXGI_QUERY_VIDEO_MEMORY_INFO::default() };
-        }
-        Err(crate::core::Error::from_hresult(E_FAIL))
+        crate::dxgi::adapter_memory_info(self, nodeindex, memorysegmentgroup, pvideomemoryinfo)
     }
 }
 
@@ -340,26 +329,30 @@ impl IDXGIFactory2 {
     where
         P0: crate::core::Param<crate::core::IUnknown>,
         P4: crate::core::Param<IDXGIOutput>, {
-        // TODO(port): swap chains over the Vulkan surface (`larp_vk::swapchain`).
-        let _ = (pdevice, hwnd, pdesc, pfullscreendesc, prestricttooutput);
-        Err(crate::core::Error::from_hresult(crate::Win32::Foundation::E_FAIL))
+        // SAFETY: the pointers, when given, are the caller's live ones.
+        unsafe {
+            crate::dxgi::create_swap_chain_for_hwnd(
+                self,
+                pdevice.param(),
+                hwnd,
+                pdesc,
+                pfullscreendesc,
+                prestricttooutput.param(),
+            )
+        }
     }
 }
 
 impl IDXGIFactory1 {
     /// Adapter `index` of the factory.
-    ///
-    /// Stub: the facade has no adapter objects yet, so no adapter is found
-    /// (callers stop enumerating).
     pub unsafe fn EnumAdapters1(&self, adapter: u32) -> crate::core::Result<IDXGIAdapter1> {
-        let _ = adapter;
-        // TODO: adapter objects over the Vulkan adapters (`larp-vk`).
-        Err(crate::core::Error::from_hresult(crate::Win32::Foundation::E_FAIL))
+        crate::dxgi::factory_adapter(self, adapter)
     }
 
     /// Ties a window to the factory's swap chain presents.
     ///
-    /// Stub: there is no window system, so there is nothing to associate.
+    /// The Vulkan presentation engine owns the window association; DXGI's
+    /// Alt+Enter handling has no counterpart to disable, so this is a no-op.
     pub unsafe fn MakeWindowAssociation(
         &self,
         windowhandle: crate::Win32::Foundation::HWND,
@@ -372,14 +365,10 @@ impl IDXGIFactory1 {
 
 impl IDXGIFactory4 {
     /// The adapter of `luid`.
-    ///
-    /// Stub, as [`IDXGIFactory1::EnumAdapters1`].
     pub unsafe fn EnumAdapterByLuid<T>(&self, luid: crate::Win32::Foundation::LUID) -> crate::core::Result<T>
     where
         T: crate::core::FromObject, {
-        let _ = luid;
-        // TODO: adapter objects over the Vulkan adapters (`larp-vk`).
-        Err(crate::core::Error::from_hresult(crate::Win32::Foundation::E_FAIL))
+        crate::dxgi::factory_adapter_by_luid(self, luid)
     }
 }
 
@@ -397,14 +386,10 @@ impl IDXGIFactory5 {
 
 impl IDXGIFactory6 {
     /// The adapter at `index` in the order of `gpu_preference`.
-    ///
-    /// Stub, as [`IDXGIFactory1::EnumAdapters1`].
     pub unsafe fn EnumAdapterByGpuPreference<T>(&self, index: u32, gpu_preference: DXGI_GPU_PREFERENCE) -> crate::core::Result<T>
     where
         T: crate::core::FromObject, {
-        let _ = (index, gpu_preference);
-        // TODO: adapter objects over the Vulkan adapters (`larp-vk`).
-        Err(crate::core::Error::from_hresult(crate::Win32::Foundation::E_FAIL))
+        crate::dxgi::factory_adapter_by_preference(self, index, gpu_preference)
     }
 }
 
@@ -412,10 +397,10 @@ impl IDXGISwapChain3 {
     pub unsafe fn GetBuffer<T>(&self, buffer: u32) -> crate::core::Result<T>
     where
         T: crate::core::FromObject, {
-        unimplemented!("IDXGISwapChain3::GetBuffer")
+        crate::dxgi::swapchain_buffer(self, buffer)
     }
     pub unsafe fn GetCurrentBackBufferIndex(&self) -> u32 {
-        unimplemented!("IDXGISwapChain3::GetCurrentBackBufferIndex")
+        crate::dxgi::swapchain_current_index(self)
     }
     /// The object behind the swap chain (its factory, or its device).
     ///
@@ -427,13 +412,13 @@ impl IDXGISwapChain3 {
         crate::Win32::Graphics::Direct3D12::make_marker()
     }
     pub unsafe fn Present(&self, syncinterval: u32, flags: DXGI_PRESENT) -> crate::core::HRESULT {
-        unimplemented!("IDXGISwapChain3::Present")
+        crate::dxgi::swapchain_present(self, syncinterval, flags)
     }
     pub unsafe fn ResizeBuffers(&self, buffercount: u32, width: u32, height: u32, newformat: crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, swapchainflags: DXGI_SWAP_CHAIN_FLAG) -> crate::core::Result<()> {
-        unimplemented!("IDXGISwapChain3::ResizeBuffers")
+        crate::dxgi::swapchain_resize(self, buffercount, width, height, newformat, swapchainflags)
     }
     pub unsafe fn SetColorSpace1(&self, colorspace: crate::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_TYPE) -> crate::core::Result<()> {
-        unimplemented!("IDXGISwapChain3::SetColorSpace1")
+        crate::dxgi::swapchain_color_space(self, colorspace)
     }
 }
 

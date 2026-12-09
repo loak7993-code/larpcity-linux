@@ -113,13 +113,30 @@ impl QueueState {
         signals: &[(vk::Semaphore, u64)],
         keep: Vec<Arc<Object>>,
     ) -> Result<()> {
+        self.submit_with(commands, &[], signals, &[], &[], keep)
+            .map(|_| ())
+    }
+
+    /// Submits `commands` with timeline waits/signals and binary semaphores
+    /// (the swapchain's acquire and present), returning the queue timeline
+    /// value that ends the submission.
+    #[allow(clippy::too_many_arguments)]
+    fn submit_with(
+        &self,
+        commands: &[vk::CommandBuffer],
+        waits: &[larp_vk::device::SemaphoreWait],
+        signals: &[(vk::Semaphore, u64)],
+        binary_waits: &[vk::Semaphore],
+        binary_signals: &[vk::Semaphore],
+        keep: Vec<Arc<Object>>,
+    ) -> Result<u64> {
         self.reap();
-        let waits: Vec<PendingWait> = {
+        let pending_waits: Vec<PendingWait> = {
             let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             std::mem::take(&mut pending.waits)
         };
-        let mut timeline_waits = Vec::new();
-        for wait in &waits {
+        let mut timeline_waits: Vec<larp_vk::device::SemaphoreWait> = waits.to_vec();
+        for wait in &pending_waits {
             if let Kind::Fence(state) = &wait.fence.kind {
                 timeline_waits.push(larp_vk::device::SemaphoreWait {
                     semaphore: state.timeline.handle(),
@@ -144,7 +161,14 @@ impl QueueState {
             });
         }
         self.device
-            .submit(self.queue(), &timeline_waits, &timeline_signals, &[], &[], commands)
+            .submit(
+                self.queue(),
+                &timeline_waits,
+                &timeline_signals,
+                binary_waits,
+                binary_signals,
+                commands,
+            )
             .map_err(|_| Error::from_hresult(E_FAIL))?;
         // Every submission is kept until its timeline value completes: that
         // is what "in flight" means for the idle test.
@@ -152,7 +176,7 @@ impl QueueState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((value, keep));
-        Ok(())
+        Ok(value)
     }
 }
 
@@ -185,6 +209,38 @@ impl ID3D12CommandQueue {
     /// The queue type.
     pub fn kind(&self) -> D3D12_COMMAND_LIST_TYPE {
         queue_state(self).kind()
+    }
+
+    /// The Vulkan device this queue runs on.
+    pub fn vulkan_device(&self) -> Device {
+        queue_state(self).device.clone()
+    }
+
+    /// The Vulkan queue this D3D12 queue maps to.
+    pub fn vulkan_queue(&self) -> &larp_vk::device::Queue {
+        queue_state(self).queue()
+    }
+
+    /// Submits `commands` waiting on and signalling binary semaphores (a
+    /// swapchain's acquire and present), returning the queue timeline value
+    /// that ends the submission; [`Self::wait_submission`] waits for it
+    /// before the command buffers are reused.
+    pub fn submit_binary(
+        &self,
+        waits: &[vk::Semaphore],
+        signals: &[vk::Semaphore],
+        commands: &[vk::CommandBuffer],
+    ) -> Result<u64> {
+        queue_state(self).submit_with(commands, &[], &[], waits, signals, Vec::new())
+    }
+
+    /// Waits on the CPU until a submission of this queue completes (ten
+    /// seconds, so a stuck GPU fails the call instead of hanging forever).
+    pub fn wait_submission(&self, value: u64) -> bool {
+        queue_state(self)
+            .timeline
+            .wait(value, 10_000_000_000)
+            .unwrap_or(false)
     }
 
     /// Signals `fence` to `value` after everything submitted so far.

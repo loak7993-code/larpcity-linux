@@ -26,11 +26,13 @@ use crate::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
     D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-    D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    D3D12_TEXTURE_LAYOUT_UNKNOWN,
 };
-use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use crate::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use crate::core::{Error, Result};
 
 use super::d3d12_format::{aspect, is_depth, is_typeless, vk_format};
@@ -50,6 +52,16 @@ pub enum ImageBacking {
     Committed(Image),
     /// An image placed in a heap.
     Placed(PlacedImage),
+    /// One image of a swapchain. The swapchain owns the image and the view
+    /// (it frees them when it is recreated or dropped), so this backing
+    /// never destroys them; it only names them for the D3D12 interface.
+    #[allow(dead_code)]
+    Swapchain {
+        image: vk::Image,
+        view: vk::ImageView,
+        format: DXGI_FORMAT,
+        extent: vk::Extent2D,
+    },
 }
 
 /// What a resource is on the Vulkan side.
@@ -71,6 +83,7 @@ impl Backing {
         match self {
             Backing::Image(ImageBacking::Committed(image)) => Some(image.handle()),
             Backing::Image(ImageBacking::Placed(image)) => Some(image.handle()),
+            Backing::Image(ImageBacking::Swapchain { image, .. }) => Some(*image),
             Backing::Buffer(_) => None,
         }
     }
@@ -79,6 +92,7 @@ impl Backing {
         match self {
             Backing::Image(ImageBacking::Committed(image)) => Some(image.view()),
             Backing::Image(ImageBacking::Placed(image)) => Some(image.view()),
+            Backing::Image(ImageBacking::Swapchain { view, .. }) => Some(*view),
             Backing::Buffer(_) => None,
         }
     }
@@ -458,6 +472,56 @@ pub fn placed(
         Backing::Image(ImageBacking::Placed(image))
     };
     Ok(make_state(device, desc, heap_properties, heap_flags, backing, initial))
+}
+
+/// Makes a resource for one image of a swapchain.
+///
+/// The image and its view belong to the swapchain: this resource tracks the
+/// image's D3D12 state and Vulkan layout for the barriers of the command
+/// lists that draw into it, but never frees it (the swapchain does, after
+/// the resource is released).
+pub fn swapchain_image(
+    device: &Device,
+    image: vk::Image,
+    view: vk::ImageView,
+    format: DXGI_FORMAT,
+    extent: vk::Extent2D,
+) -> ID3D12Resource {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: extent.width.max(1) as u64,
+        Height: extent.height.max(1),
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    let heap_properties = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let backing = Backing::Image(ImageBacking::Swapchain {
+        image,
+        view,
+        format,
+        extent,
+    });
+    let state = make_state(
+        device,
+        desc,
+        heap_properties,
+        D3D12_HEAP_FLAGS::default(),
+        backing,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    ID3D12Resource {
+        object: Arc::new(Object {
+            kind: super::Kind::Resource(state),
+        }),
+    }
 }
 
 /// Converts a `D3D12_RESOURCE_DESC1` to the base description.
