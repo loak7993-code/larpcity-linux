@@ -209,6 +209,25 @@ No Wine, no Proton, no vkd3d-proton: `crates/larp-vk` talks to the Vulkan
 driver directly, and `crates/larp-winapi`/`crates/larp-winsys` provide the
 Win32/D3D12 surface those crates call, natively.
 
+## Linux setup
+
+- **Vulkan**: a Vulkan 1.3 driver (NVIDIA 535+ / Mesa 23+). The host layer
+  asks for dynamic rendering, synchronization2 and timeline semaphores;
+  descriptor buffers and push descriptors are used when present.
+- **Shader compiler**: replacement shaders are compiled with `dxc`;
+  DirectXShaderCompiler ships native Linux builds. Name it in `DXC` when it
+  is not on `PATH`.
+- **Input**: the Linux backend reads `/dev/input/event*` directly
+  (keyboard, mouse, gamepads). The devices are `root:input 0660`: add the
+  user to the `input` group (`sudo usermod -aG input "$USER"`, then log in
+  again) or install a udev rule (`KERNEL=="event*", SUBSYSTEM=="input",
+  TAG+="uaccess"`). Without it the input stubs stay and one warning is
+  logged.
+- **Window**: X11 for now (Xorg, XWayland and Xvfb all work). A Wayland
+  backend slots in behind the same `larp-window` event API.
+- **No Wine, Proton or vkd3d-proton**: the binary links against neither;
+  the host GPU is Vulkan directly.
+
 ## Verification
 
 - `cargo test -p larp-vk` on the RTX 3060: every test runs against the real
