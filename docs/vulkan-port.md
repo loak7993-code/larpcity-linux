@@ -118,8 +118,13 @@ tested.
 - [x] **4a. SPIR-V assembler** in `larp-shader::spirv`: encoding, deduped
   types/constants, structured-function builder; validated by `spirv-val`.
 - [ ] **4b. IR -> SPIR-V lowering** (vertex/fragment first) - in progress.
+- [ ] **4c. Resource lowering**: buffers, images, samplers, user data and
+  interpolation in `spirv::lower` - in progress.
 - [ ] **5. PSO path on Vulkan**: graphics/compute pipeline state from the
   title's state, `VkPipelineCache` blob format and warm manifest identity.
+- [ ] **5a. DXIL bridge**: pipeline creation translates the host's DXIL
+  containers to SPIR-V through `larp_shader::emit::translate_spirv`, with a
+  cache and honest failure - in progress.
 - [ ] **6. Frame loop and presentation**: swapchain, pacing, resize.
 - [ ] **7. Linux platform layer**: window, input, audio, filesystem without
   Win32 (tracked separately from the GPU backend).
