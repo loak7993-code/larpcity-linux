@@ -1,12 +1,11 @@
 //! `ID3D12PipelineState` over Vulkan pipelines.
 //!
 //! The title's pipeline state descriptions carry DXIL shaders. Translating
-//! them is the shader layer's job (`larp-shader`); this facade accepts
-//! SPIR-V bytecode directly (it is what the Vulkan backend consumes), and
-//! keeps a stub for DXIL so pipeline creation never panics while the
-//! translation is still being wired.
-//!
-//! `TODO(port): DXIL pipelines through larp-shader's SPIR-V emitter`.
+//! them is the shader layer's job (`larp-shader`); [`d3d12_shader`] bridges a
+//! DXBC container to the SPIR-V the Vulkan backend consumes (with an
+//! in-process cache), and this facade falls back to a stub pipeline when the
+//! translator does not cover a shader yet, so pipeline creation never
+//! panics.
 
 use std::sync::{Arc, Mutex};
 
@@ -21,10 +20,13 @@ use crate::Win32::Graphics::Direct3D12::{
 };
 use crate::core::{Error, Result};
 
+use self::d3d12_shader::{Bytecode, Stage as ShaderStage};
 use super::{HasObject, ID3D12Device, ID3D12PipelineState, Object};
 
-/// The SPIR-V magic every module starts with.
-const SPIRV_MAGIC: u32 = 0x0723_0203;
+// The DXIL -> SPIR-V bridge lives beside this file; declaring it here keeps
+// the D3D12 module table untouched.
+#[path = "d3d12_shader.rs"]
+mod d3d12_shader;
 
 /// A real Vulkan pipeline.
 pub enum Pipeline {
@@ -77,13 +79,11 @@ fn code(bytecode: &crate::Win32::Graphics::Direct3D12::D3D12_SHADER_BYTECODE) ->
     }
     // SAFETY: the caller promises the bytecode is that long.
     Some(unsafe {
-        std::slice::from_raw_parts(bytecode.pShaderBytecode.cast::<u8>(), bytecode.BytecodeLength)
+        std::slice::from_raw_parts(
+            bytecode.pShaderBytecode.cast::<u8>(),
+            bytecode.BytecodeLength,
+        )
     })
-}
-
-/// Whether a shader blob is SPIR-V.
-fn is_spirv(bytes: &[u8]) -> bool {
-    bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == SPIRV_MAGIC
 }
 
 fn root_of(
@@ -94,6 +94,59 @@ fn root_of(
     match &root.object.kind {
         super::Kind::RootSignature(_) => Some(root.object_arc()),
         _ => None,
+    }
+}
+
+/// The Vulkan pipeline layout of a root signature, or the empty layout of a
+/// pipeline that has none.
+fn layout_of(
+    vulkan: &Device,
+    root: &Option<Arc<Object>>,
+) -> Result<larp_vk::pipeline::PipelineLayout> {
+    match root {
+        Some(root) => match &root.kind {
+            super::Kind::RootSignature(state) => state
+                .pipeline_layout()
+                .map_err(|_| Error::from_hresult(E_FAIL)),
+            _ => Err(Error::from_hresult(E_INVALIDARG)),
+        },
+        None => larp_vk::pipeline::PipelineLayoutBuilder::new()
+            .build(vulkan)
+            .map_err(|_| Error::from_hresult(E_FAIL)),
+    }
+}
+
+/// The Vulkan shader module of a shader blob, or `None` when it cannot be
+/// translated (the pipeline then stays a stub).
+///
+/// SPIR-V is used as it is; a DXBC container goes through [`d3d12_shader`],
+/// which caches its translation and logs a failure once. A stage the bridge
+/// does not map is `E_NOTIMPL`.
+fn shader_module(
+    vulkan: &Device,
+    bytes: &[u8],
+    stage: ShaderStage,
+) -> Result<Option<ShaderModule>> {
+    match d3d12_shader::sniff(bytes) {
+        Bytecode::Spirv => Ok(Some(
+            ShaderModule::from_bytes(vulkan, bytes)
+                .map_err(|_| Error::from_hresult(E_INVALIDARG))?,
+        )),
+        Bytecode::Dxbc => match d3d12_shader::translate(bytes, stage) {
+            Ok(words) => Ok(Some(
+                ShaderModule::from_words(vulkan, &words)
+                    .map_err(|_| Error::from_hresult(E_INVALIDARG))?,
+            )),
+            Err(d3d12_shader::TranslateError::UnsupportedStage(stage)) => {
+                // Hull, domain, geometry, mesh and amplification shaders have
+                // no Vulkan pipeline in this facade yet.
+                eprintln!("warn: a {stage} shader has no Vulkan pipeline stage yet");
+                Err(Error::from_hresult(E_NOTIMPL))
+            }
+            // Logged once by the bridge: keep the stub.
+            Err(d3d12_shader::TranslateError::Failed(_)) => Ok(None),
+        },
+        Bytecode::Unknown => Ok(None),
     }
 }
 
@@ -109,36 +162,16 @@ pub fn create_compute(
     let root = root_of(&desc.pRootSignature);
     let mut pipeline = None;
     let mut kind = PipelineKind::Stub;
-    if let Some(bytes) = code(&desc.CS) {
-        if is_spirv(bytes) {
-            let module = ShaderModule::from_bytes(&vulkan, bytes)
-                .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
-            let stage = Stage::new(module, "main");
-            let layout = match &root {
-                Some(root) => match &root.kind {
-                    super::Kind::RootSignature(state) => state
-                        .pipeline_layout()
-                        .map_err(|_| Error::from_hresult(E_FAIL))?,
-                    _ => return Err(Error::from_hresult(E_INVALIDARG)),
-                },
-                None => {
-                    // A pipeline without a root signature has an empty layout.
-                    larp_vk::pipeline::PipelineLayoutBuilder::new()
-                        .build(&vulkan)
-                        .map_err(|_| Error::from_hresult(E_FAIL))?
-                }
-            };
-            let made = ComputePipelineBuilder::new()
-                .stage(stage)
-                .layout(layout)
-                .build(&vulkan)
-                .map_err(|_| Error::from_hresult(E_FAIL))?;
-            pipeline = Some(Pipeline::Compute(made));
-            kind = PipelineKind::Compute;
-        } else {
-            // TODO(port): DXIL through larp-shader's SPIR-V emitter.
-            // DXIL is not translated yet: keep a stub.
-        }
+    if let Some(bytes) = code(&desc.CS)
+        && let Some(module) = shader_module(&vulkan, bytes, ShaderStage::Compute)?
+    {
+        let made = ComputePipelineBuilder::new()
+            .stage(Stage::new(module, "main"))
+            .layout(layout_of(&vulkan, &root)?)
+            .build(&vulkan)
+            .map_err(|_| Error::from_hresult(E_FAIL))?;
+        pipeline = Some(Pipeline::Compute(made));
+        kind = PipelineKind::Compute;
     }
     Ok(PipelineStateState {
         device: vulkan,
@@ -150,7 +183,9 @@ pub fn create_compute(
 }
 
 /// The Vulkan topology of a D3D12 primitive topology type.
-fn topology_of(ty: crate::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE) -> vk::PrimitiveTopology {
+fn topology_of(
+    ty: crate::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+) -> vk::PrimitiveTopology {
     match ty.0 {
         1 => vk::PrimitiveTopology::POINT_LIST,
         2 => vk::PrimitiveTopology::LINE_LIST,
@@ -223,7 +258,9 @@ fn blend_of(
         .src_alpha_blend_factor(blend_factor(blend.SrcBlendAlpha.0))
         .dst_alpha_blend_factor(blend_factor(blend.DestBlendAlpha.0))
         .alpha_blend_op(blend_op(blend.BlendOpAlpha.0))
-        .color_write_mask(vk::ColorComponentFlags::from_raw(blend.RenderTargetWriteMask as u32))
+        .color_write_mask(vk::ColorComponentFlags::from_raw(
+            blend.RenderTargetWriteMask as u32,
+        ))
 }
 
 /// Creates a graphics pipeline state.
@@ -238,125 +275,115 @@ pub fn create_graphics(
     let root = root_of(&desc.pRootSignature);
     let mut pipeline = None;
     let mut kind = PipelineKind::Stub;
-    if let (Some(vs), Some(fs)) = (code(&desc.VS), code(&desc.PS))
-        && is_spirv(vs)
-        && is_spirv(fs)
-    {
-        let layout = match &root {
-            Some(root) => match &root.kind {
-                super::Kind::RootSignature(state) => state
-                    .pipeline_layout()
-                    .map_err(|_| Error::from_hresult(E_FAIL))?,
-                _ => return Err(Error::from_hresult(E_INVALIDARG)),
-            },
-            None => larp_vk::pipeline::PipelineLayoutBuilder::new()
-                .build(&vulkan)
-                .map_err(|_| Error::from_hresult(E_FAIL))?,
-        };
-        let vertex = Stage::new(
-            ShaderModule::from_bytes(&vulkan, vs).map_err(|_| Error::from_hresult(E_INVALIDARG))?,
-            "main",
-        );
-        let fragment = Stage::new(
-            ShaderModule::from_bytes(&vulkan, fs).map_err(|_| Error::from_hresult(E_INVALIDARG))?,
-            "main",
-        );
-        let mut builder = larp_vk::pipeline::GraphicsPipelineBuilder::new()
-            .vertex(vertex)
-            .fragment(fragment)
-            .topology(topology_of(desc.PrimitiveTopologyType))
-            .samples(match desc.SampleDesc.Count.max(1) {
-                2 => vk::SampleCountFlags::TYPE_2,
-                4 => vk::SampleCountFlags::TYPE_4,
-                8 => vk::SampleCountFlags::TYPE_8,
-                16 => vk::SampleCountFlags::TYPE_16,
-                _ => vk::SampleCountFlags::TYPE_1,
-            })
-            .cull(match desc.RasterizerState.CullMode.0 {
-                2 => vk::CullModeFlags::FRONT,
-                3 => vk::CullModeFlags::BACK,
-                _ => vk::CullModeFlags::NONE,
-            })
-            .front_face(if desc.RasterizerState.FrontCounterClockwise.as_bool() {
-                vk::FrontFace::COUNTER_CLOCKWISE
-            } else {
-                vk::FrontFace::CLOCKWISE
-            })
-            .depth(
-                desc.DepthStencilState.DepthEnable.as_bool(),
-                desc.DepthStencilState.DepthWriteMask.0 == 1,
-                compare_op(desc.DepthStencilState.DepthFunc.0),
-            )
-            .layout(layout);
-        // Vertex input: one attribute per input element, in declaration
-        // order; the stride of a slot is the end of its last element.
-        // TODO(port): the real stride is the vertex buffer view's, known at
-        // draw time (D3D12 takes it from there, Vulkan bakes it in here).
-        let elements: &[crate::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC] =
-            if desc.InputLayout.pInputElementDescs.is_null() || desc.InputLayout.NumElements == 0 {
-                &[]
-            } else {
-                // SAFETY: the caller promises that many elements.
-                unsafe {
-                    std::slice::from_raw_parts(
-                        desc.InputLayout.pInputElementDescs,
-                        desc.InputLayout.NumElements as usize,
-                    )
+    if let (Some(vs), Some(fs)) = (code(&desc.VS), code(&desc.PS)) {
+        let vertex = shader_module(&vulkan, vs, ShaderStage::Vertex)?;
+        let fragment = shader_module(&vulkan, fs, ShaderStage::Fragment)?;
+        if let (Some(vertex), Some(fragment)) = (vertex, fragment) {
+            let layout = layout_of(&vulkan, &root)?;
+            let vertex = Stage::new(vertex, "main");
+            let fragment = Stage::new(fragment, "main");
+            let mut builder = larp_vk::pipeline::GraphicsPipelineBuilder::new()
+                .vertex(vertex)
+                .fragment(fragment)
+                .topology(topology_of(desc.PrimitiveTopologyType))
+                .samples(match desc.SampleDesc.Count.max(1) {
+                    2 => vk::SampleCountFlags::TYPE_2,
+                    4 => vk::SampleCountFlags::TYPE_4,
+                    8 => vk::SampleCountFlags::TYPE_8,
+                    16 => vk::SampleCountFlags::TYPE_16,
+                    _ => vk::SampleCountFlags::TYPE_1,
+                })
+                .cull(match desc.RasterizerState.CullMode.0 {
+                    2 => vk::CullModeFlags::FRONT,
+                    3 => vk::CullModeFlags::BACK,
+                    _ => vk::CullModeFlags::NONE,
+                })
+                .front_face(if desc.RasterizerState.FrontCounterClockwise.as_bool() {
+                    vk::FrontFace::COUNTER_CLOCKWISE
+                } else {
+                    vk::FrontFace::CLOCKWISE
+                })
+                .depth(
+                    desc.DepthStencilState.DepthEnable.as_bool(),
+                    desc.DepthStencilState.DepthWriteMask.0 == 1,
+                    compare_op(desc.DepthStencilState.DepthFunc.0),
+                )
+                .layout(layout);
+            // Vertex input: one attribute per input element, in declaration
+            // order; the stride of a slot is the end of its last element.
+            // TODO(port): the real stride is the vertex buffer view's, known at
+            // draw time (D3D12 takes it from there, Vulkan bakes it in here).
+            let elements: &[crate::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC] =
+                if desc.InputLayout.pInputElementDescs.is_null()
+                    || desc.InputLayout.NumElements == 0
+                {
+                    &[]
+                } else {
+                    // SAFETY: the caller promises that many elements.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            desc.InputLayout.pInputElementDescs,
+                            desc.InputLayout.NumElements as usize,
+                        )
+                    }
+                };
+            let mut strides: Vec<(u32, u32, bool)> = Vec::new();
+            for (location, element) in elements.iter().enumerate() {
+                let format = super::d3d12_format::vk_format(element.Format);
+                builder = builder.vertex_attribute(
+                    vk::VertexInputAttributeDescription::default()
+                        .location(location as u32)
+                        .binding(element.InputSlot)
+                        .format(format)
+                        .offset(element.AlignedByteOffset),
+                );
+                let bytes = larp_vk::memory::format_texel_size(format).unwrap_or(4) as u32;
+                let end = element.AlignedByteOffset + bytes;
+                let instance = element.InputSlotClass.0 == 1;
+                match strides
+                    .iter_mut()
+                    .find(|(slot, _, _)| *slot == element.InputSlot)
+                {
+                    Some((_, stride, _)) => *stride = (*stride).max(end),
+                    None => strides.push((element.InputSlot, end, instance)),
                 }
-            };
-        let mut strides: Vec<(u32, u32, bool)> = Vec::new();
-        for (location, element) in elements.iter().enumerate() {
-            let format = super::d3d12_format::vk_format(element.Format);
-            builder = builder.vertex_attribute(
-                vk::VertexInputAttributeDescription::default()
-                    .location(location as u32)
-                    .binding(element.InputSlot)
-                    .format(format)
-                    .offset(element.AlignedByteOffset),
-            );
-            let bytes = larp_vk::memory::format_texel_size(format).unwrap_or(4) as u32;
-            let end = element.AlignedByteOffset + bytes;
-            let instance = element.InputSlotClass.0 == 1;
-            match strides.iter_mut().find(|(slot, _, _)| *slot == element.InputSlot) {
-                Some((_, stride, _)) => *stride = (*stride).max(end),
-                None => strides.push((element.InputSlot, end, instance)),
             }
-        }
-        for (slot, stride, instance) in strides {
-            builder = builder.vertex_binding(
-                vk::VertexInputBindingDescription::default()
-                    .binding(slot)
-                    .stride(stride)
-                    .input_rate(if instance {
-                        vk::VertexInputRate::INSTANCE
-                    } else {
-                        vk::VertexInputRate::VERTEX
-                    }),
-            );
-        }
-        // Color targets, from the formats the render target views will have.
-        for index in 0..desc.NumRenderTargets.min(8) as usize {
-            let format = super::d3d12_format::vk_format(desc.RTVFormats[index]);
-            if format == vk::Format::UNDEFINED {
-                continue;
+            for (slot, stride, instance) in strides {
+                builder = builder.vertex_binding(
+                    vk::VertexInputBindingDescription::default()
+                        .binding(slot)
+                        .stride(stride)
+                        .input_rate(if instance {
+                            vk::VertexInputRate::INSTANCE
+                        } else {
+                            vk::VertexInputRate::VERTEX
+                        }),
+                );
             }
-            builder = builder.color_target(larp_vk::pipeline::BlendTarget::with_blend(
-                format,
-                blend_of(&desc.BlendState.RenderTarget[index]),
-            ));
-        }
-        if desc.DSVFormat.0 != 0 {
-            builder = builder.depth_format(super::d3d12_format::vk_format(desc.DSVFormat));
-        }
-        match builder.build(&vulkan) {
-            Ok(made) => {
-                pipeline = Some(Pipeline::Graphics(made));
-                kind = PipelineKind::Graphics;
+            // Color targets, from the formats the render target views will have.
+            for index in 0..desc.NumRenderTargets.min(8) as usize {
+                let format = super::d3d12_format::vk_format(desc.RTVFormats[index]);
+                if format == vk::Format::UNDEFINED {
+                    continue;
+                }
+                builder = builder.color_target(larp_vk::pipeline::BlendTarget::with_blend(
+                    format,
+                    blend_of(&desc.BlendState.RenderTarget[index]),
+                ));
             }
-            Err(error) => {
-                // A pipeline that cannot be built stays a stub so recording
-                // continues (the draw is skipped).
-                let _ = error;
+            if desc.DSVFormat.0 != 0 {
+                builder = builder.depth_format(super::d3d12_format::vk_format(desc.DSVFormat));
+            }
+            match builder.build(&vulkan) {
+                Ok(made) => {
+                    pipeline = Some(Pipeline::Graphics(made));
+                    kind = PipelineKind::Graphics;
+                }
+                Err(error) => {
+                    // A pipeline that cannot be built stays a stub so recording
+                    // continues (the draw is skipped).
+                    let _ = error;
+                }
             }
         }
     }
@@ -505,7 +532,9 @@ pub fn from_stream(
                 let raw = read_sub!(base, cursor, *mut core::ffi::c_void);
                 if !raw.is_null() {
                     // SAFETY: the stream owns a reference on the interface.
-                    root = Some(unsafe { <super::ID3D12RootSignature as crate::core::Interface>::from_raw(raw) });
+                    root = Some(unsafe {
+                        <super::ID3D12RootSignature as crate::core::Interface>::from_raw(raw)
+                    });
                 }
             }
             k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS.0 as u32 => {
@@ -571,12 +600,18 @@ pub fn from_stream(
                 graphics.NumRenderTargets = formats.NumRenderTargets;
             }
             k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT.0 as u32 => {
-                graphics.DSVFormat =
-                    read_sub!(base, cursor, crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT);
+                graphics.DSVFormat = read_sub!(
+                    base,
+                    cursor,
+                    crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT
+                );
             }
             k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC.0 as u32 => {
-                graphics.SampleDesc =
-                    read_sub!(base, cursor, crate::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC);
+                graphics.SampleDesc = read_sub!(
+                    base,
+                    cursor,
+                    crate::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC
+                );
             }
             k if k == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK.0 as u32 => {
                 graphics.NodeMask = read_sub!(base, cursor, u32);
