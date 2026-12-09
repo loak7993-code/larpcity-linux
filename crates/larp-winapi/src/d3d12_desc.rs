@@ -233,6 +233,62 @@ impl std::fmt::Debug for View {
     }
 }
 
+pub(super) struct DescriptorSlots {
+    views: Vec<Option<View>>,
+    changed_at: Vec<u64>,
+    last_write: std::ops::Range<usize>,
+}
+
+impl DescriptorSlots {
+    pub(super) fn visit_table_range(
+        &mut self,
+        start: u32,
+        count: u32,
+        since: Option<u64>,
+        generation: u64,
+        mut visit: impl FnMut(u32, &mut View),
+    ) {
+        let base = start as usize;
+        let mut start = base;
+        let mut end = base.saturating_add(count as usize).min(self.views.len());
+        if since.is_some_and(|old| old.checked_add(1) == Some(generation)) {
+            start = start.max(self.last_write.start);
+            end = end.min(self.last_write.end);
+        }
+        for index in start..end {
+            if since.is_none_or(|old| self.changed_at[index] > old)
+                && let Some(view) = self.views[index].as_mut()
+            {
+                visit((index - base) as u32, view);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DescriptorSlots, View};
+
+    #[test]
+    fn table_updates_keep_array_indices_and_ignore_unrelated_writes() {
+        let mut slots = DescriptorSlots {
+            views: vec![Some(View::Cbv { location: 0, size: 256 }); 8],
+            changed_at: vec![0, 1, 2, 1, 3, 1, 4, 0],
+            last_write: 6..7,
+        };
+        let mut elements = |since, start, count| {
+            let mut visited = Vec::new();
+            slots.visit_table_range(start, count, since, 4, |element, _| visited.push(element));
+            visited
+        };
+        assert_eq!(elements(None, 1, 4), [0, 1, 2, 3]);
+        assert!(elements(Some(3), 1, 4).is_empty());
+        assert_eq!(elements(Some(1), 1, 4), [1, 3]);
+        assert_eq!(elements(Some(3), 4, u32::MAX), [2]);
+        assert!(elements(None, u32::MAX, u32::MAX).is_empty());
+    }
+}
+
 /// A D3D12 descriptor heap.
 pub struct DescriptorHeapState {
     pub device: Device,
@@ -242,7 +298,7 @@ pub struct DescriptorHeapState {
     pub cpu_base: usize,
     /// The tagged base of the GPU handle range.
     pub gpu_base: u64,
-    pub slots: Mutex<Vec<Option<View>>>,
+    slots: Mutex<DescriptorSlots>,
     /// Bumped whenever a descriptor is written: a bind that cached the
     /// views a table named can tell whether they changed since.
     generation: AtomicU64,
@@ -299,21 +355,15 @@ impl DescriptorHeapState {
 
     /// The view at `index`, cloned out.
     pub fn view(&self, index: u32) -> Option<View> {
-        self.slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(index as usize)
+        self.lock_slots().views.get(index as usize)
             .and_then(|slot| slot.clone())
     }
 
     /// Runs `f` on the view at `index` while the heap is locked: no clone of
     /// the view (and of the resource it names) per bind.
     pub fn with_view<R>(&self, index: u32, f: impl FnOnce(Option<&mut View>) -> R) -> R {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        f(slots.get_mut(index as usize).and_then(|slot| slot.as_mut()))
+        let mut slots = self.lock_slots();
+        f(slots.views.get_mut(index as usize).and_then(|slot| slot.as_mut()))
     }
 
     /// How many descriptor writes this heap has seen: a table bind is only
@@ -322,8 +372,20 @@ impl DescriptorHeapState {
         self.generation.load(Ordering::Acquire)
     }
 
-    fn touch(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+    pub(super) fn lock_slots(&self) -> std::sync::MutexGuard<'_, DescriptorSlots> {
+        self.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn touch(&self, slots: &mut DescriptorSlots, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let next = self.generation.load(Ordering::Relaxed) + 1;
+        if !slots.changed_at.is_empty() {
+            slots.changed_at[range.clone()].fill(next);
+            slots.last_write = range;
+        }
+        self.generation.store(next, Ordering::Release);
     }
 
     /// The kind at `index`.
@@ -335,15 +397,11 @@ impl DescriptorHeapState {
 
     /// Replaces the view at `index`.
     pub fn set(&self, index: u32, view: Option<View>) -> Result<()> {
-        let mut slots = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = slots
-            .get_mut(index as usize)
-            .ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
+        let index = index as usize;
+        let mut slots = self.lock_slots();
+        let slot = slots.views.get_mut(index).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         *slot = view;
-        self.touch();
+        self.touch(&mut slots, index..index + 1);
         Ok(())
     }
 
@@ -392,7 +450,15 @@ pub fn create(device: &Device, desc: &D3D12_DESCRIPTOR_HEAP_DESC) -> Result<Desc
         increment,
         cpu_base: CPU_BASE + (id as usize) * 0x1_0000,
         gpu_base: GPU_BASE + id * 0x1_0000,
-        slots: Mutex::new(vec![None; desc.NumDescriptors as usize]),
+        slots: Mutex::new(DescriptorSlots {
+            views: vec![None; desc.NumDescriptors as usize],
+            changed_at: if desc.Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+                vec![0; desc.NumDescriptors as usize]
+            } else {
+                Vec::new()
+            },
+            last_write: 0..0,
+        }),
         generation: AtomicU64::new(0),
         samplers: Mutex::new(Vec::new()),
     })
@@ -577,13 +643,13 @@ pub fn resource_at(device_object: &Arc<Object>, address: u64) -> Option<Arc<Obje
 pub fn heap_of_gpu(
     heaps: &[Arc<Object>],
     handle: D3D12_GPU_DESCRIPTOR_HANDLE,
-) -> Option<(Arc<Object>, u32)> {
+) -> Option<(&DescriptorHeapState, u32)> {
     for heap in heaps {
         if let super::Kind::DescriptorHeap(state) = &heap.kind
             && state.shader_visible()
             && let Some(index) = state.index_of_gpu(handle)
         {
-            return Some((heap.clone(), index));
+            return Some((state, index));
         }
     }
     None
@@ -662,40 +728,29 @@ impl ID3D12Device {
         else {
             return;
         };
+        let count = numdescriptors
+            .min(src.capacity() - src_index)
+            .min(dest.capacity() - dest_index) as usize;
+        let src_index = src_index as usize;
+        let dest_index = dest_index as usize;
+        let range = dest_index..dest_index + count;
         if Arc::ptr_eq(&dest_heap, &src_heap) {
-            let mut slots = dest
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for i in 0..numdescriptors as usize {
-                let (Some(from), Some(to)) = (
-                    slots.get(src_index as usize + i).cloned(),
-                    slots.get_mut(dest_index as usize + i),
-                ) else {
-                    break;
-                };
-                *to = from;
+            let mut slots = dest.lock_slots();
+            for i in 0..count {
+                slots.views[dest_index + i] = slots.views[src_index + i].clone();
             }
-            dest.touch();
+            dest.touch(&mut slots, range);
         } else {
-            let src_slots = src
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut dest_slots = dest
-                .slots
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            for i in 0..numdescriptors as usize {
-                let (Some(from), Some(to)) = (
-                    src_slots.get(src_index as usize + i).cloned(),
-                    dest_slots.get_mut(dest_index as usize + i),
-                ) else {
-                    break;
-                };
-                *to = from;
-            }
-            dest.touch();
+            // Opposite-direction copies must acquire the two heaps in the same order.
+            let (src_slots, mut dest_slots) = if src.cpu_base < dest.cpu_base {
+                (src.lock_slots(), dest.lock_slots())
+            } else {
+                let dest_slots = dest.lock_slots();
+                (src.lock_slots(), dest_slots)
+            };
+            dest_slots.views[range.clone()]
+                .clone_from_slice(&src_slots.views[src_index..src_index + count]);
+            dest.touch(&mut dest_slots, range);
         }
     }
 
