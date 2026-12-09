@@ -8,6 +8,123 @@ use larp_winapi::Win32::Graphics::Direct3D12::*;
 use larp_winapi::Win32::System::Threading::*;
 use larp_winapi::core::Interface;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn residency_queries_preserve_input_order_across_batches_and_gaps() {
+    use larp_winapi::Win32::System::ProcessStatus::*;
+
+    let bytes = vec![1u8; 258 * 4096];
+    let first = bytes.as_ptr() as usize;
+    let mut addresses: Vec<_> = (0..258).map(|page| first + page * 4096).collect();
+    addresses.extend([0, first + 4096, first, first, usize::MAX]);
+    let mut entries: Vec<_> = addresses
+        .iter()
+        .map(|&addr| PSAPI_WORKING_SET_EX_INFORMATION {
+            VirtualAddress: addr as *mut _,
+            ..Default::default()
+        })
+        .collect();
+
+    // SAFETY: the query writes one result per entry and never dereferences the queried addresses.
+    unsafe {
+        assert_eq!(
+            K32QueryWorkingSetEx(
+                GetCurrentProcess(),
+                entries.as_mut_ptr().cast(),
+                size_of_val(entries.as_slice()) as u32
+            ),
+            TRUE
+        );
+        for (entry, addr) in entries.iter().zip(addresses) {
+            assert_eq!(
+                entry.VirtualAttributes.Flags,
+                usize::from((first..first + bytes.len()).contains(&addr))
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_memory_reads_cross_readable_mappings_and_report_short_copies() {
+    use larp_winapi::Win32::System::{Diagnostics::Debug::ReadProcessMemory, Memory::*};
+
+    // SAFETY: the test owns both pages until VirtualFree and supplies writable output buffers.
+    unsafe {
+        let base = VirtualAlloc(
+            std::ptr::null(),
+            8192,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+        .cast::<u8>();
+        assert!(!base.is_null());
+        base.add(4095).write(21);
+        base.add(4096).write(34);
+        let mut old = 0;
+        let mut bytes = [0u8; 2];
+        let mut read = 0;
+        assert_eq!(
+            VirtualProtect(base.add(4096).cast(), 4096, PAGE_READONLY, &mut old),
+            TRUE
+        );
+        assert_eq!(
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                base.add(4095).cast(),
+                bytes.as_mut_ptr().cast(),
+                2,
+                &mut read
+            ),
+            TRUE
+        );
+        assert_eq!((bytes, read), ([21, 34], 2));
+        assert_eq!(
+            VirtualProtect(base.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old),
+            TRUE
+        );
+        bytes = [0; 2];
+        assert_eq!(
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                base.add(4095).cast(),
+                bytes.as_mut_ptr().cast(),
+                2,
+                &mut read
+            ),
+            FALSE
+        );
+        assert_eq!((bytes, read), ([21, 0], 1));
+        assert_eq!(VirtualFree(base.cast(), 0, MEM_RELEASE), TRUE);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn virtual_query_observes_external_protection_changes_and_free_regions() {
+    use larp_winapi::Win32::System::Memory::*;
+    let query = |address| {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: VirtualQuery only inspects the address and fills the supplied structure.
+        assert_eq!(unsafe { VirtualQuery(address, &mut info, size_of_val(&info)) }, size_of_val(&info));
+        info
+    };
+
+    // SAFETY: the middle page belongs to this allocation until VirtualFree.
+    unsafe {
+        let base = VirtualAlloc(std::ptr::null(), 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        assert!(!base.is_null());
+        let middle = base.byte_add(4096);
+        assert_eq!(query(middle).Protect, PAGE_READWRITE);
+        assert_eq!(libc::mprotect(middle, 4096, libc::PROT_READ), 0);
+        let info = query(middle.byte_add(7));
+        assert_eq!((info.BaseAddress, info.RegionSize, info.State, info.Protect), (middle, 4096, MEM_COMMIT, PAGE_READONLY));
+        assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+    }
+    assert_eq!(query(std::ptr::null()).State, MEM_FREE);
+    assert_eq!(query(usize::MAX as *const _).State, MEM_FREE);
+}
+
 #[test]
 fn events_are_manual_or_auto_reset() {
     let event = CreateEventW(None, false, false, None).expect("event");

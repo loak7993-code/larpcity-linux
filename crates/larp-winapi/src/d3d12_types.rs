@@ -76,6 +76,7 @@ impl Default for D3D12_BARRIER_GROUP_0 {
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct D3D12_BARRIER_LAYOUT(pub i32);
+pub const D3D12_BARRIER_LAYOUT_COMMON: D3D12_BARRIER_LAYOUT = D3D12_BARRIER_LAYOUT(0);
 pub const D3D12_BARRIER_LAYOUT_UNDEFINED: D3D12_BARRIER_LAYOUT = D3D12_BARRIER_LAYOUT(-1i32);
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

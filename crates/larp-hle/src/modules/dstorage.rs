@@ -95,12 +95,12 @@ impl<T> Instance<T> {
     }
 }
 
-extern "system" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
+extern "win64" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
     // SAFETY: an instance we created and the title still holds.
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-extern "system" fn release<T>(this: *mut Instance<T>) -> u32 {
+extern "win64" fn release<T>(this: *mut Instance<T>) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
@@ -127,7 +127,7 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
-extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
+extern "win64" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
     const FILE_SHARE_READ: u32 = 1;
     const OPEN_EXISTING: u32 = 3;
@@ -179,7 +179,7 @@ fn file_from_handle(_handle: *mut c_void) -> Option<std::fs::File> {
 }
 
 /// `(capacity, name, iid, out)`.
-extern "system" fn create_status_array(
+extern "win64" fn create_status_array(
     _: Factory,
     capacity: u32,
     name: *const c_char,
@@ -211,7 +211,7 @@ struct QueueDesc {
     unknown: u64,
 }
 
-extern "system" fn create_queue(
+extern "win64" fn create_queue(
     _: Factory,
     desc: *const QueueDesc,
     iid: *const Guid,
@@ -258,7 +258,7 @@ fn staging_override() -> Option<u64> {
 }
 
 /// The title asks for 32 MiB and stops if this fails.
-extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
+extern "win64" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     let effective = staging_override().unwrap_or_else(|| u64::from(size));
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -326,7 +326,7 @@ type Array = *mut Instance<StatusArray>;
 
 /// The result of the requests before entry `index`: pending, the first
 /// failure, or success.
-extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
+extern "win64" fn status_result(this: Array, index: u32) -> HRESULT {
     // SAFETY: an array we created and the title still holds.
     let entries = &unsafe { &*this }.state.entries;
     entries
@@ -336,7 +336,7 @@ extern "system" fn status_result(this: Array, index: u32) -> HRESULT {
 
 /// The title polls this (entry 0, a `Sleep(1)` loop) and never
 /// reads the result itself.
-extern "system" fn is_complete(this: Array, index: u32) -> bool {
+extern "win64" fn is_complete(this: Array, index: u32) -> bool {
     status_result(this, index) != E_PENDING
 }
 
@@ -955,7 +955,7 @@ impl Status {
     }
 }
 
-extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
+extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     // SAFETY: the title passes its request (null tolerated).
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
@@ -966,7 +966,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     queue(this, Command::Read(request, into));
 }
 
-extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
+extern "win64" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
         return;
@@ -1051,7 +1051,7 @@ fn queue(this: QueueRef, command: Command) {
     lane.unsubmitted.push(command);
 }
 
-extern "system" fn submit(this: QueueRef) {
+extern "win64" fn submit(this: QueueRef) {
     let _zone = larp_tracy::zone!("dstorage: the title submits");
     // SAFETY: as above.
     let id = unsafe { &*this }.state.id;
@@ -1068,7 +1068,7 @@ extern "system" fn submit(this: QueueRef) {
 /// Ends the queue whatever its reference count: what was not started never
 /// completes, and this returns once the reads already running have
 /// finished. The title calls this, not `Release`.
-extern "system" fn close(this: QueueRef) {
+extern "win64" fn close(this: QueueRef) {
     // SAFETY: as above.
     close_lane(unsafe { &*this }.state.id);
 }

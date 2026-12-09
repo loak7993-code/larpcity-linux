@@ -162,7 +162,7 @@ fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
 /// The title's `VirtualFree` (kernel32 and the memory API set, listed only
 /// while [`tracking`]): the host's, and a released reservation of the
 /// title's is forgotten ([`release_reservation`]).
-extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
+extern "win64" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
     // SAFETY: the title's own arguments, to the host function of the same name.
     let free = || unsafe { VirtualFree(address, size, kind) };
     if kind & MEM_RELEASE == 0 {
@@ -584,8 +584,8 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
-type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
-type FreeRoutine = extern "system" fn(*mut c_void, u64);
+type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
+type FreeRoutine = extern "win64" fn(*mut c_void, u64);
 
 /// The allocation and free routines the title's exe exports as
 /// `__XMemAllocationHooks__` (the title does): `XMemAlloc` and
@@ -619,7 +619,7 @@ fn hooks() -> [usize; 2] {
 
 /// The title's general allocator, for middleware too: its hook if it has
 /// one, else [`XMemAllocDefault`].
-pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
+pub extern "win64" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
     match hooks()[0] {
         0 => XMemAllocDefault(size, attributes),
         hook => {
@@ -631,7 +631,7 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
 }
 
 /// See [`XMemAlloc`].
-pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
+pub extern "win64" fn XMemFree(address: *mut c_void, attributes: u64) {
     match hooks()[1] {
         0 => XMemFreeDefault(address, attributes),
         hook => {

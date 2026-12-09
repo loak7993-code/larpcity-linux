@@ -6947,7 +6947,7 @@ mod late_signal_tests {
             out
         };
         let release_com = |obj: This| -> u32 {
-            let rel: extern "system" fn(This) -> u32 =
+            let rel: extern "win64" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj)
         };
@@ -12412,11 +12412,6 @@ impl HostList {
         }
         {
             let started = std::time::Instant::now();
-            let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
-                // SAFETY: an open list and our query heap.
-                unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-            }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             self.marker(what, range);
@@ -12441,16 +12436,31 @@ impl HostList {
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
-        let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-        const UNICODE: u32 = 0;
-        // SAFETY: an open list; the marker is copied when recorded.
-        unsafe {
-            self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-        };
-        self.notes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((what, range));
+        let mut notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        self.stamp_marker(notes.len() as u32);
+        // Diagnostic descriptions can exceed the PIX wire decoder's size limit.
+        thread_local! {
+            static WIDE: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        WIDE.with_borrow_mut(|text| {
+            text.clear();
+            text.extend(what.encode_utf16());
+            text.push(0);
+            // SAFETY: the open list copies the marker before the buffer is reused.
+            unsafe {
+                self.list.SetMarker(crate::pix::METADATA_UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+            };
+        });
+        notes.push((what, range));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn stamp_marker(&self, at: u32) {
+        if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
+            // SAFETY: an open list and our query heap.
+            unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+        }
     }
 
     /// Records a title PIX `SetMarker` with UTF-16LE NUL-terminated `name`.
@@ -12460,13 +12470,7 @@ impl HostList {
         let notes = dred_on().then(|| self.notes.lock().unwrap_or_else(|e| e.into_inner()));
         let text = if let Some(_notes) = notes.as_ref() {
             #[cfg(feature = "diagnostics")]
-            {
-                let at = _notes.len() as u32;
-                if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
-                    // SAFETY: an open list and our query heap.
-                    unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-                }
-            }
+            self.stamp_marker(_notes.len() as u32);
             std::borrow::Cow::Owned(format!("pix: {name}"))
         } else {
             std::borrow::Cow::Borrowed(name)
@@ -19424,6 +19428,23 @@ pub(crate) mod pix_test_support {
             barrier_marks: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
+    }
+
+    #[test]
+    fn diagnostic_markers_keep_full_text_and_copy_ranges_in_order() {
+        let (host_list, log) = mock_host_list();
+        let long = "mesh 🚗 ".repeat(2048);
+        host_list.marker(long.clone(), Some((0x1000, 256)));
+        host_list.marker("copy".into(), None);
+        log.assert_no_failures();
+        assert_eq!(*log.ops.lock().unwrap(), [
+            MockListPixOp::SetMarker(long.clone()),
+            MockListPixOp::SetMarker("copy".into()),
+        ]);
+        assert_eq!(*host_list.notes.lock().unwrap(), [
+            (long, Some((0x1000, 256))),
+            ("copy".into(), None),
+        ]);
     }
 
     #[test]

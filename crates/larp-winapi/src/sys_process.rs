@@ -349,27 +349,40 @@ pub mod process_status {
         if pv.is_null() || hprocess.is_null() {
             return FALSE;
         }
-        use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut pagemap) = std::fs::File::open("/proc/self/pagemap") else {
+        use std::os::unix::fs::FileExt;
+        let Ok(pagemap) = std::fs::File::open("/proc/self/pagemap") else {
             return FALSE;
         };
         let count = cb as usize / core::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>();
         // SAFETY: the caller promised `count` initialized entries.
-        let entries = unsafe {
+        let mut entries = unsafe {
             core::slice::from_raw_parts_mut(pv as *mut PSAPI_WORKING_SET_EX_INFORMATION, count)
         };
-        for entry in entries {
-            let offset = (entry.VirtualAddress as usize / PAGE) as u64 * 8;
-            let mut present = false;
-            if pagemap.seek(SeekFrom::Start(offset)).is_ok() {
-                let mut raw = [0u8; 8];
-                if pagemap.read_exact(&mut raw).is_ok() {
-                    present = u64::from_ne_bytes(raw) >> 63 != 0;
-                }
+        let mut raw = [[0u8; 8]; 256];
+        while let Some(first) = entries.first() {
+            let first_page = first.VirtualAddress as usize / PAGE;
+            let count = entries
+                .iter()
+                .take(raw.len())
+                .enumerate()
+                .take_while(|(i, entry)| entry.VirtualAddress as usize / PAGE == first_page + i)
+                .count();
+            let (run, rest) = entries.split_at_mut(count);
+            let offset = first_page as u64 * 8;
+            let words = &mut raw[..count];
+            let read_run = pagemap
+                .read_exact_at(words.as_flattened_mut(), offset)
+                .is_ok();
+            for (i, (entry, word)) in run.iter_mut().zip(words).enumerate() {
+                // A run can straddle the end of pagemap. Preserve the result of each readable entry.
+                let read = read_run
+                    || (count > 1 && pagemap.read_exact_at(word, offset + i as u64 * 8).is_ok());
+                let present = read && u64::from_ne_bytes(*word) >> 63 != 0;
+                entry.VirtualAttributes = PSAPI_WORKING_SET_EX_BLOCK {
+                    Flags: usize::from(present),
+                };
             }
-            entry.VirtualAttributes = PSAPI_WORKING_SET_EX_BLOCK {
-                Flags: usize::from(present),
-            };
+            entries = rest;
         }
         TRUE
     }

@@ -113,13 +113,13 @@ const AREAS: &[&[Interface]] = &[
 ];
 
 /// `AddRef` and `Release`.
-pub extern "system" fn add_ref(_: *const Object) -> u32 {
+pub extern "win64" fn add_ref(_: *const Object) -> u32 {
     1
 }
 
 /// A slot nobody has needed yet; logged with its area. Wrong for a slot
 /// that returns `bool` or a value.
-pub extern "system" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
+pub extern "win64" fn missing<const SLOT: usize>(this: *const Object) -> HRESULT {
     // SAFETY: title code calls methods on objects we handed out.
     let area = unsafe { (*this).area };
     tracing::warn!(

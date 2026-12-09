@@ -277,7 +277,7 @@ fn open_path(requested: &Path, access: u32, disposition: u32, flags: u32) -> Han
     }
 }
 
-pub unsafe extern "system" fn CreateFileW(
+pub unsafe extern "win64" fn CreateFileW(
     lpfilename: *const u16,
     dwdesiredaccess: u32,
     dwsharemode: u32,
@@ -306,7 +306,7 @@ pub unsafe extern "system" fn CreateFileW(
     )
 }
 
-pub unsafe extern "system" fn CreateFileA(
+pub unsafe extern "win64" fn CreateFileA(
     lpfilename: *const u8,
     dwdesiredaccess: u32,
     dwsharemode: u32,
@@ -336,7 +336,7 @@ pub unsafe extern "system" fn CreateFileA(
 }
 
 /// `CreateFile2`: the extended parameters carry attributes and flags.
-pub unsafe extern "system" fn CreateFile2(
+pub unsafe extern "win64" fn CreateFile2(
     lpfilename: *const u16,
     dwdesiredaccess: u32,
     dwsharemode: u32,
@@ -397,7 +397,7 @@ unsafe fn overlapped_transferred(overlapped: *mut c_void, transferred: usize) {
     };
 }
 
-pub unsafe extern "system" fn ReadFile(
+pub unsafe extern "win64" fn ReadFile(
     hfile: Handle,
     lpbuffer: *mut u8,
     nnumberofbytestoread: u32,
@@ -455,7 +455,7 @@ pub unsafe extern "system" fn ReadFile(
     }
 }
 
-pub unsafe extern "system" fn WriteFile(
+pub unsafe extern "win64" fn WriteFile(
     hfile: Handle,
     lpbuffer: *const u8,
     nnumberofbytestowrite: u32,
@@ -520,7 +520,7 @@ pub unsafe extern "system" fn WriteFile(
     }
 }
 
-pub unsafe extern "system" fn SetFilePointerEx(
+pub unsafe extern "win64" fn SetFilePointerEx(
     hfile: Handle,
     lidistancetomove: i64,
     lpnewfilepointer: *mut i64,
@@ -556,7 +556,7 @@ pub unsafe extern "system" fn SetFilePointerEx(
     })
 }
 
-pub unsafe extern "system" fn SetFilePointer(
+pub unsafe extern "win64" fn SetFilePointer(
     hfile: Handle,
     ldistancetomove: i32,
     lpdistancetomovehigh: *mut i32,
@@ -581,7 +581,7 @@ pub unsafe extern "system" fn SetFilePointer(
     new_position as u32
 }
 
-pub unsafe extern "system" fn GetFileSizeEx(hfile: Handle, lpfilesize: *mut i64) -> i32 {
+pub unsafe extern "win64" fn GetFileSizeEx(hfile: Handle, lpfilesize: *mut i64) -> i32 {
     if lpfilesize.is_null() {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -603,7 +603,7 @@ pub unsafe extern "system" fn GetFileSizeEx(hfile: Handle, lpfilesize: *mut i64)
     })
 }
 
-pub unsafe extern "system" fn GetFileSize(hfile: Handle, lpfilesizehigh: *mut u32) -> u32 {
+pub unsafe extern "win64" fn GetFileSize(hfile: Handle, lpfilesizehigh: *mut u32) -> u32 {
     let mut size = 0i64;
     // SAFETY: a local out parameter.
     if unsafe { GetFileSizeEx(hfile, &mut size) } == 0 {
@@ -616,7 +616,7 @@ pub unsafe extern "system" fn GetFileSize(hfile: Handle, lpfilesizehigh: *mut u3
     size as u32
 }
 
-pub unsafe extern "system" fn SetEndOfFile(hfile: Handle) -> i32 {
+pub unsafe extern "win64" fn SetEndOfFile(hfile: Handle) -> i32 {
     let result = with_file(hfile, |handle| {
         let position = match handle.file.stream_position() {
             Ok(position) => position,
@@ -639,7 +639,7 @@ pub unsafe extern "system" fn SetEndOfFile(hfile: Handle) -> i32 {
     })
 }
 
-pub unsafe extern "system" fn FlushFileBuffers(hfile: Handle) -> i32 {
+pub unsafe extern "win64" fn FlushFileBuffers(hfile: Handle) -> i32 {
     let result = with_file(hfile, |handle| match handle.file.sync_data() {
         Ok(()) => 1,
         Err(error) => {
@@ -653,7 +653,7 @@ pub unsafe extern "system" fn FlushFileBuffers(hfile: Handle) -> i32 {
     })
 }
 
-pub unsafe extern "system" fn GetFileType(hfile: Handle) -> u32 {
+pub unsafe extern "win64" fn GetFileType(hfile: Handle) -> u32 {
     if with_file(hfile, |_| ()).is_some() {
         FILE_TYPE_DISK
     } else {
@@ -662,7 +662,7 @@ pub unsafe extern "system" fn GetFileType(hfile: Handle) -> u32 {
     }
 }
 
-pub unsafe extern "system" fn LockFile(
+pub unsafe extern "win64" fn LockFile(
     hfile: Handle,
     dwfileoffsetlow: u32,
     dwfileoffsethigh: u32,
@@ -678,7 +678,7 @@ pub unsafe extern "system" fn LockFile(
     lock_result(hfile)
 }
 
-pub unsafe extern "system" fn UnlockFile(
+pub unsafe extern "win64" fn UnlockFile(
     hfile: Handle,
     dwfileoffsetlow: u32,
     dwfileoffsethigh: u32,
@@ -694,7 +694,7 @@ pub unsafe extern "system" fn UnlockFile(
     lock_result(hfile)
 }
 
-pub unsafe extern "system" fn LockFileEx(
+pub unsafe extern "win64" fn LockFileEx(
     hfile: Handle,
     dwflags: u32,
     dwreserved: u32,
@@ -712,7 +712,7 @@ pub unsafe extern "system" fn LockFileEx(
     lock_result(hfile)
 }
 
-pub unsafe extern "system" fn UnlockFileEx(
+pub unsafe extern "win64" fn UnlockFileEx(
     hfile: Handle,
     dwreserved: u32,
     nnumberofbytestounlocklow: u32,
@@ -924,7 +924,7 @@ fn pattern_path(text: &str) -> Result<PathBuf, u32> {
     }
 }
 
-pub unsafe extern "system" fn FindFirstFileW(
+pub unsafe extern "win64" fn FindFirstFileW(
     lpfilename: *const u16,
     lpfindfiledata: *mut c_void,
 ) -> Handle {
@@ -941,7 +941,7 @@ pub unsafe extern "system" fn FindFirstFileW(
     }
 }
 
-pub unsafe extern "system" fn FindFirstFileA(
+pub unsafe extern "win64" fn FindFirstFileA(
     lpfilename: *const u8,
     lpfindfiledata: *mut c_void,
 ) -> Handle {
@@ -958,7 +958,7 @@ pub unsafe extern "system" fn FindFirstFileA(
     }
 }
 
-pub unsafe extern "system" fn FindFirstFileExW(
+pub unsafe extern "win64" fn FindFirstFileExW(
     lpfilename: *const u16,
     finfolevelid: i32,
     lpfindfiledata: *mut c_void,
@@ -970,7 +970,7 @@ pub unsafe extern "system" fn FindFirstFileExW(
     unsafe { FindFirstFileW(lpfilename, lpfindfiledata) }
 }
 
-pub unsafe extern "system" fn FindNextFileW(hfindfile: Handle, lpfindfiledata: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn FindNextFileW(hfindfile: Handle, lpfindfiledata: *mut c_void) -> i32 {
     let mut table = finds_locked();
     let Some(find) = table.get_mut(&(hfindfile as usize)) else {
         SetLastError(ERROR_INVALID_HANDLE);
@@ -986,7 +986,7 @@ pub unsafe extern "system" fn FindNextFileW(hfindfile: Handle, lpfindfiledata: *
     1
 }
 
-pub unsafe extern "system" fn FindNextFileA(hfindfile: Handle, lpfindfiledata: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn FindNextFileA(hfindfile: Handle, lpfindfiledata: *mut c_void) -> i32 {
     let mut table = finds_locked();
     let Some(find) = table.get_mut(&(hfindfile as usize)) else {
         SetLastError(ERROR_INVALID_HANDLE);
@@ -1002,7 +1002,7 @@ pub unsafe extern "system" fn FindNextFileA(hfindfile: Handle, lpfindfiledata: *
     1
 }
 
-pub unsafe extern "system" fn FindClose(hfindfile: Handle) -> i32 {
+pub unsafe extern "win64" fn FindClose(hfindfile: Handle) -> i32 {
     if finds_locked().remove(&(hfindfile as usize)).is_some() {
         1
     } else {
@@ -1058,7 +1058,7 @@ unsafe fn write_find_data_a(data: *mut c_void, entry: &FindEntry) {
 // kernel32: attributes, directories, names
 // =====================================================================
 
-pub unsafe extern "system" fn GetFileAttributesW(lpfilename: *const u16) -> u32 {
+pub unsafe extern "win64" fn GetFileAttributesW(lpfilename: *const u16) -> u32 {
     let Some(text) = (unsafe { p::wide_string(lpfilename) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_FILE_ATTRIBUTES;
@@ -1085,7 +1085,7 @@ pub unsafe extern "system" fn GetFileAttributesW(lpfilename: *const u16) -> u32 
     }
 }
 
-pub unsafe extern "system" fn GetFileAttributesA(lpfilename: *const u8) -> u32 {
+pub unsafe extern "win64" fn GetFileAttributesA(lpfilename: *const u8) -> u32 {
     let Some(text) = (unsafe { p::narrow_string(lpfilename) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return INVALID_FILE_ATTRIBUTES;
@@ -1112,7 +1112,7 @@ pub unsafe extern "system" fn GetFileAttributesA(lpfilename: *const u8) -> u32 {
     }
 }
 
-pub unsafe extern "system" fn GetFileAttributesExW(
+pub unsafe extern "win64" fn GetFileAttributesExW(
     lpfilename: *const u16,
     finfolevelid: i32,
     lpfileinformation: *mut c_void,
@@ -1155,7 +1155,7 @@ pub unsafe extern "system" fn GetFileAttributesExW(
     1
 }
 
-pub unsafe extern "system" fn SetFileAttributesW(
+pub unsafe extern "win64" fn SetFileAttributesW(
     lpfilename: *const u16,
     dwfileattributes: u32,
 ) -> i32 {
@@ -1173,7 +1173,7 @@ pub unsafe extern "system" fn SetFileAttributesW(
     set_attributes(&requested, dwfileattributes)
 }
 
-pub unsafe extern "system" fn SetFileAttributesA(
+pub unsafe extern "win64" fn SetFileAttributesA(
     lpfilename: *const u8,
     dwfileattributes: u32,
 ) -> i32 {
@@ -1213,7 +1213,7 @@ fn set_attributes(requested: &Path, attributes: u32) -> i32 {
     }
 }
 
-pub unsafe extern "system" fn CreateDirectoryW(
+pub unsafe extern "win64" fn CreateDirectoryW(
     lppathname: *const u16,
     lpsecurityattributes: *const c_void,
 ) -> i32 {
@@ -1232,7 +1232,7 @@ pub unsafe extern "system" fn CreateDirectoryW(
     create_directory(&requested)
 }
 
-pub unsafe extern "system" fn CreateDirectoryA(
+pub unsafe extern "win64" fn CreateDirectoryA(
     lppathname: *const u8,
     lpsecurityattributes: *const c_void,
 ) -> i32 {
@@ -1266,7 +1266,7 @@ fn create_directory(requested: &Path) -> i32 {
     }
 }
 
-pub unsafe extern "system" fn RemoveDirectoryW(lppathname: *const u16) -> i32 {
+pub unsafe extern "win64" fn RemoveDirectoryW(lppathname: *const u16) -> i32 {
     let Some(text) = (unsafe { p::wide_string(lppathname) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1281,7 +1281,7 @@ pub unsafe extern "system" fn RemoveDirectoryW(lppathname: *const u16) -> i32 {
     remove_directory(&requested)
 }
 
-pub unsafe extern "system" fn RemoveDirectoryA(lppathname: *const u8) -> i32 {
+pub unsafe extern "win64" fn RemoveDirectoryA(lppathname: *const u8) -> i32 {
     let Some(text) = (unsafe { p::narrow_string(lppathname) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1317,7 +1317,7 @@ fn remove_directory(requested: &Path) -> i32 {
     }
 }
 
-pub unsafe extern "system" fn DeleteFileW(lpfilename: *const u16) -> i32 {
+pub unsafe extern "win64" fn DeleteFileW(lpfilename: *const u16) -> i32 {
     let Some(text) = (unsafe { p::wide_string(lpfilename) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1332,7 +1332,7 @@ pub unsafe extern "system" fn DeleteFileW(lpfilename: *const u16) -> i32 {
     delete_file(&requested)
 }
 
-pub unsafe extern "system" fn DeleteFileA(lpfilename: *const u8) -> i32 {
+pub unsafe extern "win64" fn DeleteFileA(lpfilename: *const u8) -> i32 {
     let Some(text) = (unsafe { p::narrow_string(lpfilename) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1373,7 +1373,7 @@ fn delete_file(requested: &Path) -> i32 {
     }
 }
 
-pub unsafe extern "system" fn MoveFileExW(
+pub unsafe extern "win64" fn MoveFileExW(
     lpexistingfilename: *const u16,
     lpnewfilename: *const u16,
     dwflags: u32,
@@ -1387,7 +1387,7 @@ pub unsafe extern "system" fn MoveFileExW(
     move_file(&from, &to, dwflags)
 }
 
-pub unsafe extern "system" fn MoveFileExA(
+pub unsafe extern "win64" fn MoveFileExA(
     lpexistingfilename: *const u8,
     lpnewfilename: *const u8,
     dwflags: u32,
@@ -1451,7 +1451,7 @@ fn move_file(from: &str, to: &str, flags: u32) -> i32 {
     }
 }
 
-pub unsafe extern "system" fn CopyFileW(
+pub unsafe extern "win64" fn CopyFileW(
     lpexistingfilename: *const u16,
     lpnewfilename: *const u16,
     bfailifexists: i32,
@@ -1484,7 +1484,7 @@ pub unsafe extern "system" fn CopyFileW(
     }
 }
 
-pub unsafe extern "system" fn GetDiskFreeSpaceExW(
+pub unsafe extern "win64" fn GetDiskFreeSpaceExW(
     lpdirectoryname: *const u16,
     lpfreebytesavailabletocaller: *mut u64,
     lptotalnumberofbytes: *mut u64,
@@ -1529,7 +1529,7 @@ pub unsafe extern "system" fn GetDiskFreeSpaceExW(
     1
 }
 
-pub unsafe extern "system" fn GetDiskFreeSpaceW(
+pub unsafe extern "win64" fn GetDiskFreeSpaceW(
     lprootpathname: *const u16,
     lpsectorspercluster: *mut u32,
     lpbytespersector: *mut u32,
@@ -1605,7 +1605,7 @@ unsafe fn copy_wide_out(wide: &[u16], length: u32, buffer: *mut u16) -> u32 {
     needed - 1
 }
 
-pub unsafe extern "system" fn GetFullPathNameW(
+pub unsafe extern "win64" fn GetFullPathNameW(
     lpfilename: *const u16,
     nbufferlength: u32,
     lpbuffer: *mut u16,
@@ -1650,7 +1650,7 @@ pub unsafe extern "system" fn GetFullPathNameW(
     result
 }
 
-pub unsafe extern "system" fn GetFullPathNameA(
+pub unsafe extern "win64" fn GetFullPathNameA(
     lpfilename: *const u8,
     nbufferlength: u32,
     lpbuffer: *mut u8,
@@ -1718,7 +1718,7 @@ fn current_directory_wide() -> Result<Vec<u16>, u32> {
     Ok(p::to_wide(&cwd))
 }
 
-pub unsafe extern "system" fn GetCurrentDirectoryW(nbufferlength: u32, lpbuffer: *mut u16) -> u32 {
+pub unsafe extern "win64" fn GetCurrentDirectoryW(nbufferlength: u32, lpbuffer: *mut u16) -> u32 {
     match current_directory_wide() {
         Ok(wide) => unsafe { copy_wide_out(&wide, nbufferlength, lpbuffer) },
         Err(error) => {
@@ -1728,7 +1728,7 @@ pub unsafe extern "system" fn GetCurrentDirectoryW(nbufferlength: u32, lpbuffer:
     }
 }
 
-pub unsafe extern "system" fn GetCurrentDirectoryA(nbufferlength: u32, lpbuffer: *mut u8) -> u32 {
+pub unsafe extern "win64" fn GetCurrentDirectoryA(nbufferlength: u32, lpbuffer: *mut u8) -> u32 {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
@@ -1758,7 +1758,7 @@ pub unsafe extern "system" fn GetCurrentDirectoryA(nbufferlength: u32, lpbuffer:
     needed - 1
 }
 
-pub unsafe extern "system" fn SetCurrentDirectoryW(lppathname: *const u16) -> i32 {
+pub unsafe extern "win64" fn SetCurrentDirectoryW(lppathname: *const u16) -> i32 {
     let Some(text) = (unsafe { p::wide_string(lppathname) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1773,7 +1773,7 @@ pub unsafe extern "system" fn SetCurrentDirectoryW(lppathname: *const u16) -> i3
     set_current_directory(&requested)
 }
 
-pub unsafe extern "system" fn SetCurrentDirectoryA(lppathname: *const u8) -> i32 {
+pub unsafe extern "win64" fn SetCurrentDirectoryA(lppathname: *const u8) -> i32 {
     let Some(text) = (unsafe { p::narrow_string(lppathname) }) else {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1808,7 +1808,7 @@ fn set_current_directory(requested: &Path) -> i32 {
 
 /// Closes a file or find handle of ours, else falls back to the
 /// kernel-object table (`foundation`) the event handles live in.
-pub unsafe extern "system" fn CloseHandle(hobject: Handle) -> i32 {
+pub unsafe extern "win64" fn CloseHandle(hobject: Handle) -> i32 {
     if hobject.is_null() {
         SetLastError(ERROR_INVALID_HANDLE);
         return 0;
@@ -1853,7 +1853,7 @@ fn open_stream(path: &Path, mode: &str) -> *mut c_void {
     }
 }
 
-pub unsafe extern "C" fn _wfopen(pathname: *const u16, mode: *const u16) -> *mut c_void {
+pub unsafe extern "win64" fn _wfopen(pathname: *const u16, mode: *const u16) -> *mut c_void {
     let (Some(path), Some(mode)) = (unsafe { p::wide_string(pathname) }, unsafe {
         p::wide_string(mode)
     }) else {
@@ -1865,7 +1865,7 @@ pub unsafe extern "C" fn _wfopen(pathname: *const u16, mode: *const u16) -> *mut
     open_stream(&path, &mode)
 }
 
-pub unsafe extern "C" fn _wfopen_s(
+pub unsafe extern "win64" fn _wfopen_s(
     pfile: *mut *mut c_void,
     pathname: *const u16,
     mode: *const u16,
@@ -1883,7 +1883,7 @@ pub unsafe extern "C" fn _wfopen_s(
     0
 }
 
-pub unsafe extern "C" fn _wfsopen(
+pub unsafe extern "win64" fn _wfsopen(
     pathname: *const u16,
     mode: *const u16,
     shflag: i32,
@@ -1892,7 +1892,7 @@ pub unsafe extern "C" fn _wfsopen(
     unsafe { _wfopen(pathname, mode) }
 }
 
-pub unsafe extern "C" fn fopen(pathname: *const u8, mode: *const u8) -> *mut c_void {
+pub unsafe extern "win64" fn fopen(pathname: *const u8, mode: *const u8) -> *mut c_void {
     let (Some(path), Some(mode)) = (unsafe { p::narrow_string(pathname) }, unsafe {
         p::narrow_string(mode)
     }) else {
@@ -1904,7 +1904,7 @@ pub unsafe extern "C" fn fopen(pathname: *const u8, mode: *const u8) -> *mut c_v
     open_stream(&path, &mode)
 }
 
-pub unsafe extern "C" fn fopen_s(
+pub unsafe extern "win64" fn fopen_s(
     pfile: *mut *mut c_void,
     pathname: *const u8,
     mode: *const u8,
@@ -1921,7 +1921,7 @@ pub unsafe extern "C" fn fopen_s(
     0
 }
 
-pub unsafe extern "C" fn fread(
+pub unsafe extern "win64" fn fread(
     buffer: *mut u8,
     elementsize: usize,
     elementcount: usize,
@@ -1948,7 +1948,7 @@ pub unsafe extern "C" fn fread(
     done / elementsize
 }
 
-pub unsafe extern "C" fn fclose(stream: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn fclose(stream: *mut c_void) -> i32 {
     if stream.is_null() {
         return -1;
     }
@@ -2013,7 +2013,7 @@ fn open_fd(path: &Path, oflag: i32, mode: i32) -> i32 {
     }
 }
 
-pub unsafe extern "C" fn _open(pathname: *const u8, oflag: i32, mode: i32) -> i32 {
+pub unsafe extern "win64" fn _open(pathname: *const u8, oflag: i32, mode: i32) -> i32 {
     let Some(text) = (unsafe { p::narrow_string(pathname) }) else {
         return -1;
     };
@@ -2023,7 +2023,7 @@ pub unsafe extern "C" fn _open(pathname: *const u8, oflag: i32, mode: i32) -> i3
     open_fd(&path, oflag, mode)
 }
 
-pub unsafe extern "C" fn _wopen(pathname: *const u16, oflag: i32, mode: i32) -> i32 {
+pub unsafe extern "win64" fn _wopen(pathname: *const u16, oflag: i32, mode: i32) -> i32 {
     let Some(text) = (unsafe { p::wide_string(pathname) }) else {
         return -1;
     };
@@ -2033,7 +2033,7 @@ pub unsafe extern "C" fn _wopen(pathname: *const u16, oflag: i32, mode: i32) -> 
     open_fd(&path, oflag, mode)
 }
 
-pub unsafe extern "C" fn _read(descriptor: i32, buffer: *mut u8, count: u32) -> i32 {
+pub unsafe extern "win64" fn _read(descriptor: i32, buffer: *mut u8, count: u32) -> i32 {
     if buffer.is_null() {
         return -1;
     }
@@ -2049,7 +2049,7 @@ pub unsafe extern "C" fn _read(descriptor: i32, buffer: *mut u8, count: u32) -> 
     }
 }
 
-pub unsafe extern "C" fn _write(descriptor: i32, buffer: *const u8, count: u32) -> i32 {
+pub unsafe extern "win64" fn _write(descriptor: i32, buffer: *const u8, count: u32) -> i32 {
     if buffer.is_null() {
         return -1;
     }
@@ -2077,7 +2077,7 @@ fn seek_origin(origin: i32) -> Option<SeekFrom> {
     }
 }
 
-pub unsafe extern "C" fn _lseek(descriptor: i32, offset: i32, origin: i32) -> i32 {
+pub unsafe extern "win64" fn _lseek(descriptor: i32, offset: i32, origin: i32) -> i32 {
     match seek_origin(origin) {
         Some(SeekFrom::Start(_)) => {
             if let Some(fd) = crt_fds_locked().get_mut(&descriptor)
@@ -2107,7 +2107,7 @@ pub unsafe extern "C" fn _lseek(descriptor: i32, offset: i32, origin: i32) -> i3
     }
 }
 
-pub unsafe extern "C" fn _lseeki64(descriptor: i32, offset: i64, origin: i32) -> i64 {
+pub unsafe extern "win64" fn _lseeki64(descriptor: i32, offset: i64, origin: i32) -> i64 {
     let seek = match origin {
         0 => SeekFrom::Start(offset.max(0) as u64),
         1 => SeekFrom::Current(offset),
@@ -2122,15 +2122,15 @@ pub unsafe extern "C" fn _lseeki64(descriptor: i32, offset: i64, origin: i32) ->
     -1
 }
 
-pub unsafe extern "C" fn _telli(descriptor: i32) -> i32 {
+pub unsafe extern "win64" fn _telli(descriptor: i32) -> i32 {
     unsafe { _lseeki64(descriptor, 0, 1) as i32 }
 }
 
-pub unsafe extern "C" fn _telli64(descriptor: i32) -> i64 {
+pub unsafe extern "win64" fn _telli64(descriptor: i32) -> i64 {
     unsafe { _lseeki64(descriptor, 0, 1) }
 }
 
-pub unsafe extern "C" fn _eof(descriptor: i32) -> i32 {
+pub unsafe extern "win64" fn _eof(descriptor: i32) -> i32 {
     let mut table = crt_fds_locked();
     let Some(fd) = table.get_mut(&descriptor) else {
         return -1;
@@ -2144,7 +2144,7 @@ pub unsafe extern "C" fn _eof(descriptor: i32) -> i32 {
     i32::from(position >= length)
 }
 
-pub unsafe extern "C" fn _close(descriptor: i32) -> i32 {
+pub unsafe extern "win64" fn _close(descriptor: i32) -> i32 {
     if crt_fds_locked().remove(&descriptor).is_some() {
         0
     } else {
@@ -2276,7 +2276,7 @@ fn stat64i32(path: &Path, buffer: *mut c_void) -> i32 {
     0
 }
 
-pub unsafe extern "C" fn _wstat64(pathname: *const u16, buffer: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn _wstat64(pathname: *const u16, buffer: *mut c_void) -> i32 {
     let Some(text) = (unsafe { p::wide_string(pathname) }) else {
         return -1;
     };
@@ -2286,7 +2286,7 @@ pub unsafe extern "C" fn _wstat64(pathname: *const u16, buffer: *mut c_void) -> 
     }
 }
 
-pub unsafe extern "C" fn _wstat64i32(pathname: *const u16, buffer: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn _wstat64i32(pathname: *const u16, buffer: *mut c_void) -> i32 {
     let Some(text) = (unsafe { p::wide_string(pathname) }) else {
         return -1;
     };
@@ -2296,7 +2296,7 @@ pub unsafe extern "C" fn _wstat64i32(pathname: *const u16, buffer: *mut c_void) 
     }
 }
 
-pub unsafe extern "C" fn _stat64i32(pathname: *const u8, buffer: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn _stat64i32(pathname: *const u8, buffer: *mut c_void) -> i32 {
     let Some(text) = (unsafe { p::narrow_string(pathname) }) else {
         return -1;
     };
@@ -2317,7 +2317,7 @@ fn remove_any(path: &Path) -> i32 {
     -1
 }
 
-pub unsafe extern "C" fn remove(pathname: *const u8) -> i32 {
+pub unsafe extern "win64" fn remove(pathname: *const u8) -> i32 {
     let Some(text) = (unsafe { p::narrow_string(pathname) }) else {
         return -1;
     };
@@ -2327,7 +2327,7 @@ pub unsafe extern "C" fn remove(pathname: *const u8) -> i32 {
     }
 }
 
-pub unsafe extern "C" fn _wremove(pathname: *const u16) -> i32 {
+pub unsafe extern "win64" fn _wremove(pathname: *const u16) -> i32 {
     let Some(text) = (unsafe { p::wide_string(pathname) }) else {
         return -1;
     };
@@ -2337,7 +2337,7 @@ pub unsafe extern "C" fn _wremove(pathname: *const u16) -> i32 {
     }
 }
 
-pub unsafe extern "C" fn _wchmod(pathname: *const u16, mode: i32) -> i32 {
+pub unsafe extern "win64" fn _wchmod(pathname: *const u16, mode: i32) -> i32 {
     let Some(text) = (unsafe { p::wide_string(pathname) }) else {
         return -1;
     };
@@ -2372,7 +2372,7 @@ pub unsafe extern "C" fn _wchmod(pathname: *const u16, mode: i32) -> i32 {
     }
 }
 
-pub unsafe extern "C" fn _wutime64(pathname: *const u16, times: *mut c_void) -> i32 {
+pub unsafe extern "win64" fn _wutime64(pathname: *const u16, times: *mut c_void) -> i32 {
     let Some(text) = (unsafe { p::wide_string(pathname) }) else {
         return -1;
     };
@@ -2436,7 +2436,7 @@ fn fiopen(path: &Path, mode: i32, protection: i32) -> *mut c_void {
     stream
 }
 
-pub unsafe extern "C" fn fiopen_narrow(
+pub unsafe extern "win64" fn fiopen_narrow(
     pathname: *const u8,
     mode: i32,
     protection: i32,
@@ -2450,7 +2450,7 @@ pub unsafe extern "C" fn fiopen_narrow(
     }
 }
 
-pub unsafe extern "C" fn fiopen_wide(
+pub unsafe extern "win64" fn fiopen_wide(
     pathname: *const u16,
     mode: i32,
     protection: i32,

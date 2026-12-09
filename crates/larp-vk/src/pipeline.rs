@@ -234,6 +234,8 @@ impl BlendTarget {
 /// viewport/scissor.
 pub struct GraphicsPipelineBuilder {
     vertex: Option<Stage>,
+    mesh: Option<Stage>,
+    task: Option<Stage>,
     fragment: Option<Stage>,
     geometry: Option<Stage>,
     vertex_bindings: Vec<vk::VertexInputBindingDescription>,
@@ -266,6 +268,8 @@ impl GraphicsPipelineBuilder {
     pub fn new() -> Self {
         Self {
             vertex: None,
+            mesh: None,
+            task: None,
             fragment: None,
             geometry: None,
             vertex_bindings: Vec::new(),
@@ -291,6 +295,16 @@ impl GraphicsPipelineBuilder {
 
     pub fn vertex(mut self, stage: Stage) -> Self {
         self.vertex = Some(stage);
+        self
+    }
+
+    pub fn mesh(mut self, stage: Stage) -> Self {
+        self.mesh = Some(stage);
+        self
+    }
+
+    pub fn task(mut self, stage: Stage) -> Self {
+        self.task = Some(stage);
         self
     }
 
@@ -383,36 +397,20 @@ impl GraphicsPipelineBuilder {
 
     /// Compiles the pipeline, using the device's shared cache.
     pub fn build(self, device: &Device) -> Result<GraphicsPipeline> {
-        let vertex = self
-            .vertex
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("a graphics pipeline needs a vertex stage"))?;
-        let layout = self
-            .layout
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("a graphics pipeline needs a layout"))?;
-
-        let mut stages = vec![
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vertex.module.handle())
-                .name(&vertex.entry),
-        ];
-        if let Some(fragment) = &self.fragment {
-            stages.push(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(fragment.module.handle())
-                    .name(&fragment.entry),
-            );
-        }
-        if let Some(geometry) = &self.geometry {
-            stages.push(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::GEOMETRY)
-                    .module(geometry.module.handle())
-                    .name(&geometry.entry),
-            );
+        anyhow::ensure!(self.vertex.is_some() ^ self.mesh.is_some(), "expected a vertex or mesh stage");
+        let layout = self.layout.as_ref().ok_or_else(|| anyhow::anyhow!("missing pipeline layout"))?;
+        let mut stages = Vec::new();
+        for (stage, flag) in [
+            (&self.vertex, vk::ShaderStageFlags::VERTEX),
+            (&self.mesh, vk::ShaderStageFlags::MESH_EXT),
+            (&self.task, vk::ShaderStageFlags::TASK_EXT),
+            (&self.geometry, vk::ShaderStageFlags::GEOMETRY),
+            (&self.fragment, vk::ShaderStageFlags::FRAGMENT),
+        ] {
+            if let Some(stage) = stage {
+                stages.push(vk::PipelineShaderStageCreateInfo::default()
+                    .stage(flag).module(stage.module.handle()).name(&stage.entry));
+            }
         }
 
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()

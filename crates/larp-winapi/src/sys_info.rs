@@ -394,10 +394,11 @@ pub mod debug {
         TRUE
     }
 
-    /// Reads this process's memory, checking the range is mapped readable.
+    /// Reads this process's memory with the kernel checking access during the copy.
     ///
     /// # Safety
     /// `lpbuffer` must be writable for `nsize` bytes.
+    #[cfg(target_os = "linux")]
     pub unsafe fn ReadProcessMemory(
         hprocess: HANDLE,
         lpbaseaddress: *const core::ffi::c_void,
@@ -408,44 +409,65 @@ pub mod debug {
         if hprocess.is_null() || lpbaseaddress.is_null() || lpbuffer.is_null() {
             return FALSE;
         }
-        let start = lpbaseaddress as usize;
-        let Some(end) = start.checked_add(nsize) else {
-            return FALSE;
+        let local = libc::iovec {
+            iov_base: lpbuffer,
+            iov_len: nsize,
         };
-        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-            return FALSE;
+        let remote = libc::iovec {
+            iov_base: lpbaseaddress.cast_mut(),
+            iov_len: nsize,
         };
-        let readable = maps.lines().any(|line| {
-            let mut fields = line.split_whitespace();
-            let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
-                return false;
-            };
-            let Some((from, to)) = range.split_once('-') else {
-                return false;
-            };
-            let (Ok(from), Ok(to)) = (
-                usize::from_str_radix(from, 16),
-                usize::from_str_radix(to, 16),
-            ) else {
-                return false;
-            };
-            perms.as_bytes().first() == Some(&b'r') && start >= from && end <= to
-        });
-        if !readable {
-            return FALSE;
+        // SAFETY: both vectors live through the call. The kernel validates the mapped ranges.
+        let read = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+        let copied = if read >= 0 {
+            Some(read as usize)
+        } else if matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM | libc::EACCES | libc::ENOSYS)
+        ) {
+            // Some Linux runtimes disable process_vm_readv even for self-reads.
+            read_through_pipe(lpbaseaddress, lpbuffer, nsize)
+        } else {
+            None
+        };
+        if !lpnumberofbytesread.is_null() {
+            // SAFETY: the caller supplied a writable count.
+            unsafe { *lpnumberofbytesread = copied.unwrap_or(0) };
         }
-        // SAFETY: the range is mapped readable and the destination is the
-        // caller's writable buffer.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                lpbaseaddress.cast::<u8>(),
-                lpbuffer.cast::<u8>(),
-                nsize,
-            );
-            if !lpnumberofbytesread.is_null() {
-                *lpnumberofbytesread = nsize;
+        BOOL::from(copied == Some(nsize))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_through_pipe(
+        source: *const core::ffi::c_void,
+        destination: *mut core::ffi::c_void,
+        len: usize,
+    ) -> Option<usize> {
+        use std::os::fd::AsRawFd;
+
+        let (reader, writer) = std::io::pipe().ok()?;
+        let mut copied = 0;
+        while copied < len {
+            let src = source.wrapping_byte_add(copied);
+            let dst = destination.wrapping_byte_add(copied);
+            // A page-sized write fits in an empty pipe. Stop at page boundaries to report partial copies.
+            let size = (len - copied)
+                .min(4096 - src.addr() % 4096)
+                .min(4096 - dst.addr() % 4096);
+            // SAFETY: the kernel checks both pointers during the copy.
+            let staged = unsafe { libc::write(writer.as_raw_fd(), src, size) };
+            if staged <= 0 {
+                break;
+            }
+            let read = unsafe { libc::read(reader.as_raw_fd(), dst, staged as usize) };
+            if read <= 0 {
+                break;
+            }
+            copied += read as usize;
+            if read != staged {
+                break;
             }
         }
-        TRUE
+        Some(copied)
     }
 }

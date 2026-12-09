@@ -107,7 +107,11 @@ pub fn create(device: &Device, desc: &D3D12_HEAP_DESC) -> Result<HeapState> {
 
 impl super::ID3D12Device {
     /// Creates a heap: one Vulkan memory allocation.
-    pub fn CreateHeap<T>(&self, pdesc: *const D3D12_HEAP_DESC, result__: *mut Option<T>) -> Result<()>
+    pub fn CreateHeap<T>(
+        &self,
+        pdesc: *const D3D12_HEAP_DESC,
+        result__: *mut Option<T>,
+    ) -> Result<()>
     where
         T: crate::core::FromObject,
     {

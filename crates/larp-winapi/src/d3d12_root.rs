@@ -15,6 +15,7 @@
 //! list binds against: table ranges become bindings, root descriptors become
 //! buffer bindings, root constants become push constants.
 
+
 use std::sync::Mutex;
 
 use ash::vk;
@@ -26,9 +27,9 @@ use larp_vk::pipeline::{PipelineLayout, PipelineLayoutBuilder};
 use crate::Win32::Foundation::*;
 use crate::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_RANGE, D3D12_DESCRIPTOR_RANGE1, D3D12_ROOT_PARAMETER,
-    D3D12_ROOT_PARAMETER1, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-    D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_CBV,
+    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, D3D12_ROOT_PARAMETER_TYPE_SRV,
+    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_PARAMETER1, D3D12_ROOT_SIGNATURE_DESC,
     D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_SIGNATURE_FLAGS, D3D12_STATIC_SAMPLER_DESC,
 };
 use crate::core::{Error, Result};
@@ -58,11 +59,19 @@ pub enum RootParam {
     Uav,
 }
 
+#[derive(Debug, Clone)]
+pub struct Parameter {
+    pub kind: RootParam,
+    pub visibility: i32,
+    pub register: u32,
+    pub space: u32,
+}
+
 /// A D3D12 root signature.
 pub struct RootSignatureState {
     pub device: Device,
     pub blob: Vec<u8>,
-    pub params: Vec<RootParam>,
+    pub params: Vec<Parameter>,
     pub static_samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
     pub flags: D3D12_ROOT_SIGNATURE_FLAGS,
     /// Per parameter: the Vulkan binding of each range (tables) or of the
@@ -72,6 +81,16 @@ pub struct RootSignatureState {
     pub push_constants: Vec<Option<(u32, u32)>>,
     /// The total push-constant size.
     pub push_size: u32,
+    /// What the shaders of pipelines made with this signature declared
+    /// ([`super::d3d12_pso::d3d12_spirv::Reflection`]): their set-0 binding
+    /// types and push-constant block. Pipeline creation installs each module
+    /// it translates; the layout merges them over the root-derived one.
+    reflections: Mutex<Vec<super::d3d12_pso::d3d12_spirv::Reflection>>,
+    /// The root parameter -> set-0 binding map the installed reflections
+    /// imply: root parameters in D3D12 order take the module's set-0
+    /// bindings in their (creation) order. `None` until a reflection is
+    /// installed, when the sequential assignment in `bindings` is used.
+    mapping: Mutex<Option<Vec<Vec<u32>>>>,
     layout: Mutex<Option<DescriptorLayout>>,
     pipeline_layout: Mutex<Option<PipelineLayout>>,
 }
@@ -89,7 +108,7 @@ impl std::fmt::Debug for RootSignatureState {
 fn from_parts(
     device: &Device,
     blob: Vec<u8>,
-    params: Vec<RootParam>,
+    params: Vec<Parameter>,
     static_samplers: Vec<D3D12_STATIC_SAMPLER_DESC>,
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> RootSignatureState {
@@ -98,7 +117,7 @@ fn from_parts(
     let mut next_binding = 0u32;
     let mut push_offset = 0u32;
     for param in &params {
-        match param {
+        match &param.kind {
             RootParam::Table(ranges) => {
                 let mut at = Vec::new();
                 for _ in ranges {
@@ -129,12 +148,143 @@ fn from_parts(
         bindings,
         push_constants,
         push_size: push_offset,
+        reflections: Mutex::new(Vec::new()),
+        mapping: Mutex::new(None),
         layout: Mutex::new(None),
         pipeline_layout: Mutex::new(None),
     }
 }
 
 impl RootSignatureState {
+    /// Installs what a pipeline's shader modules declared
+    /// ([`super::d3d12_pso::d3d12_spirv::Reflection`]).
+    ///
+    /// The layout and the draw-time binding map are derived from the root
+    /// signature *and* these reflections: a binding the module declares takes
+    /// the module's type (a table range's SRV may be a raw storage buffer, not
+    /// a sampled image), and the root parameters in D3D12 order take the
+    /// module's set-0 bindings in their creation order. The command list
+    /// pushes descriptors through this signature's layout
+    /// (`d3d12_list::flush_roots`), so both ends must agree on one object;
+    /// that is why the reflection is installed here rather than kept per
+    /// pipeline.
+    ///
+    /// A signature shared by pipelines whose modules declare different
+    /// bindings keeps the union: extra bindings are harmless to a module that
+    /// does not use them, and the order map is the same for modules that
+    /// follow the one convention (translator and dxc both number set 0 from
+    /// zero). A module with a different order is a known limitation: the
+    /// command list would need to select the pipeline's own layout (outside
+    /// this file's ownership).
+    pub fn install_reflection(
+        &self,
+        reflection: super::d3d12_pso::d3d12_spirv::Reflection,
+    ) {
+        if reflection.bindings.is_empty() && reflection.push_constant_size == 0 {
+            return;
+        }
+        let mut reflections = self
+            .reflections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reflections.contains(&reflection) {
+            return;
+        }
+        reflections.push(reflection);
+        // Release the reflection lock before taking the map and layout ones:
+        // `descriptor_layout` takes them in the opposite order and must not
+        // be able to cycle with this install.
+        let snapshot = reflections.clone();
+        drop(reflections);
+        self.remap(&snapshot);
+        *self
+            .layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *self
+            .pipeline_layout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Recomputes the root parameter -> set-0 binding map from the installed
+    /// reflections: parameters in D3D12 order take the reflected bindings in
+    /// ascending (creation) order; a parameter with no reflected binding left
+    /// keeps the sequential assignment.
+    fn remap(&self, reflections: &[super::d3d12_pso::d3d12_spirv::Reflection]) {
+        let mut reflected: Vec<u32> = reflections
+            .iter()
+            .flat_map(|r| r.bound_bindings().map(|b| b.binding))
+            .collect();
+        reflected.sort_unstable();
+        reflected.dedup();
+        if reflected.is_empty() {
+            *self
+                .mapping
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            return;
+        }
+        let mut next = 0usize;
+        let mut mapping = Vec::with_capacity(self.params.len());
+        for (param_index, param) in self.params.iter().enumerate() {
+            match &param.kind {
+                RootParam::Constants { .. } => mapping.push(Vec::new()),
+                RootParam::Table(ranges) => {
+                    let mut at = Vec::with_capacity(ranges.len());
+                    for range_index in 0..ranges.len() {
+                        let base = self.bindings[param_index][range_index];
+                        at.push(reflected.get(next).copied().unwrap_or(base));
+                        next += 1;
+                    }
+                    mapping.push(at);
+                }
+                RootParam::Cbv | RootParam::Srv | RootParam::Uav => {
+                    let base = self.bindings[param_index][0];
+                    mapping.push(vec![reflected.get(next).copied().unwrap_or(base)]);
+                    next += 1;
+                }
+            }
+        }
+        *self
+            .mapping
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mapping);
+    }
+
+    /// The installed reflections' set-0 bindings, one per binding number
+    /// (the first module's type wins), ascending.
+    fn reflected_bindings(&self) -> Vec<super::d3d12_pso::d3d12_spirv::Binding> {
+        let reflections = self
+            .reflections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out: Vec<super::d3d12_pso::d3d12_spirv::Binding> = Vec::new();
+        for reflection in reflections.iter() {
+            for binding in reflection.bound_bindings() {
+                if !out.iter().any(|b| b.binding == binding.binding) {
+                    out.push(*binding);
+                }
+            }
+        }
+        out.sort_by_key(|b| b.binding);
+        out
+    }
+
+    /// The push-constant size the layout must cover: the root signature's
+    /// constants or the shaders' push block, whichever is larger.
+    fn push_constant_size(&self) -> u32 {
+        let reflected = self
+            .reflections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|r| r.push_constant_size)
+            .max()
+            .unwrap_or(0);
+        self.push_size.max(reflected).min(256)
+    }
+
     /// The Vulkan descriptor set layout, made on first use.
     pub fn descriptor_layout(&self) -> Result<DescriptorLayout> {
         let mut slot = self.layout.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -145,36 +295,44 @@ impl RootSignatureState {
         // for them (a descriptor-buffer layout cannot be pushed through).
         let mut builder = DescriptorLayoutBuilder::new()
             .push_descriptor();
+        // The root signature's parameters at the mapped binding numbers.
+        let mut counts = std::collections::HashMap::new();
         for (param_index, param) in self.params.iter().enumerate() {
-            match param {
+            match &param.kind {
                 RootParam::Table(ranges) => {
                     for (range_index, range) in ranges.iter().enumerate() {
-                        let binding = self.bindings[param_index][range_index];
+                        let binding = self.mapped_binding(param_index, range_index);
                         let ty = match range.range_type {
                             0 => vk::DescriptorType::SAMPLED_IMAGE, // SRV
                             1 => vk::DescriptorType::STORAGE_IMAGE, // UAV
                             2 => vk::DescriptorType::UNIFORM_BUFFER, // CBV
                             _ => vk::DescriptorType::SAMPLER,
                         };
+                        let count = range.count.max(1);
+                        counts.insert(binding, count);
                         builder = builder.binding(
                             binding,
                             ty,
-                            range.count.max(1),
+                            count,
                             vk::ShaderStageFlags::ALL,
                         );
                     }
                 }
                 RootParam::Cbv => {
+                    let binding = self.mapped_binding(param_index, 0);
+                    counts.insert(binding, 1);
                     builder = builder.binding(
-                        self.bindings[param_index][0],
+                        binding,
                         vk::DescriptorType::UNIFORM_BUFFER,
                         1,
                         vk::ShaderStageFlags::ALL,
                     );
                 }
                 RootParam::Srv | RootParam::Uav => {
+                    let binding = self.mapped_binding(param_index, 0);
+                    counts.insert(binding, 1);
                     builder = builder.binding(
-                        self.bindings[param_index][0],
+                        binding,
                         vk::DescriptorType::STORAGE_BUFFER,
                         1,
                         vk::ShaderStageFlags::ALL,
@@ -182,6 +340,22 @@ impl RootSignatureState {
                 }
                 RootParam::Constants { .. } => {}
             }
+        }
+        // The shader's own types win: a raw buffer a table range holds is a
+        // storage buffer in the module even though D3D12 calls the range an
+        // SRV. Keep the root's element count where it has one (the table's
+        // size), so an array binding still fits every entry the list pushes.
+        for binding in self.reflected_bindings() {
+            let count = counts
+                .get(&binding.binding)
+                .copied()
+                .unwrap_or_else(|| if binding.array { binding.count.max(1) } else { 1 });
+            builder = builder.binding(
+                binding.binding,
+                binding.ty,
+                count,
+                vk::ShaderStageFlags::ALL,
+            );
         }
         let layout = builder
             .build(&self.device)
@@ -202,11 +376,12 @@ impl RootSignatureState {
         let descriptor = self.descriptor_layout()?;
         let mut builder = PipelineLayoutBuilder::new()
             .set_layout(descriptor.handle());
-        if self.push_size > 0 {
+        let push_size = self.push_constant_size();
+        if push_size > 0 {
             builder = builder.push_constants(
                 vk::ShaderStageFlags::ALL,
                 0,
-                self.push_size.min(256),
+                push_size,
             );
         }
         let layout = builder.build(&self.device).map_err(|_| Error::from_hresult(E_FAIL))?;
@@ -216,7 +391,29 @@ impl RootSignatureState {
 
     /// The binding of range `range` of parameter `param`.
     pub fn binding(&self, param: u32, range: u32) -> Option<u32> {
-        self.bindings.get(param as usize)?.get(range as usize).copied()
+        if let Some(mapping) = self
+            .mapping
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            && let Some(binding) = mapping
+                .get(param as usize)
+                .and_then(|ranges| ranges.get(range as usize))
+                .copied()
+        {
+            return Some(binding);
+        }
+        self.bindings
+            .get(param as usize)?
+            .get(range as usize)
+            .copied()
+    }
+
+    /// The mapped binding of a parameter's range (the installed reflection's
+    /// when there is one, else the sequential assignment).
+    fn mapped_binding(&self, param: usize, range: usize) -> u32 {
+        self.binding(param as u32, range as u32)
+            .unwrap_or_else(|| self.bindings[param][range])
     }
 
     /// The push-constant range of a constants parameter.
@@ -226,7 +423,7 @@ impl RootSignatureState {
 
     /// The descriptor type a table range becomes.
     pub fn range_type(&self, param: u32, range: u32) -> Option<Range> {
-        match self.params.get(param as usize)? {
+        match &self.params.get(param as usize)?.kind {
             RootParam::Table(ranges) => ranges.get(range as usize).copied(),
             _ => None,
         }
@@ -336,13 +533,14 @@ pub fn serialize(desc: &D3D12_ROOT_SIGNATURE_DESC, version: i32) -> Vec<u8> {
             }
         }
     }
-    let samplers: &[D3D12_STATIC_SAMPLER_DESC] =
-        if desc.pStaticSamplers.is_null() || desc.NumStaticSamplers == 0 {
-            &[]
-        } else {
-            // SAFETY: as above.
-            unsafe { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) }
-        };
+    let samplers: &[D3D12_STATIC_SAMPLER_DESC] = if desc.pStaticSamplers.is_null()
+        || desc.NumStaticSamplers == 0
+    {
+        &[]
+    } else {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) }
+    };
     for sampler in samplers {
         put(sampler.Filter.0 as u32);
         put(sampler.AddressU.0 as u32);
@@ -363,7 +561,9 @@ pub fn serialize(desc: &D3D12_ROOT_SIGNATURE_DESC, version: i32) -> Vec<u8> {
 
 /// Writes the description of a versioned root signature in the facade's
 /// blob format.
-pub fn serialize_versioned(desc: &crate::Win32::Graphics::Direct3D12::D3D12_VERSIONED_ROOT_SIGNATURE_DESC) -> Vec<u8> {
+pub fn serialize_versioned(
+    desc: &crate::Win32::Graphics::Direct3D12::D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+) -> Vec<u8> {
     // SAFETY: the union's active member is chosen by the version.
     unsafe {
         match desc.Version.0 {
@@ -401,7 +601,8 @@ fn serialize1(desc: &D3D12_ROOT_SIGNATURE_DESC1) -> Vec<u8> {
     put(desc.Flags.0 as u32);
     put(desc.NumParameters);
     put(desc.NumStaticSamplers);
-    let params: &[D3D12_ROOT_PARAMETER1] = if desc.pParameters.is_null() || desc.NumParameters == 0 {
+    let params: &[D3D12_ROOT_PARAMETER1] = if desc.pParameters.is_null() || desc.NumParameters == 0
+    {
         &[]
     } else {
         // SAFETY: the caller promises the array is as long as its count.
@@ -447,13 +648,14 @@ fn serialize1(desc: &D3D12_ROOT_SIGNATURE_DESC1) -> Vec<u8> {
             }
         }
     }
-    let samplers: &[D3D12_STATIC_SAMPLER_DESC] =
-        if desc.pStaticSamplers.is_null() || desc.NumStaticSamplers == 0 {
-            &[]
-        } else {
-            // SAFETY: as above.
-            unsafe { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) }
-        };
+    let samplers: &[D3D12_STATIC_SAMPLER_DESC] = if desc.pStaticSamplers.is_null()
+        || desc.NumStaticSamplers == 0
+    {
+        &[]
+    } else {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(desc.pStaticSamplers, desc.NumStaticSamplers as usize) }
+    };
     for sampler in samplers {
         put(sampler.Filter.0 as u32);
         put(sampler.AddressU.0 as u32);
@@ -495,7 +697,7 @@ impl<'a> Reader<'a> {
 pub fn parse(
     blob: &[u8],
 ) -> Option<(
-    Vec<RootParam>,
+    Vec<Parameter>,
     Vec<D3D12_STATIC_SAMPLER_DESC>,
     D3D12_ROOT_SIGNATURE_FLAGS,
     u32,
@@ -511,7 +713,8 @@ pub fn parse(
     let mut params = Vec::new();
     for _ in 0..param_count {
         let ty = reader.u32()? as i32;
-        let _visibility = reader.u32()?;
+        let visibility = reader.u32()? as i32;
+        let (mut register, mut space) = (0, 0);
         let param = match ty {
             0 => {
                 let range_count = reader.u32()?;
@@ -528,28 +731,28 @@ pub fn parse(
                 RootParam::Table(ranges)
             }
             1 => {
-                let _register = reader.u32()?;
-                let _space = reader.u32()?;
+                register = reader.u32()?;
+                space = reader.u32()?;
                 let count = reader.u32()?;
                 RootParam::Constants { count }
             }
             2 => {
-                let _register = reader.u32()?;
-                let _space = reader.u32()?;
+                register = reader.u32()?;
+                space = reader.u32()?;
                 RootParam::Cbv
             }
             3 => {
-                let _register = reader.u32()?;
-                let _space = reader.u32()?;
+                register = reader.u32()?;
+                space = reader.u32()?;
                 RootParam::Srv
             }
             _ => {
-                let _register = reader.u32()?;
-                let _space = reader.u32()?;
+                register = reader.u32()?;
+                space = reader.u32()?;
                 RootParam::Uav
             }
         };
-        params.push(param);
+        params.push(Parameter { kind: param, visibility, register, space });
     }
     let mut samplers = Vec::new();
     for _ in 0..sampler_count {

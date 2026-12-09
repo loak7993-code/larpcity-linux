@@ -46,9 +46,9 @@ pub struct VersionedDesc {
 }
 
 type Serialize =
-    unsafe extern "system" fn(*const Desc, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
+    unsafe extern "win64" fn(*const Desc, u32, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
 type SerializeVersioned =
-    unsafe extern "system" fn(*const VersionedDesc, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
+    unsafe extern "win64" fn(*const VersionedDesc, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
 
 /// An export of the host's `d3d12.dll` in System32, looked up once.
 fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
@@ -87,7 +87,7 @@ fn without_console_flags(desc: Desc) -> Desc {
 }
 
 /// `d3d12_xs!D3D12SerializeRootSignature`.
-pub extern "system" fn serialize(
+pub extern "win64" fn serialize(
     desc: *const Desc,
     version: u32,
     blob: *mut *mut c_void,
@@ -114,7 +114,7 @@ pub extern "system" fn serialize(
 }
 
 /// `d3d12_xs!D3D12SerializeVersionedRootSignature`.
-pub extern "system" fn serialize_versioned(
+pub extern "win64" fn serialize_versioned(
     desc: *const VersionedDesc,
     blob: *mut *mut c_void,
     error: *mut *mut c_void,
@@ -137,13 +137,13 @@ pub extern "system" fn serialize_versioned(
 }
 
 type Deserialize =
-    unsafe extern "system" fn(*const u8, usize, *const Iid, *mut *mut c_void) -> HRESULT;
+    unsafe extern "win64" fn(*const u8, usize, *const Iid, *mut *mut c_void) -> HRESULT;
 
 /// `d3d12_xs!D3D12CreateRootSignatureDeserializer`: our blobs are the
 /// host's serialization, so the host's deserializer reads them, and its
 /// object (IUnknown, then the description getter) is laid out as the
 /// console's. The title's upscaler asks with the PC interface id.
-pub extern "system" fn create_deserializer(
+pub extern "win64" fn create_deserializer(
     blob: *const u8,
     size: usize,
     iid: *const Iid,
@@ -169,7 +169,7 @@ struct RootSignature {
 }
 
 /// Device method.
-pub(crate) extern "system" fn create(
+pub(crate) extern "win64" fn create(
     _: This,
     _nodes: u32,
     blob: *const u8,
@@ -190,11 +190,11 @@ pub(crate) extern "system" fn create(
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<RootSignature>(this)
 }
 

@@ -37,11 +37,11 @@ const WORK: u32 = 0;
 const COMPLETION: u32 = 1;
 const INFINITE: u32 = u32::MAX;
 
-type Callback = extern "system" fn(*mut c_void, bool);
-type MonitorCallback = extern "system" fn(*mut c_void, *const Queue, u32);
-type TerminatedCallback = extern "system" fn(*mut c_void);
-type CompletionRoutine = extern "system" fn(*mut AsyncBlock);
-type Provider = extern "system" fn(u32, *const ProviderData) -> HRESULT;
+type Callback = extern "win64" fn(*mut c_void, bool);
+type MonitorCallback = extern "win64" fn(*mut c_void, *const Queue, u32);
+type TerminatedCallback = extern "win64" fn(*mut c_void);
+type CompletionRoutine = extern "win64" fn(*mut AsyncBlock);
+type Provider = extern "win64" fn(u32, *const ProviderData) -> HRESULT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -872,7 +872,7 @@ pub fn XAsyncBegin(
 
 /// Queues the provider's `DoWork` on the block's work port.
 pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
-    extern "system" fn work(block: *mut c_void, canceled: bool) {
+    extern "win64" fn work(block: *mut c_void, canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         let Some(call) = call(block) else { return };
         let hr = if canceled {
@@ -919,7 +919,7 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
-    extern "system" fn complete(block: *mut c_void, _canceled: bool) {
+    extern "win64" fn complete(block: *mut c_void, _canceled: bool) {
         let block = block.cast::<AsyncBlock>();
         // SAFETY: read before the status was published; see below.
         if let Some(routine) = unsafe { (*block).callback } {
@@ -1079,7 +1079,7 @@ pub fn finished_with(
     result: Result<Vec<u8>, HRESULT>,
 ) -> HRESULT {
     type Data = Result<Vec<u8>, HRESULT>;
-    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+    extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is the
         // boxed result until cleanup frees it.
         let data = unsafe { &*data };
@@ -1135,7 +1135,7 @@ pub fn pending_with(
         inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
         cleaned: AtomicBool,
     }
-    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+    extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is an
         // `Arc<PendingData>` reference owned by the call until `OP_CLEANUP`.
         let data = unsafe { &*data };
@@ -1218,12 +1218,12 @@ pub fn bytes<T: Copy>(value: T) -> Vec<u8> {
     unsafe { std::slice::from_raw_parts((&raw const value).cast::<u8>(), size_of::<T>()) }.to_vec()
 }
 
-type Work = extern "system" fn(*mut AsyncBlock) -> HRESULT;
+type Work = extern "win64" fn(*mut AsyncBlock) -> HRESULT;
 
 /// Runs `work` on the block's work port as an async call of its own; its
 /// return value is the call's result.
 pub fn XAsyncRun(block: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
-    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+    extern "win64" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data.
         let data = unsafe { &*data };
         match op {
@@ -1258,19 +1258,19 @@ pub static OBJECT: Object = Object::new("task queue", &VTABLE);
 pub const INTERFACES: &[Interface] = &[(PROVIDER, PROVIDER, &OBJECT)];
 
 type This = *const Object;
-extern "system" fn m_get_status(_: This, b: *mut AsyncBlock, wait: u8) -> HRESULT {
+extern "win64" fn m_get_status(_: This, b: *mut AsyncBlock, wait: u8) -> HRESULT {
     XAsyncGetStatus(b, wait != 0)
 }
-extern "system" fn m_get_result_size(_: This, b: *mut AsyncBlock, out: *mut usize) -> HRESULT {
+extern "win64" fn m_get_result_size(_: This, b: *mut AsyncBlock, out: *mut usize) -> HRESULT {
     XAsyncGetResultSize(b, out)
 }
-extern "system" fn m_cancel(_: This, b: *mut AsyncBlock) {
+extern "win64" fn m_cancel(_: This, b: *mut AsyncBlock) {
     XAsyncCancel(b)
 }
-extern "system" fn m_run(_: This, b: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
+extern "win64" fn m_run(_: This, b: *mut AsyncBlock, work: Option<Work>) -> HRESULT {
     XAsyncRun(b, work)
 }
-extern "system" fn m_begin(
+extern "win64" fn m_begin(
     _: This,
     b: *mut AsyncBlock,
     context: *mut c_void,
@@ -1280,13 +1280,13 @@ extern "system" fn m_begin(
 ) -> HRESULT {
     XAsyncBegin(b, context, identity, name, provider)
 }
-extern "system" fn m_schedule(_: This, b: *mut AsyncBlock, delay: u32) -> HRESULT {
+extern "win64" fn m_schedule(_: This, b: *mut AsyncBlock, delay: u32) -> HRESULT {
     XAsyncSchedule(b, delay)
 }
-extern "system" fn m_complete(_: This, b: *mut AsyncBlock, hr: HRESULT, size: usize) {
+extern "win64" fn m_complete(_: This, b: *mut AsyncBlock, hr: HRESULT, size: usize) {
     XAsyncComplete(b, hr, size)
 }
-extern "system" fn m_get_result(
+extern "win64" fn m_get_result(
     _: This,
     b: *mut AsyncBlock,
     identity: *const c_void,
@@ -1296,7 +1296,7 @@ extern "system" fn m_get_result(
 ) -> HRESULT {
     XAsyncGetResult(b, identity, size, buffer, used)
 }
-extern "system" fn m_create(
+extern "win64" fn m_create(
     _: This,
     work: u32,
     completion: u32,
@@ -1304,7 +1304,7 @@ extern "system" fn m_create(
 ) -> HRESULT {
     XTaskQueueCreate(work, completion, out)
 }
-extern "system" fn m_create_composite(
+extern "win64" fn m_create_composite(
     _: This,
     work: *const c_void,
     completion: *const c_void,
@@ -1312,7 +1312,7 @@ extern "system" fn m_create_composite(
 ) -> HRESULT {
     XTaskQueueCreateComposite(work, completion, out)
 }
-extern "system" fn m_get_port(
+extern "win64" fn m_get_port(
     _: This,
     q: *const Queue,
     port: u32,
@@ -1320,16 +1320,16 @@ extern "system" fn m_get_port(
 ) -> HRESULT {
     XTaskQueueGetPort(q, port, out)
 }
-extern "system" fn m_duplicate(_: This, q: *const Queue, out: *mut *const Queue) -> HRESULT {
+extern "win64" fn m_duplicate(_: This, q: *const Queue, out: *mut *const Queue) -> HRESULT {
     XTaskQueueDuplicateHandle(q, out)
 }
-extern "system" fn m_dispatch(_: This, q: *const Queue, port: u32, timeout: u32) -> bool {
+extern "win64" fn m_dispatch(_: This, q: *const Queue, port: u32, timeout: u32) -> bool {
     XTaskQueueDispatch(q, port, timeout)
 }
-extern "system" fn m_close(_: This, q: *const Queue) {
+extern "win64" fn m_close(_: This, q: *const Queue) {
     XTaskQueueCloseHandle(q)
 }
-extern "system" fn m_submit(
+extern "win64" fn m_submit(
     _: This,
     q: *const Queue,
     port: u32,
@@ -1338,7 +1338,7 @@ extern "system" fn m_submit(
 ) -> HRESULT {
     XTaskQueueSubmitDelayedCallback(q, port, 0, context, callback)
 }
-extern "system" fn m_submit_delayed(
+extern "win64" fn m_submit_delayed(
     _: This,
     q: *const Queue,
     port: u32,
@@ -1348,7 +1348,7 @@ extern "system" fn m_submit_delayed(
 ) -> HRESULT {
     XTaskQueueSubmitDelayedCallback(q, port, delay, context, callback)
 }
-extern "system" fn m_terminate(
+extern "win64" fn m_terminate(
     _: This,
     q: *const Queue,
     wait: u8,
@@ -1357,7 +1357,7 @@ extern "system" fn m_terminate(
 ) -> HRESULT {
     XTaskQueueTerminate(q, wait != 0, context, callback)
 }
-extern "system" fn m_register_monitor(
+extern "win64" fn m_register_monitor(
     _: This,
     q: *const Queue,
     context: *mut c_void,
@@ -1366,18 +1366,18 @@ extern "system" fn m_register_monitor(
 ) -> HRESULT {
     XTaskQueueRegisterMonitor(q, context, callback, token)
 }
-extern "system" fn m_unregister_monitor(_: This, q: *const Queue, token: u64) {
+extern "win64" fn m_unregister_monitor(_: This, q: *const Queue, token: u64) {
     XTaskQueueUnregisterMonitor(q, token)
 }
-extern "system" fn m_get_process_queue(_: This, out: *mut *const Queue) -> bool {
+extern "win64" fn m_get_process_queue(_: This, out: *mut *const Queue) -> bool {
     XTaskQueueGetCurrentProcessTaskQueue(out)
 }
-extern "system" fn m_set_process_queue(_: This, q: *const Queue) {
+extern "win64" fn m_set_process_queue(_: This, q: *const Queue) {
     XTaskQueueSetCurrentProcessTaskQueue(q)
 }
 /// The runtime's debug check that the caller is not a time-critical thread,
 /// which every runtime call in a title makes first.
-extern "system" fn m_check_thread(_: This) {}
+extern "win64" fn m_check_thread(_: This) {}
 
 static VTABLE: Methods<31> = Methods([
     missing::<0> as *const (),         // 0x00 QueryInterface
@@ -1533,7 +1533,7 @@ mod tests {
 
     #[test]
     fn delayed_callback_on_terminated_queue_runs_canceled_and_is_not_enqueued() {
-        extern "system" fn cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: points to an `AtomicUsize` kept alive until after terminate returns.
             let flag = unsafe { &*ctx.cast::<AtomicUsize>() };
             flag.store(if canceled { 2 } else { 1 }, Ordering::Release);
@@ -1569,12 +1569,12 @@ mod tests {
         struct Ctx {
             events: Mutex<Vec<&'static str>>,
         }
-        extern "system" fn delayed_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn delayed_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `Ctx` outlives `XTaskQueueTerminate(wait=true)`.
             let ctx = unsafe { &*ctx.cast::<Ctx>() };
             lock(&ctx.events).push(if canceled { "delayed_canceled" } else { "delayed_ran" });
         }
-        extern "system" fn term_cb(ctx: *mut c_void) {
+        extern "win64" fn term_cb(ctx: *mut c_void) {
             // SAFETY: `Ctx` outlives `XTaskQueueTerminate(wait=true)`.
             let ctx = unsafe { &*ctx.cast::<Ctx>() };
             lock(&ctx.events).push("terminated");
@@ -1614,7 +1614,7 @@ mod tests {
             release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             events: Mutex<Vec<&'static str>>,
         }
-        extern "system" fn work_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn work_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `InFlightCtx` outlives both worker and terminate threads.
             let ctx = unsafe { &*ctx.cast::<InFlightCtx>() };
             assert!(!canceled, "in-flight callback started before termination");
@@ -1626,7 +1626,7 @@ mod tests {
             }
             lock(&ctx.events).push("in_flight_done");
         }
-        extern "system" fn term_cb(ctx: *mut c_void) {
+        extern "win64" fn term_cb(ctx: *mut c_void) {
             // SAFETY: `InFlightCtx` outlives terminate.
             let ctx = unsafe { &*ctx.cast::<InFlightCtx>() };
             lock(&ctx.events).push("terminated");
@@ -1709,7 +1709,7 @@ mod tests {
             release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             events: Mutex<Vec<&'static str>>,
         }
-        extern "system" fn blocking_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn blocking_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `PortCtx` outlives termination.
             let ctx = unsafe { &*ctx.cast::<PortCtx>() };
             assert!(!canceled, "first callback started before termination");
@@ -1721,12 +1721,12 @@ mod tests {
             }
             lock(&ctx.events).push("in_flight_done");
         }
-        extern "system" fn queued_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn queued_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `PortCtx` outlives termination.
             let ctx = unsafe { &*ctx.cast::<PortCtx>() };
             lock(&ctx.events).push(if canceled { "queued_canceled" } else { "queued_ran" });
         }
-        extern "system" fn term_cb(ctx: *mut c_void) {
+        extern "win64" fn term_cb(ctx: *mut c_void) {
             // SAFETY: `PortCtx` outlives termination.
             let ctx = unsafe { &*ctx.cast::<PortCtx>() };
             lock(&ctx.events).push("terminated");
@@ -1816,7 +1816,7 @@ mod tests {
             allow_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             done_tx: Mutex<Option<std::sync::mpsc::Sender<std::thread::ThreadId>>>,
         }
-        extern "system" fn async_only_term_cb(ctx: *mut c_void) {
+        extern "win64" fn async_only_term_cb(ctx: *mut c_void) {
             // SAFETY: `AsyncOnlyCtx` lives until `done_rx` receives.
             let ctx = unsafe { &*ctx.cast::<AsyncOnlyCtx>() };
             if let Some(rx) = lock(&ctx.allow_rx).take() {
@@ -1853,7 +1853,7 @@ mod tests {
             term_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
             events: Mutex<Vec<&'static str>>,
         }
-        extern "system" fn in_flight_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn in_flight_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `DeferredCtx` lives until after `term_rx` receives.
             let ctx = unsafe { &*ctx.cast::<DeferredCtx>() };
             assert!(!canceled);
@@ -1865,7 +1865,7 @@ mod tests {
             }
             lock(&ctx.events).push("in_flight_done");
         }
-        extern "system" fn deferred_term_cb(ctx: *mut c_void) {
+        extern "win64" fn deferred_term_cb(ctx: *mut c_void) {
             // SAFETY: `DeferredCtx` lives until after `term_rx` receives.
             let ctx = unsafe { &*ctx.cast::<DeferredCtx>() };
             lock(&ctx.events).push("terminated");
@@ -1907,12 +1907,12 @@ mod tests {
         struct Record {
             events: Mutex<Vec<(&'static str, bool)>>,
         }
-        extern "system" fn base_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn base_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `Record` outlives all callbacks and queues.
             let rec = unsafe { &*ctx.cast::<Record>() };
             lock(&rec.events).push(("base", canceled));
         }
-        extern "system" fn comp_cb(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn comp_cb(ctx: *mut c_void, canceled: bool) {
             // SAFETY: `Record` outlives all callbacks and queues.
             let rec = unsafe { &*ctx.cast::<Record>() };
             lock(&rec.events).push(("comp", canceled));
@@ -1974,7 +1974,7 @@ mod tests {
             done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
             events: Mutex<Vec<(&'static str, bool)>>,
         }
-        extern "system" fn ser_blocker(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn ser_blocker(ctx: *mut c_void, canceled: bool) {
             let ctx = unsafe { &*ctx.cast::<SerCtx>() };
             if let Some(tx) = lock(&ctx.entered_tx).take() {
                 let _ = tx.send(());
@@ -1984,11 +1984,11 @@ mod tests {
             }
             lock(&ctx.events).push(("base_first", canceled));
         }
-        extern "system" fn ser_comp(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn ser_comp(ctx: *mut c_void, canceled: bool) {
             let ctx = unsafe { &*ctx.cast::<SerCtx>() };
             lock(&ctx.events).push(("comp_queued", canceled));
         }
-        extern "system" fn ser_base_second(ctx: *mut c_void, canceled: bool) {
+        extern "win64" fn ser_base_second(ctx: *mut c_void, canceled: bool) {
             let ctx = unsafe { &*ctx.cast::<SerCtx>() };
             lock(&ctx.events).push(("base_second", canceled));
             if let Some(tx) = lock(&ctx.done_tx).take() {
@@ -2044,7 +2044,7 @@ mod tests {
 
     #[test]
     fn closing_last_handle_with_queued_work_does_not_leak_queue() {
-        extern "system" fn noop_cb(_ctx: *mut c_void, _canceled: bool) {}
+        extern "win64" fn noop_cb(_ctx: *mut c_void, _canceled: bool) {}
 
         // 1. Manual queue closed without terminating or draining queued tasks:
         //    Queue, its Port, and QueueAccounting must all be freed immediately.
@@ -2085,7 +2085,7 @@ mod tests {
             release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             second_done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         }
-        extern "system" fn ser_block(ctx: *mut c_void, _canceled: bool) {
+        extern "win64" fn ser_block(ctx: *mut c_void, _canceled: bool) {
             let ctx = unsafe { &*ctx.cast::<SerCloseCtx>() };
             if let Some(tx) = lock(&ctx.entered_tx).take() {
                 let _ = tx.send(());
@@ -2094,7 +2094,7 @@ mod tests {
                 let _ = rx.recv();
             }
         }
-        extern "system" fn ser_second(ctx: *mut c_void, _canceled: bool) {
+        extern "win64" fn ser_second(ctx: *mut c_void, _canceled: bool) {
             let ctx = unsafe { &*ctx.cast::<SerCloseCtx>() };
             if let Some(tx) = lock(&ctx.second_done_tx).take() {
                 let _ = tx.send(());
@@ -2146,7 +2146,7 @@ mod tests {
             release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             term_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         }
-        extern "system" fn in_flight(ctx: *mut c_void, _canceled: bool) {
+        extern "win64" fn in_flight(ctx: *mut c_void, _canceled: bool) {
             let ctx = unsafe { &*ctx.cast::<CloseAfterTermCtx>() };
             if let Some(tx) = lock(&ctx.entered_tx).take() {
                 let _ = tx.send(());
@@ -2155,7 +2155,7 @@ mod tests {
                 let _ = rx.recv();
             }
         }
-        extern "system" fn term_cb(ctx: *mut c_void) {
+        extern "win64" fn term_cb(ctx: *mut c_void) {
             let ctx = unsafe { &*ctx.cast::<CloseAfterTermCtx>() };
             if let Some(tx) = lock(&ctx.term_tx).take() {
                 let _ = tx.send(());
@@ -2206,7 +2206,7 @@ mod tests {
             release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
             saw_status_in_cleanup: AtomicUsize,
         }
-        extern "system" fn gated_provider(op: u32, data: *const ProviderData) -> HRESULT {
+        extern "win64" fn gated_provider(op: u32, data: *const ProviderData) -> HRESULT {
             // SAFETY: valid provider data; context points to `CleanupGate` kept alive for the test.
             let data = unsafe { &*data };
             if op == OP_CLEANUP {
@@ -2225,7 +2225,7 @@ mod tests {
             }
             S_OK
         }
-        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+        extern "win64" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
             S_OK
         }
 
@@ -2293,7 +2293,7 @@ mod tests {
 
     #[test]
     fn get_status_wait_concurrent_stress_never_returns_e_pending() {
-        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+        extern "win64" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
             S_OK
         }
 

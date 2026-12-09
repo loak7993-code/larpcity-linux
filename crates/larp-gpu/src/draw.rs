@@ -4731,6 +4731,13 @@ impl State {
         let views = (self.heaps[0] != 0)
             .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
             .flatten();
+        let mut placements: Vec<&'static str> = Vec::new();
+        let mut add_placement = |what: &'static str| {
+            if !placements.contains(&what) {
+                placements.push(what);
+            }
+        };
+        let mut reads = Vec::new();
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
@@ -4745,16 +4752,59 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
+            // Our own buffers of a program that reads title memory by
+            // address or picks buffers from the heap by index.
+            let host = &t.host;
+            if host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) {
+                match crate::memory::directory_in_pc() {
+                    Some(true) => add_placement("dir-pc"),
+                    Some(false) => add_placement("dir-card"),
+                    None => {}
+                }
+            }
+            if host.root_uavs.contains(&larp_shader::emit::SLOT_FAULTS) {
+                add_placement("faults-pc");
+            }
+            if host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
+                && self.strides_heap().is_some_and(|h| h.contains("PC memory"))
+            {
+                add_placement("strides-pc");
+            }
             for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
                 if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
-                        .map(|s| (s.gpu(*address), s.left(*address)));
+                        .map(|s| {
+                            add_placement(s.placement());
+                            (s.gpu(*address), s.left(*address))
+                        });
                     let _ = write!(text, " root{slot}={address:#x} host {host:#x?}");
                 }
             }
+            self.stage_reads(stage, compute, &mut reads, |view| {
+                if matches!(view, View::Constant(..)) {
+                    add_placement("up");
+                } else if let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(view) {
+                    add_placement(shadow.placement());
+                }
+            });
         }
-        let _ = write!(text, " tables {:?}", self.reads(compute));
-        let _ = write!(text, " {{mem {}}}", self.placements(&kind, compute).join(","));
+        if !compute {
+            for (slot, v) in self.vertex.iter().enumerate() {
+                if p.slots & 1 << slot != 0
+                    && v.address != 0
+                    && let Some(s) = crate::shadow::find(v.address, u64::from(v.size.max(1)))
+                {
+                    add_placement(s.placement());
+                }
+            }
+            if kind.starts_with("indexed")
+                && let Some(s) = crate::shadow::find(self.index.address, u64::from(self.index.size.max(1)))
+            {
+                add_placement(s.placement());
+            }
+        }
+        let _ = write!(text, " tables {reads:?}");
+        let _ = write!(text, " {{mem {}}}", placements.join(","));
         // The timing run's slowest programs: everything they bind, said in
         // the report (`crate::copystat::where_wanted`).
         if crate::host::timing_run()
@@ -4959,83 +5009,6 @@ impl State {
             }
         }
         text
-    }
-
-    /// Where the buffer memory a command reads lives (diagnostics, for the
-    /// timing run's sums by placement, `crate::copystat`): for its root
-    /// views, vertex and index buffers and the buffer views of its tables,
-    /// each host copy's [`crate::shadow::Shadow::placement`], and "up" for
-    /// constant buffer views of tables (filled in scratch memory, or on the
-    /// card behind flights). Views picked by index from the heap are not
-    /// looked at.
-    #[cfg(feature = "diagnostics")]
-    fn placements(&self, kind: &str, compute: bool) -> Vec<&'static str> {
-        let mut out: Vec<&'static str> = Vec::new();
-        let mut add = |what: &'static str| {
-            if !out.contains(&what) {
-                out.push(what);
-            }
-        };
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return Vec::new();
-        };
-        for stage in &p.stages {
-            // Our own buffers of a program that reads title memory by
-            // address or picks buffers from the heap by index.
-            let host = &stage.translated().host;
-            if host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) {
-                match crate::memory::directory_in_pc() {
-                    Some(true) => add("dir-pc"),
-                    Some(false) => add("dir-card"),
-                    None => {}
-                }
-            }
-            if host.root_uavs.contains(&larp_shader::emit::SLOT_FAULTS) {
-                add("faults-pc");
-            }
-            if host.root_srvs.contains(&larp_shader::emit::SLOT_STRIDES)
-                && self.strides_heap().is_some_and(|h| h.contains("PC memory"))
-            {
-                add("strides-pc");
-            }
-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs).chain(&stage.root_uavs) {
-                if let Some(Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot))
-                    && let Some(s) = crate::shadow::find(*address, 1)
-                {
-                    add(s.placement());
-                }
-            }
-            for u in stage.translated().used.iter().filter(|u| u.root == RootType::Table && u.kind != ResourceType::Sampler) {
-                let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                    continue;
-                };
-                match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4) {
-                    Some(View::Constant(..)) => add("up"),
-                    Some(view) => {
-                        if let Some((s, _, _)) = crate::descriptor::host::buffer_copy(&view) {
-                            add(s.placement());
-                        }
-                    }
-                    None => {}
-                }
-            }
-        }
-        if !compute {
-            for (slot, v) in self.vertex.iter().enumerate() {
-                if p.slots & 1 << slot != 0
-                    && v.address != 0
-                    && let Some(s) = crate::shadow::find(v.address, u64::from(v.size.max(1)))
-                {
-                    add(s.placement());
-                }
-            }
-            if kind.starts_with("indexed")
-                && let Some(s) = crate::shadow::find(self.index.address, u64::from(self.index.size.max(1)))
-            {
-                add(s.placement());
-            }
-        }
-        out
     }
 
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
@@ -6356,22 +6329,36 @@ impl State {
         };
         let mut out = Vec::new();
         for stage in &p.stages {
-            let t = stage.translated();
-            for u in &t.used {
-                let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
-                    (RootType::Table, Some(Root::Table(table))) => {
-                        let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        describe(crate::descriptor::view(handle).as_ref())
-                    }
-                    (root, _) => format!("{root:?}"),
-                };
-                out.push(format!(
-                    "{} {:?} s{}+{}: {what}",
-                    stage.shader.hash, u.kind, u.slot, u.table_offset_dwords
-                ));
-            }
+            self.stage_reads(stage, compute, &mut out, |_| {});
         }
         out
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn stage_reads(
+        &self,
+        stage: &crate::pipeline::host::Stage,
+        compute: bool,
+        out: &mut Vec<String>,
+        mut buffer_view: impl FnMut(&View),
+    ) {
+        for u in &stage.translated().used {
+            let what = match (u.root, self.roots_ref(compute).get(usize::from(u.slot))) {
+                (RootType::Table, Some(Root::Table(table))) => {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let view = crate::descriptor::view(handle);
+                    if u.kind != ResourceType::Sampler && let Some(view) = view.as_ref() {
+                        buffer_view(view);
+                    }
+                    describe(view.as_ref())
+                }
+                (root, _) => format!("{root:?}"),
+            };
+            out.push(format!(
+                "{} {:?} s{}+{}: {what}",
+                stage.shader.hash, u.kind, u.slot, u.table_offset_dwords
+            ));
+        }
     }
 
     /// With frame generation (`crate::hudless`), before a draw into one

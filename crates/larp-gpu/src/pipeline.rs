@@ -66,6 +66,17 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
 }
 
+impl Shader {
+    /// The title's console container, as it arrived.
+    ///
+    /// The Linux Vulkan facade decodes this (`translate_spirv`) instead of the
+    /// host DXIL the Windows path compiles; see `host::stage_bytecode`.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -758,7 +769,7 @@ fn hand_out(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_graphics(
+pub(crate) extern "win64" fn create_graphics(
     _: This,
     desc: *const GraphicsHead,
     iid: *const Iid,
@@ -774,7 +785,7 @@ pub(crate) extern "system" fn create_graphics(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_compute(
+pub(crate) extern "win64" fn create_compute(
     _: This,
     desc: *const ComputeHead,
     iid: *const Iid,
@@ -797,7 +808,7 @@ pub(crate) extern "system" fn create_compute(
 /// extensions `(desc, extension count, extensions, iid, out)`.
 /// shortcut: the extensions (console shader settings) are ignored, as is
 /// the rest of the description.
-pub(crate) extern "system" fn create_compute_x(
+pub(crate) extern "win64" fn create_compute_x(
     this: This,
     desc: *const ComputeHead,
     _extensions: u32,
@@ -869,7 +880,7 @@ fn subobject_end(at: usize, padded_size: usize, data_size: usize, total: usize) 
 }
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
-pub(crate) extern "system" fn create_stream(
+pub(crate) extern "win64" fn create_stream(
     _: This,
     desc: *const StreamDesc,
     iid: *const Iid,
@@ -929,11 +940,11 @@ pub(crate) extern "system" fn create_stream(
     hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 

@@ -35,7 +35,7 @@ impl GuestObject {
 
 impl Drop for GuestObject {
     fn drop(&mut self) {
-        let release: extern "system" fn(This) -> u32 = unsafe { transmute(self.slot(2)) };
+        let release: extern "win64" fn(This) -> u32 = unsafe { transmute(self.slot(2)) };
         release(self.0);
     }
 }
@@ -90,7 +90,7 @@ fn list(kind: u32, newer: bool) -> GuestObject {
 
 fn submit(queue: &GuestObject, list: &GuestObject) {
     assert_eq!(close(list.0), S_OK);
-    let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
+    let execute: extern "win64" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
     execute(queue.0, 1, &list.0);
 }
 
@@ -128,7 +128,7 @@ impl GuestWords {
 
 fn submit_wait32(queue: &GuestObject, newer: bool, words: &'static GuestWords, mask: u32) {
     let list = list(DIRECT, newer);
-    let wait: extern "system" fn(This, u64, u32, u32, u32, u32) =
+    let wait: extern "win64" fn(This, u64, u32, u32, u32, u32) =
         unsafe { transmute(list.slot(if newer { 73 } else { 71 })) };
     wait(list.0, words.address(), EQUAL, 1, mask, 0);
     words.increment_after(&list);
@@ -184,7 +184,7 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         "cross-queue wait before the producer",
     );
 
-    let write: extern "system" fn(This, u64, u32, u32, u32) =
+    let write: extern "win64" fn(This, u64, u32, u32, u32) =
         unsafe { transmute(producer_list.slot(69)) };
     write(producer_list.0, WORDS.address(), 0x1234_0001, 0, 0);
 
@@ -262,7 +262,7 @@ fn wait32_mask_on_guest_queues() {
 
     static WIDE: GuestWords = GuestWords::new(0x0000_0002_0000_0001);
     let wide_list = list(DIRECT, false);
-    let wait: extern "system" fn(This, u64, u32, u64, u32) =
+    let wait: extern "win64" fn(This, u64, u32, u64, u32) =
         unsafe { transmute(wide_list.slot(72)) };
     let reference = 0x0000_0001_0000_0001;
     wait(wide_list.0, WIDE.address(), EQUAL, reference, 0);

@@ -764,7 +764,7 @@ fn subresource(desc: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32,
 /// Device method: where each subresource goes in an upload buffer, rows
 /// 256-byte and subresources 512-byte aligned, as on PC. Unknown sizes give
 /// the documented all-ones values.
-pub(crate) extern "system" fn copyable_footprints(
+pub(crate) extern "win64" fn copyable_footprints(
     _: This,
     desc: *const ResourceDesc,
     first: u32,
@@ -821,7 +821,7 @@ pub(crate) extern "system" fn copyable_footprints(
 /// Device method: the footprint of resources placed one after another.
 /// Returns a 16-byte value, through a hidden first argument. Invalid input
 /// gives the documented size `u64::MAX`.
-pub(crate) extern "system" fn allocation_info(
+pub(crate) extern "win64" fn allocation_info(
     out: *mut AllocationInfo,
     _: This,
     _visible: u32,
@@ -982,7 +982,7 @@ pub(crate) struct AllocationInfo1 {
 /// Device method 0x360 (`ID3D12Device8::GetResourceAllocationInfo2`, inferred
 /// from the title's calls): [`allocation_info`] for 64-byte
 /// `D3D12_RESOURCE_DESC1` descriptions, also telling where each resource goes.
-pub(crate) extern "system" fn allocation_info2(
+pub(crate) extern "win64" fn allocation_info2(
     out: *mut AllocationInfo,
     _: This,
     _visible: u32,
@@ -1070,8 +1070,8 @@ pub(crate) struct Memory {
     attributes: Option<u64>,
 }
 
-pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
-pub type FreeRoutine = extern "system" fn(*mut c_void, u64);
+pub type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
+pub type FreeRoutine = extern "win64" fn(*mut c_void, u64);
 static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::OnceLock::new();
 
 /// Committed resources get their memory from the title's general
@@ -1168,7 +1168,7 @@ struct Heap {
     memory: Memory,
 }
 
-pub(crate) extern "system" fn create_heap(
+pub(crate) extern "win64" fn create_heap(
     _: This,
     desc: *const HeapDesc,
     iid: *const Iid,
@@ -1203,13 +1203,13 @@ pub(crate) extern "system" fn create_heap(
     object::hand_out(HEAP, heap, iid, &HEAP_IIDS, out)
 }
 
-extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
-extern "system" fn heap_release(this: This) -> u32 {
+extern "win64" fn heap_release(this: This) -> u32 {
     object::release_boxed::<Heap>(this)
 }
-extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
+extern "win64" fn heap_desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
         // SAFETY: `this` is a heap; the title passes room for a description.
         unsafe { out.write((*this.cast::<Heap>()).desc) };
@@ -2704,7 +2704,7 @@ impl Drop for Resource {
     }
 }
 
-pub(crate) extern "system" fn create_committed(
+pub(crate) extern "win64" fn create_committed(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
@@ -2775,7 +2775,7 @@ fn committed(
 /// castable formats are kept for the host copy (`crate::formatviews`;
 /// the title's calls read pass none: counted, the first said).
 #[allow(clippy::too_many_arguments)] // the method's own arguments
-pub(crate) extern "system" fn create_committed3(
+pub(crate) extern "win64" fn create_committed3(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
@@ -2834,7 +2834,7 @@ pub(crate) extern "system" fn create_committed3(
 /// every [`ResourceDesc1`] entry point (`E_NOTIMPL` / `u64::MAX`), so
 /// `SamplerFeedbackMipRegion` is never discarded on sampler-feedback
 /// resources.
-pub(crate) extern "system" fn create_at_address(
+pub(crate) extern "win64" fn create_at_address(
     this: This,
     address: u64,
     desc: *const ResourceDesc1,
@@ -3439,7 +3439,7 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(out)
 }
 
-pub(crate) extern "system" fn create_placed(
+pub(crate) extern "win64" fn create_placed(
     _: This,
     heap: This,
     offset: u64,
@@ -3493,7 +3493,7 @@ pub(crate) extern "system" fn create_placed(
     made
 }
 
-extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         RESOURCE,
         iid,
@@ -3501,12 +3501,12 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
-extern "system" fn resource_release(this: This) -> u32 {
+extern "win64" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "win64" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
     // An object at a loaded handle has no memory: the title's use of the
     // pointer faults at the instruction that names the reader (said here
     // first, counted).
@@ -3546,12 +3546,12 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 /// A texture's Unmap after a lock that may have written it is the title's
 /// statement that its memory holds new contents (`crate::texevents`); the
 /// written range is not used (the title passes none for textures).
-extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+extern "win64" fn unmap(this: This, _sub: u32, _written: *const c_void) {
     if resource(this).desc.dimension != BUFFER && !matches!(resource(this).backing, Backing::Handle(_)) {
         crate::texevents::object_unmapped(this);
     }
 }
-extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
+extern "win64" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(resource(this).desc) };
@@ -3562,7 +3562,7 @@ extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
 /// Memory is unified and cache-coherent (as the architecture query says),
 /// so every type is in pool L0, default heaps are not CPU-visible and the
 /// others are write-back.
-pub(crate) extern "system" fn custom_heap_properties(
+pub(crate) extern "win64" fn custom_heap_properties(
     out: *mut HeapProperties,
     _: This,
     nodes: u32,
@@ -3592,7 +3592,7 @@ pub(crate) extern "system" fn custom_heap_properties(
     out
 }
 
-extern "system" fn gpu_address(this: This) -> u64 {
+extern "win64" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
     // (An object at a loaded handle answers with the handle: no title code
     // left standing asks a loaded texture's object for it, and one not found
@@ -3615,7 +3615,7 @@ extern "system" fn gpu_address(this: This) -> u64 {
     }
     at
 }
-extern "system" fn heap_properties(
+extern "win64" fn heap_properties(
     this: This,
     properties: *mut HeapProperties,
     flags: *mut u32,

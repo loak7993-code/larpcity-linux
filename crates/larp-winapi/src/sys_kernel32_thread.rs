@@ -2,7 +2,7 @@
 //! act on its handle, exported through [`crate::sys_kernel32::export`] so
 //! larp-hle's host lookups find them.
 //!
-//! Signatures are the Win32 ones (`extern "system"`, raw pointers and
+//! Signatures are the Win32 ones (`extern "win64"`, raw pointers and
 //! integers), because the export table hands them out as addresses that
 //! larp-hle transmutes to its own declaration. The entry point a title passes
 //! is Win64 code, so it is called through [`ThreadStartRoutine`].
@@ -144,7 +144,7 @@ fn set_thread_name(tid: u32, name: &str) -> bool {
 // =====================================================================
 
 /// `CreateThread`: a thread under a Windows thread environment.
-pub extern "system" fn CreateThread(
+pub extern "win64" fn CreateThread(
     _attributes: *const c_void,
     stack_size: usize,
     start: *const c_void,
@@ -174,7 +174,7 @@ pub extern "system" fn CreateThread(
 }
 
 /// `ResumeThread`: one less suspend, returning the previous count.
-pub extern "system" fn ResumeThread(thread: HANDLE) -> u32 {
+pub extern "win64" fn ResumeThread(thread: HANDLE) -> u32 {
     match thread_handle(thread) {
         Some(thread) => thread.resume(),
         None => {
@@ -185,7 +185,7 @@ pub extern "system" fn ResumeThread(thread: HANDLE) -> u32 {
 }
 
 /// `SuspendThread`: one more suspend, returning the previous count.
-pub extern "system" fn SuspendThread(thread: HANDLE) -> u32 {
+pub extern "win64" fn SuspendThread(thread: HANDLE) -> u32 {
     match thread_handle(thread) {
         Some(thread) => thread.suspend(),
         None => {
@@ -196,12 +196,12 @@ pub extern "system" fn SuspendThread(thread: HANDLE) -> u32 {
 }
 
 /// `ExitThread`: ends the calling thread with `code` as its exit code.
-pub extern "system" fn ExitThread(code: u32) -> ! {
+pub extern "win64" fn ExitThread(code: u32) -> ! {
     thread_table::exit_thread(code)
 }
 
 /// `GetExitCodeThread`: the exit code, `STILL_ACTIVE` while it runs.
-pub extern "system" fn GetExitCodeThread(thread: HANDLE, code: *mut u32) -> BOOL {
+pub extern "win64" fn GetExitCodeThread(thread: HANDLE, code: *mut u32) -> BOOL {
     if code.is_null() {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -226,17 +226,17 @@ pub extern "system" fn GetExitCodeThread(thread: HANDLE, code: *mut u32) -> BOOL
 }
 
 /// `GetCurrentThread`: the pseudo handle (-2).
-pub extern "system" fn GetCurrentThread() -> HANDLE {
+pub extern "win64" fn GetCurrentThread() -> HANDLE {
     CURRENT_THREAD as usize as HANDLE
 }
 
 /// `GetCurrentThreadId`: the TEB's thread id.
-pub extern "system" fn GetCurrentThreadId() -> u32 {
+pub extern "win64" fn GetCurrentThreadId() -> u32 {
     thread_table::current_thread_id()
 }
 
 /// `GetProcessIdOfThread`: every thread is this process's.
-pub extern "system" fn GetProcessIdOfThread(thread: HANDLE) -> u32 {
+pub extern "win64" fn GetProcessIdOfThread(thread: HANDLE) -> u32 {
     match thread_id(thread) {
         Some(_) => std::process::id(),
         None => {
@@ -252,7 +252,7 @@ pub extern "system" fn GetProcessIdOfThread(thread: HANDLE) -> u32 {
 
 /// `SetThreadAffinityMask`: sets the thread's CPU mask, returning the old
 /// one (0 on failure).
-pub extern "system" fn SetThreadAffinityMask(thread: HANDLE, mask: usize) -> usize {
+pub extern "win64" fn SetThreadAffinityMask(thread: HANDLE, mask: usize) -> usize {
     let Some(tid) = thread_id(thread) else {
         SetLastError(ERROR_INVALID_HANDLE);
         return 0;
@@ -268,7 +268,7 @@ pub extern "system" fn SetThreadAffinityMask(thread: HANDLE, mask: usize) -> usi
 
 /// `SetThreadGroupAffinity`: the same as [`SetThreadAffinityMask`] with the
 /// group spelled out (all processors are group 0 here).
-pub extern "system" fn SetThreadGroupAffinity(
+pub extern "win64" fn SetThreadGroupAffinity(
     thread: HANDLE,
     affinity: *const GROUP_AFFINITY,
     previous: *mut GROUP_AFFINITY,
@@ -301,7 +301,7 @@ pub extern "system" fn SetThreadGroupAffinity(
 }
 
 /// `GetThreadPriority`: the thread's priority class, from its nice value.
-pub extern "system" fn GetThreadPriority(thread: HANDLE) -> i32 {
+pub extern "win64" fn GetThreadPriority(thread: HANDLE) -> i32 {
     let Some(tid) = thread_id(thread) else {
         SetLastError(ERROR_INVALID_HANDLE);
         return THREAD_PRIORITY_ERROR_RETURN;
@@ -312,7 +312,7 @@ pub extern "system" fn GetThreadPriority(thread: HANDLE) -> i32 {
 }
 
 /// `SetThreadPriority`: sets the thread's nice value (best effort).
-pub extern "system" fn SetThreadPriority(thread: HANDLE, priority: i32) -> BOOL {
+pub extern "win64" fn SetThreadPriority(thread: HANDLE, priority: i32) -> BOOL {
     let Some(tid) = thread_id(thread) else {
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -326,7 +326,7 @@ pub extern "system" fn SetThreadPriority(thread: HANDLE, priority: i32) -> BOOL 
 }
 
 /// `SetThreadDescription`: names the thread (Linux truncates to 15 bytes).
-pub extern "system" fn SetThreadDescription(thread: HANDLE, description: *const u16) -> i32 {
+pub extern "win64" fn SetThreadDescription(thread: HANDLE, description: *const u16) -> i32 {
     let Some(tid) = thread_id(thread) else {
         SetLastError(ERROR_INVALID_HANDLE);
         return crate::Win32::Foundation::E_FAIL.0;
@@ -344,7 +344,7 @@ pub extern "system" fn SetThreadDescription(thread: HANDLE, description: *const 
 }
 
 /// `GetThreadDescription`: names are not read back here.
-pub extern "system" fn GetThreadDescription(_thread: HANDLE, description: *mut *mut u16) -> i32 {
+pub extern "win64" fn GetThreadDescription(_thread: HANDLE, description: *mut *mut u16) -> i32 {
     if !description.is_null() {
         // SAFETY: the caller passed a writable out pointer.
         unsafe { *description = std::ptr::null_mut() };
@@ -353,7 +353,7 @@ pub extern "system" fn GetThreadDescription(_thread: HANDLE, description: *mut *
 }
 
 /// `Sleep`: pauses the thread (`INFINITE` never returns).
-pub extern "system" fn Sleep(milliseconds: u32) {
+pub extern "win64" fn Sleep(milliseconds: u32) {
     if milliseconds == u32::MAX {
         loop {
             std::thread::park();
@@ -363,7 +363,7 @@ pub extern "system" fn Sleep(milliseconds: u32) {
 }
 
 /// `SwitchToThread`: yields the processor.
-pub extern "system" fn SwitchToThread() -> BOOL {
+pub extern "win64" fn SwitchToThread() -> BOOL {
     // SAFETY: a plain scheduler call.
     unsafe { sched_yield() };
     TRUE

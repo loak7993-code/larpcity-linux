@@ -58,7 +58,7 @@ pub const INTERFACES: &[Interface] = &[
 type This = *const Object;
 
 /// 1: enabled (HDR10 when `LARP_HDR=1` and the display is in HDR), 2: disabled (SDR).
-extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+extern "win64" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     if let Some([min, max, max_full]) = larp_gpu::hdr::display_info() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
@@ -77,14 +77,14 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
 
 /// Nothing launches URIs for the title: no store, browser or console app
 /// exists here, and the console's are online services.
-extern "system" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char) -> HRESULT {
+extern "win64" fn launch_uri(_: This, _user: *const c_void, uri: *const c_char) -> HRESULT {
     tracing::debug!(uri = text(uri).unwrap_or_default(), "URI: not launched");
     NOT_SUPPORTED
 }
 
 /// A deferral keeps the host display on, as on the console, through a
 /// power request; the handle is that request.
-extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
+extern "win64" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     use windows_sys::Win32::System::Power::{
         PowerCreateRequest, PowerRequestDisplayRequired, PowerSetRequest,
     };
@@ -115,7 +115,7 @@ extern "system" fn acquire_deferral(_: This, out: *mut *mut c_void) -> HRESULT {
     put(out, request)
 }
 
-extern "system" fn close_deferral(_: This, handle: *mut c_void) {
+extern "win64" fn close_deferral(_: This, handle: *mut c_void) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Power::{PowerClearRequest, PowerRequestDisplayRequired};
     if !handle.is_null() {
@@ -137,7 +137,7 @@ fn last_error() -> HRESULT {
 // a hook in the GPU side: the last presented frame read back as BGRA8 (size,
 // row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
 // Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
+extern "win64" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
     tracing::debug!("screenshot: not taken");
     NOT_SUPPORTED
 }

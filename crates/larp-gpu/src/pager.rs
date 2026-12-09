@@ -313,7 +313,7 @@ impl Locked {
     fn take() -> Locked {
         let t = title();
         // SAFETY: the title's lock function on its lock, as its pager calls it.
-        let lock: extern "system" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
+        let lock: extern "win64" fn(usize) = unsafe { std::mem::transmute(t.lock_fn) };
         lock(t.lock);
         Locked(t)
     }
@@ -322,7 +322,7 @@ impl Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         // SAFETY: as above.
-        let unlock: extern "system" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
+        let unlock: extern "win64" fn(usize) = unsafe { std::mem::transmute(self.0.unlock_fn) };
         unlock(self.0.lock);
     }
 }

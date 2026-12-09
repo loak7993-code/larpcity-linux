@@ -91,7 +91,7 @@ pub(crate) fn listed(n: u64) -> bool {
     // the file removed), as at the capture key ([`key`]).
     static CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
     use std::sync::atomic::Ordering::Relaxed;
-    if CHECKED.swap(n, Relaxed) != n
+    if CHECKED.load(Relaxed) != n && CHECKED.swap(n, Relaxed) != n
         && let Some(f) = folder()
         && std::fs::remove_file(f.join("now")).is_ok()
     {
@@ -113,8 +113,8 @@ pub(crate) fn listed(n: u64) -> bool {
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
     let window = crate::queue::presented() + 1;
-    let frame = recorded(window).unwrap_or(window);
-    if recorded(window).is_none() {
+    let Some(frame) = recorded(window) else {
+        let frame = window;
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -142,7 +142,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
             ring.push_back(format!("frame {frame} list {list:#x} {what}"));
         }
         return;
-    }
+    };
     let Some(folder) = folder() else {
         return;
     };

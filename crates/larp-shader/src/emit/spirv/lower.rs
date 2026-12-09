@@ -36,9 +36,10 @@
 //! The module's pipeline layout is fixed, and the host builds it from the
 //! module's decorations:
 //!
-//! * **Set 0, binding 0** is the push-constant block: a `Block` struct with
-//!   one member, `uint user_data[N]` (`ArrayStride` 4, `Offset` 0). `N` is
-//!   the user-data dwords the root signature's layout covers (the largest
+//! * The **push-constant block** is a `PushConstant`-storage variable (it
+//!   occupies no descriptor set or binding): a `Block` struct with one
+//!   member, `uint user_data[N]` (`ArrayStride` 4, `Offset` 0). `N` is the
+//!   user-data dwords the root signature's layout covers (the largest
 //!   `user_data + sgprs` of [`crate::native::RootParam`], and every dword a
 //!   constant-root `s_load`/`s_store` reads). Vulkan's `PushConstant` storage
 //!   is read-only, so the entry block copies the block to a `Private`
@@ -46,12 +47,16 @@
 //!   hardware SGPRs the layout names (see [`Lower::emit_entry`]), uses that
 //!   window. The copy is `N` loads and stores; a store updates the local
 //!   window only, as the console's user-data registers are registers.
-//! * **Set 1** holds the resources, one binding per entry of
+//! * **Descriptor set 0** holds the resources, one binding per entry of
 //!   [`crate::resource::Resources::descriptors`], in that order: binding `i`
 //!   is the descriptor the tracker recorded at `descriptors[i].site`. A
 //!   descriptor read at one place is therefore one binding even when the
 //!   same title view feeds several instructions (each use is its own entry,
-//!   and the host may bind the same range at several bindings).
+//!   and the host may bind the same range at several bindings). Set 0 is the
+//!   set the D3D12 facade writes through `vkCmdPushDescriptorSetKHR`
+//!   (`d3d12_list::flush_roots`), which always pushes set 0; the facade
+//!   reflects the module's decorations to build the matching layout and maps
+//!   its root parameters onto these bindings in order.
 //!   - A buffer read raw or with dwords (`buffer_load_dword*`,
 //!     `buffer_store_*`, `s_buffer_load_*`) is a `StorageBuffer` block of
 //!     one `uint[]`; `s_buffer_load` reads it too. A typed buffer
@@ -2323,7 +2328,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
     fn make_storage_binding(&mut self, binding: u32, block: Id) -> Id {
         let ptr = self.f.module().pointer(StorageClass::StorageBuffer, block);
         let var = self.f.module().variable(ptr, StorageClass::StorageBuffer, None);
-        self.f.module().descriptor(var, 1, binding);
+        self.f.module().descriptor(var, 0, binding);
         var
     }
 
@@ -2414,7 +2419,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let b = match placement {
             Placement::Direct => {
                 let ty = self.image_type(shape);
-                let var = self.make_binding(1, index as u32, ty);
+                let var = self.make_binding(0, index as u32, ty);
                 Binding { var, array: false, offset: 0, first: 0, dynamic: None }
             }
             Placement::Dynamic { param, offset, first, dynamic } => {
@@ -2431,7 +2436,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                         let rt = m.runtime_array(ty);
                         let ptr = m.pointer(StorageClass::UniformConstant, rt);
                         let var = m.variable(ptr, StorageClass::UniformConstant, None);
-                        m.descriptor(var, 1, index as u32);
+                        m.descriptor(var, 0, index as u32);
                         self.arrays.insert(key, var);
                         var
                     }
@@ -2452,7 +2457,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let b = match placement {
             Placement::Direct => {
                 let ty = self.f.module().sampler();
-                let var = self.make_binding(1, index as u32, ty);
+                let var = self.make_binding(0, index as u32, ty);
                 Binding { var, array: false, offset: 0, first: 0, dynamic: None }
             }
             Placement::Dynamic { param, offset, first, dynamic } => {
@@ -2468,7 +2473,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                         let rt = m.runtime_array(smp);
                         let ptr = m.pointer(StorageClass::UniformConstant, rt);
                         let var = m.variable(ptr, StorageClass::UniformConstant, None);
-                        m.descriptor(var, 1, index as u32);
+                        m.descriptor(var, 0, index as u32);
                         self.arrays.insert(key, var);
                         var
                     }
@@ -3236,7 +3241,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             format: fmt,
         };
         let ty = self.image_type(shape);
-        let var = self.make_binding(1, binding as u32, ty);
+        let var = self.make_binding(0, binding as u32, ty);
         let image = self.f.load(ty, var);
         let index = match element {
             Some(x) => x,

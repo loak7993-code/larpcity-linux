@@ -23,7 +23,7 @@ use windows_sys::core::{PCSTR, PCWSTR};
 
 use crate::{HleModule, hle_export_win64};
 
-type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
+type Routine = extern "win64" fn(quiesced: u8, context: *mut c_void);
 
 // Port of VIctory's constrained-before-quiesced delivery. A desktop host
 // does not deliver the constrained notification on a title window close.
@@ -94,13 +94,13 @@ mod suspend_tests {
     #[test]
     fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
         struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
-        extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
+        extern "win64" fn prepare(flag: u8, ctx: *mut c_void) {
             // SAFETY: these callbacks run on this test's thread while the state lives.
             let s = unsafe { &*ctx.cast::<State>() };
             s.calls.lock().unwrap().push(flag);
             s.suspend.unregister(s.cancel);
         }
-        extern "system" fn save(flag: u8, ctx: *mut c_void) {
+        extern "win64" fn save(flag: u8, ctx: *mut c_void) {
             // SAFETY: same caller-owned test context as `prepare`.
             unsafe { &*ctx.cast::<State>() }.calls.lock().unwrap().push(1 + flag);
         }

@@ -96,7 +96,7 @@ const NAMES: [&str; 9] = [
 ];
 const CLOSE: usize = 0;
 
-type Export = extern "system" fn(*mut Movie, usize, usize, usize) -> usize;
+type Export = extern "win64" fn(*mut Movie, usize, usize, usize) -> usize;
 
 const WRAPPERS: [Export; 9] = [
     close,
@@ -211,7 +211,7 @@ fn skipped(movie: *mut Movie) -> bool {
     skip
 }
 
-extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+extern "win64" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     if let Some(movies) = movies().as_mut() {
         movies.remove(&(movie as usize));
     }
@@ -222,7 +222,7 @@ extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usi
 /// `$skipped` for a skipped movie and calls the DLL for any other.
 macro_rules! wrapper {
     ($name:ident, $i:literal, $skipped:expr) => {
-        extern "system" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+        extern "win64" fn $name(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
             if skipped(movie) {
                 return $skipped;
             }
@@ -286,17 +286,17 @@ mod tests {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     static CLOSED: AtomicUsize = AtomicUsize::new(0);
 
-    extern "system" fn dll_wait(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+    extern "win64" fn dll_wait(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CALLS.fetch_add(1, Ordering::Relaxed);
         7
     }
-    extern "system" fn dll_next(movie: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+    extern "win64" fn dll_next(movie: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the test's own movie.
         unsafe { (*movie).frame_num += 1 };
         0
     }
-    extern "system" fn dll_close(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
+    extern "win64" fn dll_close(_: *mut Movie, _: usize, _: usize, _: usize) -> usize {
         CLOSED.fetch_add(1, Ordering::Relaxed);
         0
     }

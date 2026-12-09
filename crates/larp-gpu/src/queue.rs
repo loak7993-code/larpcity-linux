@@ -665,7 +665,7 @@ fn queue<'a>(this: This) -> &'a Queue {
     unsafe { &*this.cast::<Queue>() }
 }
 
-pub(crate) extern "system" fn create(
+pub(crate) extern "win64" fn create(
     _: This,
     desc: *const QueueDesc,
     iid: *const Iid,
@@ -704,7 +704,7 @@ pub(crate) struct QueueDescX {
 
 /// Device method `CreateCommandQueueX`. The host picks engines itself, so
 /// the queue is created as on PC.
-pub(crate) extern "system" fn create_x(
+pub(crate) extern "win64" fn create_x(
     this: This,
     desc: *const QueueDescX,
     iid: *const Iid,
@@ -724,7 +724,7 @@ pub(crate) extern "system" fn create_x(
     create(this, &desc, iid, out)
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         QUEUE,
         iid,
@@ -740,7 +740,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 /// takes the queue off the list and frees it before either is let go: no
 /// one finds it there freed. A release that leaves a reference takes
 /// neither.
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     let mut held_releasing = false;
     let count = object::release_boxed_held::<Queue, _>(this, || {
         let one = releasing(Releaser::Queue);
@@ -759,7 +759,7 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
-extern "system" fn execute(this: This, count: u32, lists: *const This) {
+extern "win64" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
@@ -840,12 +840,12 @@ const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 const HDR10_COLOUR_SPACE: u32 = 12;
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
+extern "win64" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
-extern "system" fn signal2_x(
+extern "win64" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
@@ -902,7 +902,7 @@ fn apply_pix_marker_with(
     emit_now(q, op);
 }
 
-extern "system" fn set_marker(
+extern "win64" fn set_marker(
     this: This,
     metadata: u32,
     data: *const std::ffi::c_void,
@@ -916,7 +916,7 @@ extern "system" fn set_marker(
     }
 }
 
-extern "system" fn begin_event(
+extern "win64" fn begin_event(
     this: This,
     metadata: u32,
     data: *const std::ffi::c_void,
@@ -930,13 +930,13 @@ extern "system" fn begin_event(
     }
 }
 
-extern "system" fn end_event(this: This) {
+extern "win64" fn end_event(this: This) {
     if crate::pix::enabled() {
         apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
     }
 }
 
-extern "system" fn insert_gpu_marker(
+extern "win64" fn insert_gpu_marker(
     this: This,
     opcode: u8,
     data: *const std::ffi::c_void,
@@ -948,12 +948,12 @@ extern "system" fn insert_gpu_marker(
     }
 }
 
-extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+extern "win64" fn insert_timing_marker(_this: This, opcode: u8) {
     if crate::pix::enabled() {
         crate::pix::log_timing_marker("queue", opcode);
     }
 }
-extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
+extern "win64" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -979,7 +979,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
 /// reached is nothing; otherwise what the queue is given next is held
 /// ([`Held`]) until a signal or a list's bottom-of-pipe write gets the
 /// fence there.
-extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
+extern "win64" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
     }
@@ -1030,7 +1030,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
-extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
+extern "win64" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
@@ -1169,7 +1169,7 @@ fn base_plane(planes: &[Plane]) -> usize {
 /// shortcut: every plane whole over the whole window, whatever part and
 /// placement its parameters give; the sources expected in the common
 /// state.
-extern "system" fn present(
+extern "win64" fn present(
     _: This,
     planes: u32,
     plane_parameters: *const Plane,
@@ -1330,18 +1330,18 @@ fn blinks(frame: u64, resource: This, shown: Option<bool>) {
 /// title+0x24900a5. It got `E_NOTIMPL` from the missing slot, logged as a
 /// warning on every exit. The submissions sent to the card are settled so
 /// the queue is idle, as a suspended one is; arguments are not read.
-extern "system" fn suspend(_: This) -> HRESULT {
+extern "win64" fn suspend(_: This) -> HRESULT {
     crate::host::settle_for_suspend();
     S_OK
 }
 
 /// Resume (0xc0 in newer queues): nothing was stopped by [`suspend`], so
 /// the queue takes work again at once.
-extern "system" fn resume(_: This) -> HRESULT {
+extern "win64" fn resume(_: This) -> HRESULT {
     S_OK
 }
 
-extern "system" fn desc(this: This, out: *mut QueueDesc) {
+extern "win64" fn desc(this: This, out: *mut QueueDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
         unsafe { out.write(queue(this).desc) };
@@ -1754,7 +1754,7 @@ mod tests {
             out
         };
         let release_com = |obj: This| {
-            let rel: extern "system" fn(This) -> u32 =
+            let rel: extern "win64" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj);
         };
@@ -1878,7 +1878,7 @@ mod tests {
             q
         };
         let release_com = |obj: This| -> u32 {
-            let rel: extern "system" fn(This) -> u32 =
+            let rel: extern "win64" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj)
         };

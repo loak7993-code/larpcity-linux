@@ -44,7 +44,7 @@ fn fence<'a>(this: This) -> &'a Fence {
     unsafe { &*this.cast::<Fence>() }
 }
 
-pub(crate) extern "system" fn create(
+pub(crate) extern "win64" fn create(
     _: This,
     initial: u64,
     flags: u32,
@@ -69,7 +69,7 @@ fn set_event(event: usize) {
     unsafe { windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void) };
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
         iid,
@@ -77,7 +77,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
         out,
     )
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
 
@@ -108,7 +108,7 @@ impl Drop for FenceRef {
     }
 }
 /// The title's call: the value.
-extern "system" fn completed(this: This) -> u64 {
+extern "win64" fn completed(this: This) -> u64 {
     let _zone = larp_tracy::zone_fine!("fence: completed value");
     fence(this).value.load(Ordering::Acquire)
 }
@@ -139,7 +139,7 @@ impl Fence {
     }
 }
 
-extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
+extern "win64" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
     if event.is_null() {
@@ -180,18 +180,18 @@ pub(crate) fn set(this: This, value: u64) {
     drop(waiters);
     fence.changed.notify_all();
 }
-pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
+pub(crate) extern "win64" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
     S_OK
 }
 
-extern "system" fn creation_flags(this: This) -> u32 {
+extern "win64" fn creation_flags(this: This) -> u32 {
     fence(this).flags
 }
 /// Where the value lives (GPU addresses are CPU addresses).
-extern "system" fn gpu_address(this: This) -> u64 {
+extern "win64" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 

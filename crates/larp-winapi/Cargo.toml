@@ -16,10 +16,12 @@ larp-vk = { path = "../larp-vk" }
 larp-shader.workspace = true
 larp-window = { path = "../larp-window" }
 ash = "0.38"
+libloading = "0.8"
 
 # The TEB/PEB, static TLS and SEH the thread runtime installs.
 [target.'cfg(target_os = "linux")'.dependencies]
 larp-win64 = { path = "../larp-win64" }
+libc = "0.2"
 
 [lints]
 workspace = true

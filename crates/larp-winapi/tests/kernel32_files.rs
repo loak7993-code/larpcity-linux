@@ -29,7 +29,7 @@ const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
-type CreateFileW = unsafe extern "system" fn(
+type CreateFileW = unsafe extern "win64" fn(
     *const u16,
     u32,
     u32,
@@ -38,33 +38,33 @@ type CreateFileW = unsafe extern "system" fn(
     u32,
     *mut c_void,
 ) -> *mut c_void;
-type ReadFile = unsafe extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
+type ReadFile = unsafe extern "win64" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32;
 type WriteFile =
-    unsafe extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32;
-type SetFilePointerEx = unsafe extern "system" fn(*mut c_void, i64, *mut i64, u32) -> i32;
-type GetFileSizeEx = unsafe extern "system" fn(*mut c_void, *mut i64) -> i32;
-type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
-type GetFileAttributesW = unsafe extern "system" fn(*const u16) -> u32;
-type SetFileAttributesW = unsafe extern "system" fn(*const u16, u32) -> i32;
-type CreateDirectoryW = unsafe extern "system" fn(*const u16, *const c_void) -> i32;
-type RemoveDirectoryW = unsafe extern "system" fn(*const u16) -> i32;
-type DeleteFileW = unsafe extern "system" fn(*const u16) -> i32;
-type MoveFileExW = unsafe extern "system" fn(*const u16, *const u16, u32) -> i32;
-type FindFirstFileW = unsafe extern "system" fn(*const u16, *mut c_void) -> *mut c_void;
-type FindNextFileW = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
-type FindCloseFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32;
+type SetFilePointerEx = unsafe extern "win64" fn(*mut c_void, i64, *mut i64, u32) -> i32;
+type GetFileSizeEx = unsafe extern "win64" fn(*mut c_void, *mut i64) -> i32;
+type CloseHandleFn = unsafe extern "win64" fn(*mut c_void) -> i32;
+type GetFileAttributesW = unsafe extern "win64" fn(*const u16) -> u32;
+type SetFileAttributesW = unsafe extern "win64" fn(*const u16, u32) -> i32;
+type CreateDirectoryW = unsafe extern "win64" fn(*const u16, *const c_void) -> i32;
+type RemoveDirectoryW = unsafe extern "win64" fn(*const u16) -> i32;
+type DeleteFileW = unsafe extern "win64" fn(*const u16) -> i32;
+type MoveFileExW = unsafe extern "win64" fn(*const u16, *const u16, u32) -> i32;
+type FindFirstFileW = unsafe extern "win64" fn(*const u16, *mut c_void) -> *mut c_void;
+type FindNextFileW = unsafe extern "win64" fn(*mut c_void, *mut c_void) -> i32;
+type FindCloseFn = unsafe extern "win64" fn(*mut c_void) -> i32;
 type GetDiskFreeSpaceExW =
-    unsafe extern "system" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32;
-type GetFullPathNameW = unsafe extern "system" fn(*const u16, u32, *mut u16, *mut *mut u16) -> u32;
-type GetCurrentDirectoryW = unsafe extern "system" fn(u32, *mut u16) -> u32;
-type SetCurrentDirectoryW = unsafe extern "system" fn(*const u16) -> i32;
-type Wfopen = unsafe extern "C" fn(*const u16, *const u16) -> *mut c_void;
-type Fread = unsafe extern "C" fn(*mut u8, usize, usize, *mut c_void) -> usize;
-type Fclose = unsafe extern "C" fn(*mut c_void) -> i32;
-type Wopen = unsafe extern "C" fn(*const u16, i32, i32) -> i32;
-type CrtRead = unsafe extern "C" fn(i32, *mut u8, u32) -> i32;
-type CrtClose = unsafe extern "C" fn(i32) -> i32;
-type Wstat64 = unsafe extern "C" fn(*const u16, *mut c_void) -> i32;
+    unsafe extern "win64" fn(*const u16, *mut u64, *mut u64, *mut u64) -> i32;
+type GetFullPathNameW = unsafe extern "win64" fn(*const u16, u32, *mut u16, *mut *mut u16) -> u32;
+type GetCurrentDirectoryW = unsafe extern "win64" fn(u32, *mut u16) -> u32;
+type SetCurrentDirectoryW = unsafe extern "win64" fn(*const u16) -> i32;
+type Wfopen = unsafe extern "win64" fn(*const u16, *const u16) -> *mut c_void;
+type Fread = unsafe extern "win64" fn(*mut u8, usize, usize, *mut c_void) -> usize;
+type Fclose = unsafe extern "win64" fn(*mut c_void) -> i32;
+type Wopen = unsafe extern "win64" fn(*const u16, i32, i32) -> i32;
+type CrtRead = unsafe extern "win64" fn(i32, *mut u8, u32) -> i32;
+type CrtClose = unsafe extern "win64" fn(i32) -> i32;
+type Wstat64 = unsafe extern "win64" fn(*const u16, *mut c_void) -> i32;
 
 /// `WIN32_FIND_DATAW`, as the implementation fills it.
 #[repr(C)]

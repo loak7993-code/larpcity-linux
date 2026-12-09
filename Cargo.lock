@@ -406,6 +406,8 @@ dependencies = [
  "larp-vk",
  "larp-win64",
  "larp-window",
+ "libc",
+ "libloading",
  "windows",
  "windows-sys",
 ]

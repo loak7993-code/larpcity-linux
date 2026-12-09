@@ -1403,7 +1403,7 @@ pub struct Acp {
 }
 
 /// Past the methods we know: a newer title's.
-extern "system" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
+extern "win64" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
         "audio coprocessor method not implemented"
@@ -1413,15 +1413,15 @@ extern "system" fn beyond<const SLOT: usize>(_: *mut Acp) -> HRESULT {
 
 #[repr(C)]
 struct AcpMethods {
-    connect: extern "system" fn(*mut Acp, u32, u32) -> HRESULT,
-    disconnect: extern "system" fn(*mut Acp) -> HRESULT,
-    submit: extern "system" fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HRESULT,
-    pop_message: extern "system" fn(*mut Acp, *mut Message) -> bool,
-    message_count: extern "system" fn(*mut Acp) -> u32,
-    release: extern "system" fn(*mut Acp),
+    connect: extern "win64" fn(*mut Acp, u32, u32) -> HRESULT,
+    disconnect: extern "win64" fn(*mut Acp) -> HRESULT,
+    submit: extern "win64" fn(*mut Acp, u32, u64, u32, *const c_void, u32) -> HRESULT,
+    pop_message: extern "win64" fn(*mut Acp, *mut Message) -> bool,
+    message_count: extern "win64" fn(*mut Acp) -> u32,
+    release: extern "win64" fn(*mut Acp),
     /// So that a method a newer title adds logs instead of jumping into
     /// whatever follows the table.
-    spare: [extern "system" fn(*mut Acp) -> HRESULT; 8],
+    spare: [extern "win64" fn(*mut Acp) -> HRESULT; 8],
 }
 
 static ACP_METHODS: AcpMethods = AcpMethods {
@@ -1449,7 +1449,7 @@ fn state(this: *mut Acp) -> MutexGuard<'static, State> {
     lock(unsafe { &(*this).state })
 }
 
-extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRESULT {
+extern "win64" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRESULT {
     if commands == 0 {
         return E_INVALIDARG;
     }
@@ -1459,7 +1459,7 @@ extern "system" fn connect(this: *mut Acp, commands: u32, messages: u32) -> HRES
     S_OK
 }
 
-extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
+extern "win64" fn disconnect(this: *mut Acp) -> HRESULT {
     let mut state = state(this);
     if !state.connected {
         return E_FAIL;
@@ -1472,7 +1472,7 @@ extern "system" fn disconnect(this: *mut Acp) -> HRESULT {
 /// Done at once: message registrations take effect, a flowgraph completes
 /// unprocessed, a command with an id is acknowledged, and its notification
 /// word is set.
-extern "system" fn submit(
+extern "win64" fn submit(
     this: *mut Acp,
     command: u32,
     id: u64,
@@ -1527,7 +1527,7 @@ extern "system" fn submit(
     S_OK
 }
 
-extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
+extern "win64" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
     let Some(message) = state(this).messages.pop_front() else {
         return false;
     };
@@ -1538,11 +1538,11 @@ extern "system" fn pop_message(this: *mut Acp, out: *mut Message) -> bool {
     true
 }
 
-extern "system" fn message_count(this: *mut Acp) -> u32 {
+extern "win64" fn message_count(this: *mut Acp) -> u32 {
     state(this).messages.len() as u32
 }
 
-extern "system" fn release(this: *mut Acp) {
+extern "win64" fn release(this: *mut Acp) {
     // SAFETY: made by `AcpHalCreate` with `Box::into_raw`; released once.
     drop(unsafe { Box::from_raw(this) });
 }
@@ -1622,7 +1622,7 @@ mod tests {
             assert!(!entry.is_null(), "entry {index}");
             assert!(!seen.contains(&entry), "entry {index} repeats");
             seen.push(entry);
-            type Spare = extern "system" fn(*mut Acp) -> HRESULT;
+            type Spare = extern "win64" fn(*mut Acp) -> HRESULT;
             // SAFETY: a spare entry, which takes the object and returns a result.
             let spare: Spare = unsafe { std::mem::transmute(entry) };
             assert_eq!(

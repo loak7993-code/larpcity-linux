@@ -148,67 +148,131 @@ fn protection(flags: PAGE_PROTECTION_FLAGS) -> i32 {
     }
 }
 
-/// The Win32 page mask a line of `/proc/self/maps` means.
-fn page_mask(perms: &str, shared: bool) -> PAGE_PROTECTION_FLAGS {
-    let read = perms.as_bytes().first() == Some(&b'r');
-    let write = perms.as_bytes().get(1) == Some(&b'w');
-    let execute = perms.as_bytes().get(2) == Some(&b'x');
+fn page_mask(read: bool, write: bool, execute: bool) -> PAGE_PROTECTION_FLAGS {
     match (read, write, execute) {
         (false, _, _) => PAGE_NOACCESS,
         (true, true, true) => PAGE_EXECUTE_READWRITE,
         (true, false, true) => PAGE_EXECUTE_READ,
-        (true, true, false) if shared => PAGE_READWRITE,
         (true, true, false) => PAGE_READWRITE,
         (true, false, false) => PAGE_READONLY,
     }
 }
 
-/// One line of `/proc/self/maps`.
 struct Mapping {
     start: usize,
     end: usize,
     protect: PAGE_PROTECTION_FLAGS,
-    file: Option<String>,
+    kind: PAGE_TYPE,
 }
 
-fn mappings() -> Vec<Mapping> {
-    let Ok(text) = std::fs::read_to_string("/proc/self/maps") else {
-        return Vec::new();
+fn mapping_type(name: &[u8]) -> PAGE_TYPE {
+    let path = name.split(u8::is_ascii_whitespace).next().unwrap_or_default();
+    if path.is_empty() {
+        MEM_PRIVATE
+    } else if path.ends_with(b".so") || path.windows(4).any(|part| part == b".so.") {
+        MEM_IMAGE
+    } else {
+        MEM_MAPPED
+    }
+}
+
+// linux/fs.h, struct procmap_query. The ioctl returns the containing VMA or
+// the first one above a hole in a single lookup of the live address space.
+#[cfg(target_os = "linux")]
+fn kernel_mapping(file: &std::fs::File, address: usize) -> std::io::Result<Option<Mapping>> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcmapQuery {
+        size: u64,
+        query_flags: u64,
+        query_addr: u64,
+        vma_start: u64,
+        vma_end: u64,
+        vma_flags: u64,
+        vma_page_size: u64,
+        vma_offset: u64,
+        inode: u64,
+        dev_major: u32,
+        dev_minor: u32,
+        vma_name_size: u32,
+        build_id_size: u32,
+        vma_name_addr: u64,
+        build_id_addr: u64,
+    }
+    const COVERING_OR_NEXT_VMA: u64 = 0x10;
+    let request = libc::_IOWR::<ProcmapQuery>(b'f' as u32, 17);
+    let mut name = [0u8; 4096];
+    let mut query = ProcmapQuery {
+        size: size_of::<ProcmapQuery>() as u64,
+        query_flags: COVERING_OR_NEXT_VMA,
+        query_addr: address as u64,
+        vma_name_size: name.len() as u32,
+        vma_name_addr: name.as_mut_ptr() as u64,
+        ..Default::default()
     };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(range) = fields.next() else { continue };
-        let Some(perms) = fields.next() else { continue };
-        let Some((start, end)) = range.split_once('-') else {
+    // SAFETY: the request and its name buffer are writable for the call.
+    if unsafe { libc::ioctl(file.as_raw_fd(), request, &mut query) } < 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.raw_os_error() == Some(libc::ENOENT) { Ok(None) } else { Err(err) };
+    }
+    let name_len = (query.vma_name_size as usize).saturating_sub(1);
+    let flags = query.vma_flags;
+    Ok(Some(Mapping {
+        start: query.vma_start as usize,
+        end: query.vma_end as usize,
+        protect: page_mask(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0),
+        kind: mapping_type(&name[..name_len]),
+    }))
+}
+
+fn text_mapping(mut reader: impl std::io::BufRead, address: usize) -> Option<Mapping> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).ok()? == 0 {
+            return None;
+        }
+        let mut fields = line.split(u8::is_ascii_whitespace).filter(|part| !part.is_empty());
+        let range = std::str::from_utf8(fields.next()?).ok()?;
+        let (start, end) = range.split_once('-')?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+        if end <= address {
             continue;
-        };
-        let (Ok(start), Ok(end)) = (
-            usize::from_str_radix(start, 16),
-            usize::from_str_radix(end, 16),
-        ) else {
-            continue;
-        };
-        // offset, dev, inode, then the path.
-        let _ = fields.next();
-        let _ = fields.next();
-        let _ = fields.next();
-        let file = fields.next().map(str::to_owned);
-        out.push(Mapping {
-            start,
+        }
+        let perms = fields.next()?;
+        return Some(Mapping {
+            start: usize::from_str_radix(start, 16).ok()?,
             end,
-            protect: page_mask(perms, perms.as_bytes().get(3) == Some(&b's')),
-            file,
+            protect: page_mask(perms.first() == Some(&b'r'), perms.get(1) == Some(&b'w'), perms.get(2) == Some(&b'x')),
+            kind: mapping_type(fields.nth(3).unwrap_or_default()),
         });
     }
-    out
 }
 
-/// The mapping holding `address`.
-fn mapping_at(address: usize) -> Option<Mapping> {
-    mappings()
-        .into_iter()
-        .find(|mapping| mapping.start <= address && address < mapping.end)
+fn mapping_at_or_after(address: usize) -> Option<Mapping> {
+    let file = std::fs::File::open("/proc/self/maps").ok()?;
+    #[cfg(target_os = "linux")]
+    if let Ok(mapping) = kernel_mapping(&file, address) {
+        return mapping;
+    }
+    text_mapping(std::io::BufReader::new(file), address)
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+
+    #[test]
+    fn proc_maps_fallback_finds_the_next_region_and_classifies_its_backing() {
+        let maps = &b"1000-2000 ---p 0 00:00 0\n3000-4000 r-xp 0 01:02 3 /lib/a.so.1 (deleted)\n5000-6000 rw-p 0 00:00 0 [heap]\n"[..];
+        let reserved = text_mapping(maps, 0x1001).unwrap();
+        assert_eq!((reserved.kind, reserved.protect), (MEM_PRIVATE, PAGE_NOACCESS));
+        let image = text_mapping(maps, 0x2000).unwrap();
+        assert_eq!((image.start, image.kind, image.protect), (0x3000, MEM_IMAGE, PAGE_EXECUTE_READ));
+        assert_eq!(text_mapping(maps, 0x5000).unwrap().kind, MEM_MAPPED);
+        assert!(text_mapping(maps, 0x6000).is_none());
+    }
 }
 
 /// Reserves or commits memory.
@@ -343,7 +407,10 @@ pub unsafe fn VirtualProtect(
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let old = mapping_at(lpaddress as usize).map_or(PAGE_NOACCESS, |mapping| mapping.protect);
+    let address = lpaddress as usize;
+    let old = mapping_at_or_after(address)
+        .filter(|mapping| mapping.start <= address)
+        .map_or(PAGE_NOACCESS, |mapping| mapping.protect);
     // SAFETY: the caller passed a writable out pointer (checked above).
     unsafe { *lpfloldprotect = old };
     // SAFETY: the caller names a range it owns.
@@ -374,12 +441,12 @@ pub unsafe fn VirtualQuery(
         return 0;
     }
     let address = lpaddress as usize;
-    let info = match mapping_at(address) {
-        Some(mapping) => {
+    let info = match mapping_at_or_after(address) {
+        Some(mapping) if mapping.start <= address => {
             // Inaccessible anonymous memory is a reservation (or a
             // decommitted range), as Windows reports it; anything with access
             // is committed.
-            let reserved = mapping.protect == PAGE_NOACCESS && mapping.file.is_none();
+            let reserved = mapping.protect == PAGE_NOACCESS && mapping.kind == MEM_PRIVATE;
             MEMORY_BASIC_INFORMATION {
                 BaseAddress: mapping.start as *mut core::ffi::c_void,
                 AllocationBase: mapping.start as *mut core::ffi::c_void,
@@ -388,21 +455,11 @@ pub unsafe fn VirtualQuery(
                 RegionSize: mapping.end - mapping.start,
                 State: if reserved { MEM_RESERVE } else { MEM_COMMIT },
                 Protect: mapping.protect,
-                Type: match mapping.file {
-                    None => MEM_PRIVATE,
-                    Some(ref file) if file.ends_with(".so") || file.contains(".so.") => MEM_IMAGE,
-                    Some(_) => MEM_MAPPED,
-                },
+                Type: mapping.kind,
             }
         }
-        None => {
-            // A hole: free up to the next mapping (or a page at least).
-            let next = mappings()
-                .into_iter()
-                .map(|mapping| mapping.start)
-                .filter(|&start| start > address)
-                .min()
-                .unwrap_or(address + PAGE);
+        following => {
+            let next = following.map_or_else(|| address.saturating_add(PAGE), |mapping| mapping.start);
             MEMORY_BASIC_INFORMATION {
                 BaseAddress: (address / PAGE * PAGE) as *mut core::ffi::c_void,
                 AllocationBase: core::ptr::null_mut(),

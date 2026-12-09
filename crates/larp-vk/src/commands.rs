@@ -915,6 +915,11 @@ pub fn immediate(
     list.begin(true)?;
     record(&mut list)?;
     list.end()?;
-    device.submit(queue, &[], &[], &[], &[], &[list.handle()])?;
-    device.queue_wait_idle(queue)
+    let fence = crate::sync::Fence::new(device, false)?;
+    device.submit_commands(queue, &[list.handle()], fence.handle())?;
+    // The pool and the caller's staging memory can be released after this submission completes.
+    match fence.wait(u64::MAX) {
+        Ok(true) => Ok(()),
+        _ => device.queue_wait_idle(queue),
+    }
 }

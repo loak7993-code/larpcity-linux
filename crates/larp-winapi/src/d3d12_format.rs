@@ -19,76 +19,76 @@ pub fn vk_format(format: DXGI_FORMAT) -> vk::Format {
     use vk::Format as F;
     let value = format.0;
     match value {
-        0 => F::UNDEFINED,                                  // UNKNOWN
-        1 => F::R32G32B32A32_SFLOAT,                        // R32G32B32A32_TYPELESS
-        2 => F::R32G32B32A32_SFLOAT,                        // R32G32B32A32_FLOAT
-        3 => F::R32G32B32A32_UINT,                          // R32G32B32A32_UINT
-        4 => F::R32G32B32A32_SINT,                          // R32G32B32A32_SINT
-        5 => F::R32G32B32_SFLOAT,                           // R32G32B32_TYPELESS
-        6 => F::R32G32B32_SFLOAT,                           // R32G32B32_FLOAT
-        7 => F::R32G32B32_UINT,                             // R32G32B32_UINT
-        8 => F::R32G32B32_SINT,                             // R32G32B32_SINT
-        9 => F::R16G16B16A16_SFLOAT,                        // R16G16B16A16_TYPELESS
-        10 => F::R16G16B16A16_SFLOAT,                       // R16G16B16A16_FLOAT
-        11 => F::R16G16B16A16_UNORM,                        // R16G16B16A16_UNORM
-        12 => F::R16G16B16A16_UINT,                         // R16G16B16A16_UINT
-        13 => F::R16G16B16A16_SNORM,                        // R16G16B16A16_SNORM
-        14 => F::R16G16B16A16_SINT,                         // R16G16B16A16_SINT
-        15 => F::R32G32_SFLOAT,                             // R32G32_TYPELESS
-        16 => F::R32G32_SFLOAT,                             // R32G32_FLOAT
-        17 => F::R32G32_UINT,                               // R32G32_UINT
-        18 => F::R32G32_SINT,                               // R32G32_SINT
-        19 => F::D32_SFLOAT_S8_UINT,                        // R32G8X24_TYPELESS
-        20 => F::D32_SFLOAT_S8_UINT,                        // D32_FLOAT_S8X24_UINT
-        21 => F::D32_SFLOAT_S8_UINT,                        // R32_FLOAT_X8X24_TYPELESS
-        22 => F::D32_SFLOAT_S8_UINT,                        // X32_TYPELESS_G8X24_UINT
-        23 => F::A2B10G10R10_UNORM_PACK32,                  // R10G10B10A2_TYPELESS
-        24 => F::A2B10G10R10_UNORM_PACK32,                  // R10G10B10A2_UNORM
-        25 => F::A2B10G10R10_UINT_PACK32,                   // R10G10B10A2_UINT
-        26 => F::B10G11R11_UFLOAT_PACK32,                   // R11G11B10_FLOAT
-        27 => F::R8G8B8A8_UNORM,                            // R8G8B8A8_TYPELESS
-        28 => F::R8G8B8A8_UNORM,                            // R8G8B8A8_UNORM
-        29 => F::R8G8B8A8_SRGB,                             // R8G8B8A8_UNORM_SRGB
-        30 => F::R8G8B8A8_UINT,                             // R8G8B8A8_UINT
-        31 => F::R8G8B8A8_SNORM,                            // R8G8B8A8_SNORM
-        32 => F::R8G8B8A8_SINT,                             // R8G8B8A8_SINT
-        33 => F::R16G16_SFLOAT,                             // R16G16_TYPELESS
-        34 => F::R16G16_SFLOAT,                             // R16G16_FLOAT
-        35 => F::R16G16_UNORM,                              // R16G16_UNORM
-        36 => F::R16G16_UINT,                               // R16G16_UINT
-        37 => F::R16G16_SNORM,                              // R16G16_SNORM
-        38 => F::R16G16_SINT,                               // R16G16_SINT
-        39 => F::R32_SFLOAT,                                // R32_TYPELESS
-        40 => F::D32_SFLOAT,                                // D32_FLOAT
-        41 => F::R32_SFLOAT,                                // R32_FLOAT
-        42 => F::R32_UINT,                                  // R32_UINT
-        43 => F::R32_SINT,                                  // R32_SINT
-        44 => F::D24_UNORM_S8_UINT,                         // R24G8_TYPELESS
-        45 => F::D24_UNORM_S8_UINT,                         // D24_UNORM_S8_UINT
-        46 => F::D24_UNORM_S8_UINT,                         // R24_UNORM_X8_TYPELESS
-        47 => F::D24_UNORM_S8_UINT,                         // X24_TYPELESS_G8_UINT
-        48 => F::R8G8_UNORM,                                // R8G8_TYPELESS
-        49 => F::R8G8_UNORM,                                // R8G8_UNORM
-        50 => F::R8G8_UINT,                                 // R8G8_UINT
-        51 => F::R8G8_SNORM,                                // R8G8_SNORM
-        52 => F::R8G8_SINT,                                 // R8G8_SINT
-        53 => F::R16_UNORM,                                 // R16_TYPELESS
-        54 => F::R16_SFLOAT,                                // R16_FLOAT
-        55 => F::D16_UNORM,                                 // D16_UNORM
-        56 => F::R16_UNORM,                                 // R16_UNORM
-        57 => F::R16_UINT,                                  // R16_UINT
-        58 => F::R16_SNORM,                                 // R16_SNORM
-        59 => F::R16_SINT,                                  // R16_SINT
-        60 => F::R8_UNORM,                                  // R8_TYPELESS
-        61 => F::R8_UNORM,                                  // R8_UNORM
-        62 => F::R8_UINT,                                   // R8_UINT
-        63 => F::R8_SNORM,                                  // R8_SNORM
-        64 => F::R8_SINT,                                   // R8_SINT
-        65 => F::R8_UNORM,                                  // A8_UNORM (TODO(port): alpha-only views need a swizzle)
-        67 => F::E5B9G9R9_UFLOAT_PACK32,                     // R9G9B9E5_SHAREDEXP
-        87 => F::B8G8R8A8_UNORM,                            // B8G8R8A8_UNORM
-        90 => F::B8G8R8A8_UNORM,                            // B8G8R8A8_TYPELESS
-        91 => F::B8G8R8A8_SRGB,                             // B8G8R8A8_UNORM_SRGB
+        0 => F::UNDEFINED,                 // UNKNOWN
+        1 => F::R32G32B32A32_SFLOAT,       // R32G32B32A32_TYPELESS
+        2 => F::R32G32B32A32_SFLOAT,       // R32G32B32A32_FLOAT
+        3 => F::R32G32B32A32_UINT,         // R32G32B32A32_UINT
+        4 => F::R32G32B32A32_SINT,         // R32G32B32A32_SINT
+        5 => F::R32G32B32_SFLOAT,          // R32G32B32_TYPELESS
+        6 => F::R32G32B32_SFLOAT,          // R32G32B32_FLOAT
+        7 => F::R32G32B32_UINT,            // R32G32B32_UINT
+        8 => F::R32G32B32_SINT,            // R32G32B32_SINT
+        9 => F::R16G16B16A16_SFLOAT,       // R16G16B16A16_TYPELESS
+        10 => F::R16G16B16A16_SFLOAT,      // R16G16B16A16_FLOAT
+        11 => F::R16G16B16A16_UNORM,       // R16G16B16A16_UNORM
+        12 => F::R16G16B16A16_UINT,        // R16G16B16A16_UINT
+        13 => F::R16G16B16A16_SNORM,       // R16G16B16A16_SNORM
+        14 => F::R16G16B16A16_SINT,        // R16G16B16A16_SINT
+        15 => F::R32G32_SFLOAT,            // R32G32_TYPELESS
+        16 => F::R32G32_SFLOAT,            // R32G32_FLOAT
+        17 => F::R32G32_UINT,              // R32G32_UINT
+        18 => F::R32G32_SINT,              // R32G32_SINT
+        19 => F::D32_SFLOAT_S8_UINT,       // R32G8X24_TYPELESS
+        20 => F::D32_SFLOAT_S8_UINT,       // D32_FLOAT_S8X24_UINT
+        21 => F::D32_SFLOAT_S8_UINT,       // R32_FLOAT_X8X24_TYPELESS
+        22 => F::D32_SFLOAT_S8_UINT,       // X32_TYPELESS_G8X24_UINT
+        23 => F::A2B10G10R10_UNORM_PACK32, // R10G10B10A2_TYPELESS
+        24 => F::A2B10G10R10_UNORM_PACK32, // R10G10B10A2_UNORM
+        25 => F::A2B10G10R10_UINT_PACK32,  // R10G10B10A2_UINT
+        26 => F::B10G11R11_UFLOAT_PACK32,  // R11G11B10_FLOAT
+        27 => F::R8G8B8A8_UNORM,           // R8G8B8A8_TYPELESS
+        28 => F::R8G8B8A8_UNORM,           // R8G8B8A8_UNORM
+        29 => F::R8G8B8A8_SRGB,            // R8G8B8A8_UNORM_SRGB
+        30 => F::R8G8B8A8_UINT,            // R8G8B8A8_UINT
+        31 => F::R8G8B8A8_SNORM,           // R8G8B8A8_SNORM
+        32 => F::R8G8B8A8_SINT,            // R8G8B8A8_SINT
+        33 => F::R16G16_SFLOAT,            // R16G16_TYPELESS
+        34 => F::R16G16_SFLOAT,            // R16G16_FLOAT
+        35 => F::R16G16_UNORM,             // R16G16_UNORM
+        36 => F::R16G16_UINT,              // R16G16_UINT
+        37 => F::R16G16_SNORM,             // R16G16_SNORM
+        38 => F::R16G16_SINT,              // R16G16_SINT
+        39 => F::R32_SFLOAT,               // R32_TYPELESS
+        40 => F::D32_SFLOAT,               // D32_FLOAT
+        41 => F::R32_SFLOAT,               // R32_FLOAT
+        42 => F::R32_UINT,                 // R32_UINT
+        43 => F::R32_SINT,                 // R32_SINT
+        44 => F::D24_UNORM_S8_UINT,        // R24G8_TYPELESS
+        45 => F::D24_UNORM_S8_UINT,        // D24_UNORM_S8_UINT
+        46 => F::D24_UNORM_S8_UINT,        // R24_UNORM_X8_TYPELESS
+        47 => F::D24_UNORM_S8_UINT,        // X24_TYPELESS_G8_UINT
+        48 => F::R8G8_UNORM,               // R8G8_TYPELESS
+        49 => F::R8G8_UNORM,               // R8G8_UNORM
+        50 => F::R8G8_UINT,                // R8G8_UINT
+        51 => F::R8G8_SNORM,               // R8G8_SNORM
+        52 => F::R8G8_SINT,                // R8G8_SINT
+        53 => F::R16_UNORM,                // R16_TYPELESS
+        54 => F::R16_SFLOAT,               // R16_FLOAT
+        55 => F::D16_UNORM,                // D16_UNORM
+        56 => F::R16_UNORM,                // R16_UNORM
+        57 => F::R16_UINT,                 // R16_UINT
+        58 => F::R16_SNORM,                // R16_SNORM
+        59 => F::R16_SINT,                 // R16_SINT
+        60 => F::R8_UNORM,                 // R8_TYPELESS
+        61 => F::R8_UNORM,                 // R8_UNORM
+        62 => F::R8_UINT,                  // R8_UINT
+        63 => F::R8_SNORM,                 // R8_SNORM
+        64 => F::R8_SINT,                  // R8_SINT
+        65 => F::R8_UNORM,                 // A8_UNORM (TODO(port): alpha-only views need a swizzle)
+        67 => F::E5B9G9R9_UFLOAT_PACK32,   // R9G9B9E5_SHAREDEXP
+        87 => F::B8G8R8A8_UNORM,           // B8G8R8A8_UNORM
+        90 => F::B8G8R8A8_UNORM,           // B8G8R8A8_TYPELESS
+        91 => F::B8G8R8A8_SRGB,            // B8G8R8A8_UNORM_SRGB
         // TODO(port): sampler feedback formats have no Vulkan format.
         189 | 190 => F::UNDEFINED,
         _ => F::UNDEFINED,
@@ -136,22 +136,52 @@ pub fn texel_size(format: DXGI_FORMAT) -> Option<u64> {
 /// format added there must be added here (and to [`vk_format`]).
 pub const NAMED_FORMATS: &[(&str, DXGI_FORMAT)] = &[
     ("DXGI_FORMAT_A8_UNORM", DXGI_FORMAT_A8_UNORM),
-    ("DXGI_FORMAT_B8G8R8A8_TYPELESS", DXGI_FORMAT_B8G8R8A8_TYPELESS),
+    (
+        "DXGI_FORMAT_B8G8R8A8_TYPELESS",
+        DXGI_FORMAT_B8G8R8A8_TYPELESS,
+    ),
     ("DXGI_FORMAT_B8G8R8A8_UNORM", DXGI_FORMAT_B8G8R8A8_UNORM),
-    ("DXGI_FORMAT_B8G8R8A8_UNORM_SRGB", DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
+    (
+        "DXGI_FORMAT_B8G8R8A8_UNORM_SRGB",
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    ),
     ("DXGI_FORMAT_D16_UNORM", DXGI_FORMAT_D16_UNORM),
-    ("DXGI_FORMAT_D24_UNORM_S8_UINT", DXGI_FORMAT_D24_UNORM_S8_UINT),
+    (
+        "DXGI_FORMAT_D24_UNORM_S8_UINT",
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+    ),
     ("DXGI_FORMAT_D32_FLOAT", DXGI_FORMAT_D32_FLOAT),
-    ("DXGI_FORMAT_D32_FLOAT_S8X24_UINT", DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
-    ("DXGI_FORMAT_R10G10B10A2_TYPELESS", DXGI_FORMAT_R10G10B10A2_TYPELESS),
+    (
+        "DXGI_FORMAT_D32_FLOAT_S8X24_UINT",
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+    ),
+    (
+        "DXGI_FORMAT_R10G10B10A2_TYPELESS",
+        DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    ),
     ("DXGI_FORMAT_R10G10B10A2_UINT", DXGI_FORMAT_R10G10B10A2_UINT),
-    ("DXGI_FORMAT_R10G10B10A2_UNORM", DXGI_FORMAT_R10G10B10A2_UNORM),
+    (
+        "DXGI_FORMAT_R10G10B10A2_UNORM",
+        DXGI_FORMAT_R10G10B10A2_UNORM,
+    ),
     ("DXGI_FORMAT_R11G11B10_FLOAT", DXGI_FORMAT_R11G11B10_FLOAT),
     ("DXGI_FORMAT_R16_FLOAT", DXGI_FORMAT_R16_FLOAT),
-    ("DXGI_FORMAT_R16G16B16A16_FLOAT", DXGI_FORMAT_R16G16B16A16_FLOAT),
-    ("DXGI_FORMAT_R16G16B16A16_SINT", DXGI_FORMAT_R16G16B16A16_SINT),
-    ("DXGI_FORMAT_R16G16B16A16_TYPELESS", DXGI_FORMAT_R16G16B16A16_TYPELESS),
-    ("DXGI_FORMAT_R16G16B16A16_UINT", DXGI_FORMAT_R16G16B16A16_UINT),
+    (
+        "DXGI_FORMAT_R16G16B16A16_FLOAT",
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+    ),
+    (
+        "DXGI_FORMAT_R16G16B16A16_SINT",
+        DXGI_FORMAT_R16G16B16A16_SINT,
+    ),
+    (
+        "DXGI_FORMAT_R16G16B16A16_TYPELESS",
+        DXGI_FORMAT_R16G16B16A16_TYPELESS,
+    ),
+    (
+        "DXGI_FORMAT_R16G16B16A16_UINT",
+        DXGI_FORMAT_R16G16B16A16_UINT,
+    ),
     ("DXGI_FORMAT_R16G16_FLOAT", DXGI_FORMAT_R16G16_FLOAT),
     ("DXGI_FORMAT_R16G16_SINT", DXGI_FORMAT_R16G16_SINT),
     ("DXGI_FORMAT_R16G16_TYPELESS", DXGI_FORMAT_R16G16_TYPELESS),
@@ -162,31 +192,61 @@ pub const NAMED_FORMATS: &[(&str, DXGI_FORMAT)] = &[
     ("DXGI_FORMAT_R16_UINT", DXGI_FORMAT_R16_UINT),
     ("DXGI_FORMAT_R16_UNORM", DXGI_FORMAT_R16_UNORM),
     ("DXGI_FORMAT_R24G8_TYPELESS", DXGI_FORMAT_R24G8_TYPELESS),
-    ("DXGI_FORMAT_R24_UNORM_X8_TYPELESS", DXGI_FORMAT_R24_UNORM_X8_TYPELESS),
+    (
+        "DXGI_FORMAT_R24_UNORM_X8_TYPELESS",
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+    ),
     ("DXGI_FORMAT_R32_FLOAT", DXGI_FORMAT_R32_FLOAT),
-    ("DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS", DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
-    ("DXGI_FORMAT_R32G32B32A32_FLOAT", DXGI_FORMAT_R32G32B32A32_FLOAT),
-    ("DXGI_FORMAT_R32G32B32A32_SINT", DXGI_FORMAT_R32G32B32A32_SINT),
-    ("DXGI_FORMAT_R32G32B32A32_TYPELESS", DXGI_FORMAT_R32G32B32A32_TYPELESS),
-    ("DXGI_FORMAT_R32G32B32A32_UINT", DXGI_FORMAT_R32G32B32A32_UINT),
+    (
+        "DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS",
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+    ),
+    (
+        "DXGI_FORMAT_R32G32B32A32_FLOAT",
+        DXGI_FORMAT_R32G32B32A32_FLOAT,
+    ),
+    (
+        "DXGI_FORMAT_R32G32B32A32_SINT",
+        DXGI_FORMAT_R32G32B32A32_SINT,
+    ),
+    (
+        "DXGI_FORMAT_R32G32B32A32_TYPELESS",
+        DXGI_FORMAT_R32G32B32A32_TYPELESS,
+    ),
+    (
+        "DXGI_FORMAT_R32G32B32A32_UINT",
+        DXGI_FORMAT_R32G32B32A32_UINT,
+    ),
     ("DXGI_FORMAT_R32G32B32_FLOAT", DXGI_FORMAT_R32G32B32_FLOAT),
     ("DXGI_FORMAT_R32G32B32_SINT", DXGI_FORMAT_R32G32B32_SINT),
-    ("DXGI_FORMAT_R32G32B32_TYPELESS", DXGI_FORMAT_R32G32B32_TYPELESS),
+    (
+        "DXGI_FORMAT_R32G32B32_TYPELESS",
+        DXGI_FORMAT_R32G32B32_TYPELESS,
+    ),
     ("DXGI_FORMAT_R32G32B32_UINT", DXGI_FORMAT_R32G32B32_UINT),
     ("DXGI_FORMAT_R32G32_FLOAT", DXGI_FORMAT_R32G32_FLOAT),
     ("DXGI_FORMAT_R32G32_SINT", DXGI_FORMAT_R32G32_SINT),
     ("DXGI_FORMAT_R32G32_TYPELESS", DXGI_FORMAT_R32G32_TYPELESS),
     ("DXGI_FORMAT_R32G32_UINT", DXGI_FORMAT_R32G32_UINT),
-    ("DXGI_FORMAT_R32G8X24_TYPELESS", DXGI_FORMAT_R32G8X24_TYPELESS),
+    (
+        "DXGI_FORMAT_R32G8X24_TYPELESS",
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+    ),
     ("DXGI_FORMAT_R32_SINT", DXGI_FORMAT_R32_SINT),
     ("DXGI_FORMAT_R32_TYPELESS", DXGI_FORMAT_R32_TYPELESS),
     ("DXGI_FORMAT_R32_UINT", DXGI_FORMAT_R32_UINT),
     ("DXGI_FORMAT_R8G8B8A8_SINT", DXGI_FORMAT_R8G8B8A8_SINT),
     ("DXGI_FORMAT_R8G8B8A8_SNORM", DXGI_FORMAT_R8G8B8A8_SNORM),
-    ("DXGI_FORMAT_R8G8B8A8_TYPELESS", DXGI_FORMAT_R8G8B8A8_TYPELESS),
+    (
+        "DXGI_FORMAT_R8G8B8A8_TYPELESS",
+        DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    ),
     ("DXGI_FORMAT_R8G8B8A8_UINT", DXGI_FORMAT_R8G8B8A8_UINT),
     ("DXGI_FORMAT_R8G8B8A8_UNORM", DXGI_FORMAT_R8G8B8A8_UNORM),
-    ("DXGI_FORMAT_R8G8B8A8_UNORM_SRGB", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
+    (
+        "DXGI_FORMAT_R8G8B8A8_UNORM_SRGB",
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    ),
     ("DXGI_FORMAT_R8G8_SINT", DXGI_FORMAT_R8G8_SINT),
     ("DXGI_FORMAT_R8G8_TYPELESS", DXGI_FORMAT_R8G8_TYPELESS),
     ("DXGI_FORMAT_R8G8_UINT", DXGI_FORMAT_R8G8_UINT),
@@ -196,12 +256,27 @@ pub const NAMED_FORMATS: &[(&str, DXGI_FORMAT)] = &[
     ("DXGI_FORMAT_R8_TYPELESS", DXGI_FORMAT_R8_TYPELESS),
     ("DXGI_FORMAT_R8_UINT", DXGI_FORMAT_R8_UINT),
     ("DXGI_FORMAT_R8_UNORM", DXGI_FORMAT_R8_UNORM),
-    ("DXGI_FORMAT_R9G9B9E5_SHAREDEXP", DXGI_FORMAT_R9G9B9E5_SHAREDEXP),
-    ("DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE", DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE),
-    ("DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE", DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE),
+    (
+        "DXGI_FORMAT_R9G9B9E5_SHAREDEXP",
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    ),
+    (
+        "DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE",
+        DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE,
+    ),
+    (
+        "DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE",
+        DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE,
+    ),
     ("DXGI_FORMAT_UNKNOWN", DXGI_FORMAT_UNKNOWN),
-    ("DXGI_FORMAT_X24_TYPELESS_G8_UINT", DXGI_FORMAT_X24_TYPELESS_G8_UINT),
-    ("DXGI_FORMAT_X32_TYPELESS_G8X24_UINT", DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+    (
+        "DXGI_FORMAT_X24_TYPELESS_G8_UINT",
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+    ),
+    (
+        "DXGI_FORMAT_X32_TYPELESS_G8X24_UINT",
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+    ),
 ];
 
 #[cfg(test)]
@@ -220,14 +295,21 @@ mod tests {
                 found.push(format!("DXGI_FORMAT_{name}"));
             }
         }
-        assert!(!found.is_empty(), "no DXGI_FORMAT constants parsed from dxgi_types.rs");
+        assert!(
+            !found.is_empty(),
+            "no DXGI_FORMAT constants parsed from dxgi_types.rs"
+        );
         for name in &found {
             assert!(
                 NAMED_FORMATS.iter().any(|(known, _)| known == name),
                 "{name} is in dxgi_types.rs but missing from NAMED_FORMATS"
             );
         }
-        assert_eq!(found.len(), NAMED_FORMATS.len(), "NAMED_FORMATS has rows dxgi_types.rs does not name");
+        assert_eq!(
+            found.len(),
+            NAMED_FORMATS.len(),
+            "NAMED_FORMATS has rows dxgi_types.rs does not name"
+        );
     }
 
     /// Every named format maps to something (the two sampler-feedback

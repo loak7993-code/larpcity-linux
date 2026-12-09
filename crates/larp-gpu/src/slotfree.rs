@@ -261,7 +261,7 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
-    let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
+    let push: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
         // Before the push: once the pool has the slot, a view written there
         // on another thread is made at once and must find no hold.

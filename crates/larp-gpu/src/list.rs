@@ -831,7 +831,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     (taken, order)
 }
 
-pub(crate) extern "system" fn create_allocator(
+pub(crate) extern "win64" fn create_allocator(
     _: This,
     kind: u32,
     iid: *const Iid,
@@ -845,7 +845,7 @@ pub(crate) extern "system" fn create_allocator(
 }
 
 /// Lists start open, as in D3D12.
-pub(crate) extern "system" fn create_list(
+pub(crate) extern "win64" fn create_list(
     _: This,
     _nodes: u32,
     kind: u32,
@@ -868,7 +868,7 @@ pub(crate) struct ListDesc {
     barrier_batch: u32,
 }
 
-pub(crate) extern "system" fn create_list_x(
+pub(crate) extern "win64" fn create_list_x(
     _: This,
     desc: *const ListDesc,
     allocator: This,
@@ -936,29 +936,29 @@ fn new_list(
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
-extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ALLOCATOR_IIDS).then_some(this);
     object::answer(ALLOCATOR, iid, found, out)
 }
-extern "system" fn allocator_release(this: This) -> u32 {
+extern "win64" fn allocator_release(this: This) -> u32 {
     object::release_boxed::<Allocator>(this)
 }
 /// Nothing is recorded, so there is nothing to free.
-extern "system" fn allocator_reset(_: This) -> HRESULT {
+extern "win64" fn allocator_reset(_: This) -> HRESULT {
     S_OK
 }
 
-extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
-extern "system" fn list_release(this: This) -> u32 {
+extern "win64" fn list_release(this: This) -> u32 {
     object::release_boxed::<List>(this)
 }
-extern "system" fn list_type(this: This) -> u32 {
+extern "win64" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
-extern "system" fn close(this: This) -> HRESULT {
+extern "win64" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
@@ -966,7 +966,7 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     S_OK
 }
-extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
+extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -1084,7 +1084,7 @@ const UAV_BARRIER: Barrier = Barrier {
 };
 
 /// Returns the console's barrier "actions" (none).
-extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -1246,7 +1246,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
 /// card where a side is memory the GPU owns, [`copy_owned`]).
-extern "system" fn copy_buffer_region(
+extern "win64" fn copy_buffer_region(
     this: This,
     dst: This,
     dst_offset: u64,
@@ -1279,7 +1279,7 @@ fn unlike(dst: This, src: This) -> bool {
     unlike
 }
 
-extern "system" fn copy_resource(this: This, dst: This, src: This) {
+extern "win64" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
     let Some(list) = host_list(this) else {
         return;
@@ -1313,7 +1313,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     }
 }
 
-extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
     copy_resource(this, dst, src);
 }
 
@@ -1330,7 +1330,7 @@ pub(crate) struct CopyLocation {
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
-extern "system" fn copy_texture_region(
+extern "win64" fn copy_texture_region(
     this: This,
     dst: *const CopyLocation,
     x: u32,
@@ -1667,7 +1667,7 @@ pub(crate) fn copy_into_block(
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments
-extern "system" fn copy_texture_region_x(
+extern "win64" fn copy_texture_region_x(
     this: This,
     dst: *const CopyLocation,
     x: u32,
@@ -1680,7 +1680,7 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-extern "system" fn resolve(
+extern "win64" fn resolve(
     this: This,
     dst: This,
     dst_sub: u32,
@@ -1750,7 +1750,7 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
-extern "system" fn clear_rtv(
+extern "win64" fn clear_rtv(
     this: This,
     handle: u64,
     color: *const [f32; 4],
@@ -1798,7 +1798,7 @@ extern "system" fn clear_rtv(
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
-extern "system" fn clear_dsv(
+extern "win64" fn clear_dsv(
     this: This,
     handle: u64,
     flags: u32,
@@ -1851,7 +1851,7 @@ extern "system" fn clear_dsv(
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
-extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1871,7 +1871,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
 }
 
 /// `DriverHintX(feature, value)`: no hints for the host.
-extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+extern "win64" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
@@ -1919,7 +1919,7 @@ const USE_THREAD_DIMENSIONS: u32 = 1 << 5;
 /// `COMPUTE_DISPATCH_INITIATOR` bits in `flags` (the ray-tracing builder
 /// dispatches this way). Of them [`USE_THREAD_DIMENSIONS`] is followed;
 /// bit 15, waves of 32 lanes, is the program's own.
-extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: dispatch");
     #[cfg(feature = "diagnostics")]
     {
@@ -1930,14 +1930,14 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
-extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+extern "win64" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
 }
 
 /// `EndQuery(heap, type, index)`, likewise.
-extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+extern "win64" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     if let Some(host) = host_list(this) {
         crate::query::end(host, heap, kind, index);
     }
@@ -1955,7 +1955,7 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
 /// run on the host GPU; their results are plausible values, not measured
 /// ones (time spans come out as the submission's length). The title
 /// resolves none of them.
-extern "system" fn resolve_queries(
+extern "win64" fn resolve_queries(
     this: This,
     heap: This,
     kind: u32,
@@ -2015,7 +2015,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
     Table(f)
 };
 
-extern "system" fn set_pipeline(this: This, pipeline: This) {
+extern "win64" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
     with_state(this, |_, state| state.set_pipeline(pipeline));
@@ -2028,7 +2028,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// The title orders no shader write before a read with a sync (it
 /// uses barriers). The cache action records nothing (the host's barriers
 /// make memory visible).
-extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+extern "win64" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     #[cfg(feature = "diagnostics")]
     if let Some(list) = host_list(this) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
@@ -2038,7 +2038,7 @@ extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u6
 
 /// The wait for earlier work of the pipeline syncs ([`sync_cache`]): a
 /// global barrier ALL / COMMON to ALL / COMMON (`crate::barriers::sync_wait`).
-extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
+extern "win64" fn sync_wait(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     if !this.is_null() {
         // SAFETY: the title passes one of our lists.
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2055,7 +2055,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
 
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
-extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
+extern "win64" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
     reset(this, allocator, pipeline)
 }
 
@@ -2067,7 +2067,7 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// pointer). The block is ours, from our heap: the list's state is told
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
-extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+extern "win64" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
     let _zone = larp_tracy::zone_fine!("list: allocate upload");
     // (both 32 bits wide: the upper halves of their registers are not the title's)
     let (size, align) = (u64::from(size), (alignment as usize).max(16));
@@ -2092,7 +2092,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
 /// Draw state the host has no use for (root signatures: ours come with
 /// the pipeline; depth order and shading rate hints): any arguments,
 /// nothing returned.
-extern "system" fn ignored_state(_: This) {}
+extern "win64" fn ignored_state(_: This) {}
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
@@ -2111,10 +2111,10 @@ mod state {
         unsafe { std::slice::from_raw_parts(items, count as usize) }
     }
 
-    pub(super) extern "system" fn topology(this: This, topology: u32) {
+    pub(super) extern "win64" fn topology(this: This, topology: u32) {
         with_state(this, |list, s| s.set_topology(list, topology));
     }
-    pub(super) extern "system" fn viewports(
+    pub(super) extern "win64" fn viewports(
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
@@ -2123,39 +2123,39 @@ mod state {
         // that continues this one after a cut: `State::replay`.)
         with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
-    pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+    pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const RECT) {
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
-    pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+    pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
-    pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+    pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
         with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
-    pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    pub(super) extern "win64" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
-    pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
+    pub(super) extern "win64" fn quad_mask(this: This, mask: u64) {
         with_state(this, |_, s| s.set_quad_mask(mask));
     }
-    pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+    pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
-    pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+    pub(super) extern "win64" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
-    pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+    pub(super) extern "win64" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
-    pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+    pub(super) extern "win64" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
-    pub(super) extern "system" fn graphics_constant(
+    pub(super) extern "win64" fn graphics_constant(
         this: This,
         slot: u32,
         value: u32,
@@ -2163,7 +2163,7 @@ mod state {
     ) {
         with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
-    pub(super) extern "system" fn compute_constants(
+    pub(super) extern "win64" fn compute_constants(
         this: This,
         slot: u32,
         count: u32,
@@ -2175,7 +2175,7 @@ mod state {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
-    pub(super) extern "system" fn graphics_constants(
+    pub(super) extern "win64" fn graphics_constants(
         this: This,
         slot: u32,
         count: u32,
@@ -2188,13 +2188,13 @@ mod state {
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
-    pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+    pub(super) extern "win64" fn compute_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
         with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
-    pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+    pub(super) extern "win64" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
@@ -2218,32 +2218,32 @@ mod state {
     /// Root shader resource and unordered access views have entries of
     /// their own: bound as the views above, with the size the engine has
     /// for a shader resource view (`crate::rootsize`).
-    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+    pub(super) extern "win64" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
-    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+    pub(super) extern "win64" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
-    pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+    pub(super) extern "win64" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
         with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
-    pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+    pub(super) extern "win64" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
         with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
-    pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+    pub(super) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
         with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
-    pub(super) extern "system" fn vertex_buffers(
+    pub(super) extern "win64" fn vertex_buffers(
         this: This,
         start: u32,
         count: u32,
@@ -2260,7 +2260,7 @@ mod state {
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
     /// follow the first at the render target view size (128 bytes).
-    pub(super) extern "system" fn targets(
+    pub(super) extern "win64" fn targets(
         this: This,
         count: u32,
         handles: *const u64,
@@ -2304,7 +2304,7 @@ mod state {
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
         with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
-    pub(super) extern "system" fn draw(
+    pub(super) extern "win64" fn draw(
         this: This,
         vertices: u32,
         instances: u32,
@@ -2317,7 +2317,7 @@ mod state {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
-    pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
@@ -2329,7 +2329,7 @@ mod state {
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
-    pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: mesh dispatch");
         super::count_draw();
         if y * z != 1 {
@@ -2341,7 +2341,7 @@ mod state {
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
     /// are dropped; make them ExecuteIndirect when the title uses them.
-    pub(super) extern "system" fn dispatch_mesh_x(
+    pub(super) extern "win64" fn dispatch_mesh_x(
         this: This,
         x: u32,
         _flags: u64,
@@ -2357,7 +2357,7 @@ mod state {
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
-    pub(super) extern "system" fn draw_indexed(
+    pub(super) extern "win64" fn draw_indexed(
         this: This,
         indices: u32,
         instances: u32,
@@ -2389,7 +2389,7 @@ fn count_draw() {
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
-extern "system" fn execute_indirect(
+extern "win64" fn execute_indirect(
     this: This,
     signature: This,
     max: u32,
@@ -2579,7 +2579,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
     // The list is cut here, and the wait stands before what follows.
     cut(this, wait);
 }
-extern "system" fn wait_value(
+extern "win64" fn wait_value(
     this: This,
     address: u64,
     comparison: u32,
@@ -2589,7 +2589,7 @@ extern "system" fn wait_value(
 ) {
     wait_for(this, address, comparison, u64::from(reference), Some(mask));
 }
-extern "system" fn wait_value64(
+extern "win64" fn wait_value64(
     this: This,
     address: u64,
     comparison: u32,
@@ -2604,7 +2604,7 @@ extern "system" fn wait_value64(
 /// passed to the host: the buffer barriers as global barriers with their
 /// syncs and accesses, the texture barriers on the textures' host copies,
 /// which are in the layouts the title states (`crate::barriers`).
-extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let _zone = larp_tracy::zone_fine!("list: barrier groups");
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
@@ -2634,12 +2634,12 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// queue waits for them, and the title's CPU reads them without a fence
 /// (the clocks a few frames later for its frame statistics, the
 /// watchdog's location markers at a crash).
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+extern "win64" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     crate::queues::write(crate::queues::WRITE_VALUE32);
     value_written(this, address, u64::from(value));
     write_value(this, address, Written::Value(u64::from(value)), 4);
 }
-extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+extern "win64" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2773,7 +2773,7 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     }
 }
 
-extern "system" fn set_marker(
+extern "win64" fn set_marker(
     this: This,
     metadata: u32,
     data: *const std::ffi::c_void,
@@ -2787,7 +2787,7 @@ extern "system" fn set_marker(
     }
 }
 
-extern "system" fn begin_event(
+extern "win64" fn begin_event(
     this: This,
     metadata: u32,
     data: *const std::ffi::c_void,
@@ -2801,13 +2801,13 @@ extern "system" fn begin_event(
     }
 }
 
-extern "system" fn end_event(this: This) {
+extern "win64" fn end_event(this: This) {
     if crate::pix::enabled() {
         apply_pix_marker(this, crate::pix::DecodedMarker::end_event());
     }
 }
 
-extern "system" fn insert_gpu_marker(
+extern "win64" fn insert_gpu_marker(
     this: This,
     opcode: u8,
     data: *const std::ffi::c_void,
@@ -2819,7 +2819,7 @@ extern "system" fn insert_gpu_marker(
     }
 }
 
-extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
+extern "win64" fn insert_timing_marker(_this: This, opcode: u8) {
     if crate::pix::enabled() {
         crate::pix::log_timing_marker("list", opcode);
     }

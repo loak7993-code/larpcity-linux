@@ -862,7 +862,7 @@ fn let_go(store: &mut Store, r: &Record) {
 /// # Safety
 /// `resource` and `desc` are readable for the call; `slot` is a descriptor
 /// slot the title owns, or 0.
-pub unsafe extern "system" fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
+pub unsafe extern "win64" fn view(resource: *const [u32; 14], desc: *const [u32; 16], slot: u64) {
     if resource.is_null() || desc.is_null() {
         premise(UNKNOWN, || "a view of a handle with no description".into());
         return;
