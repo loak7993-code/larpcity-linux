@@ -47,6 +47,31 @@ frame-loop mean.
 - The Vulkan validation layer stays available (`LARP_VK_VALIDATION=1`);
   optimisations never trade a spec violation for a number.
 
+## Measured results (RTX 3060, driver 610.57.04, release builds)
+
+Vulkan host (`f4a5c0d`):
+
+| Operation | Before | After | Δ |
+|---|---:|---:|---:|
+| `push_descriptors`, 16 bindings | 2052 ns | 333 ns | -84% |
+| `PushWrites` build, 16 bindings | 260 ns | 140 ns | -46% |
+| barrier batch, 64 images (per barrier) | 380 ns | 62 ns | 6x |
+| submit, 64 command buffers | 15.1 us | 11.7 us | -23% |
+
+Shader and pipeline caches (`0c19b2b`):
+
+| Path | Time |
+|---|---:|
+| SPIR-V memory hit | 88 ns |
+| SPIR-V disk hit | 7.3 us |
+| SPIR-V disk miss | 3.0 us |
+| pipeline creation, cold pipeline cache | 4.03 ms |
+| pipeline creation, warm pipeline cache | 94 us (43x) |
+| same-device pipeline rebuild | 11 us |
+
+The present loop is vsync-bound (acquire ~12.5 ms/frame at FIFO); host
+recording is ~41 us/frame, so the CPU side is far from the limit.
+
 ## What is left for the title run
 
 The in-game number (60 fps, frame-time p99, no crashes over hours) needs a
