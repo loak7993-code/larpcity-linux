@@ -1,7 +1,10 @@
-//! Loading a prepared image as a real Windows module and binding it.
+//! Loading a prepared image as a real Windows module and binding it, or
+//! mapping it natively on Linux (see `larp-win64`).
 
 use std::collections::HashSet;
-use std::ffi::{CString, c_void};
+#[cfg(windows)]
+use std::ffi::CString;
+use std::ffi::c_void;
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -10,7 +13,10 @@ use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::FreeLibrary;
+use windows_sys::Win32::Foundation::HMODULE;
+#[cfg(windows)]
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
@@ -50,57 +56,81 @@ pub struct BindReport {
     pub missing: Vec<MissingImport>,
 }
 
-/// Writes the prepared copy into `dir` and maps it with the Windows loader.
+/// Writes the prepared copy into `dir` and maps it with the Windows loader
+/// on Windows; on Linux the native mapper maps the prepared bytes directly
+/// (and `dir` is unused).
 ///
 /// `dir` receives derived game data, so it must be outside the repository.
 pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
-    larp_core::ensure_outside_repo(dir)?;
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = dir.join(prepared.file_name());
-    write_if_changed(&path, &prepared.bytes)?;
-
     #[cfg(windows)]
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    #[cfg(not(windows))]
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: `wide` is a NUL-terminated path. The image has no entry point
-    // and no imports, so loading it runs no title code.
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if module.is_null() {
-        bail!(
-            "LoadLibraryExW({}) failed: {}{}",
-            path.display(),
-            std::io::Error::last_os_error(),
-            if prepared.info.has_relocations {
-                ""
-            } else {
-                " (image has no relocations; its preferred base may be taken)"
-            }
+    {
+        larp_core::ensure_outside_repo(dir)?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(prepared.file_name());
+        write_if_changed(&path, &prepared.bytes)?;
+
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is a NUL-terminated path. The image has no entry
+        // point and no imports, so loading it runs no title code.
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if module.is_null() {
+            bail!(
+                "LoadLibraryExW({}) failed: {}{}",
+                path.display(),
+                std::io::Error::last_os_error(),
+                if prepared.info.has_relocations {
+                    ""
+                } else {
+                    " (image has no relocations; its preferred base may be taken)"
+                }
+            );
+        }
+        let loaded = LoadedImage {
+            module,
+            path,
+            info: prepared.info.clone(),
+        };
+        // A DLL indexes its TLS properly; only an exe assumes index 0.
+        if !loaded.info.is_dll() {
+            // SAFETY: just mapped, and no title code has run.
+            unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        }
+        tracing::debug!(
+            base = format_args!("{:#x}", loaded.base()),
+            preferred = format_args!("{:#x}", loaded.info.image_base),
+            path = %loaded.path.display(),
+            "image mapped"
         );
+        crate::threads::mapped(&loaded);
+        return Ok(loaded);
     }
-    let loaded = LoadedImage {
-        module,
-        path,
-        info: prepared.info.clone(),
-    };
-    // A DLL indexes its TLS properly; only an exe assumes index 0.
-    if !loaded.info.is_dll() {
-        // SAFETY: just mapped, and no title code has run.
-        unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+
+    #[cfg(not(windows))]
+    {
+        // No copy on disk and no Windows loader: the native mapper reserves,
+        // copies, relocates and protects the prepared bytes itself.
+        let _ = dir;
+        let image = larp_win64::map_image(&prepared.bytes, &prepared.file_name())
+            .with_context(|| format!("mapping {}", prepared.file_name()))?;
+        let loaded = LoadedImage {
+            // The image's base address is its module handle.
+            module: image.base() as HMODULE,
+            path: PathBuf::from(prepared.file_name()),
+            info: prepared.info.clone(),
+        };
+        // The Windows loader assigns static TLS and an index, which
+        // `crate::tls::redirect` rewrites loads for. On Linux there is no TEB
+        // or TLS array yet (see larp-win64's module docs), so that must not
+        // run: title code reading gs:[0x58] would crash.
+        tracing::debug!(
+            base = format_args!("{:#x}", loaded.base()),
+            preferred = format_args!("{:#x}", loaded.info.image_base),
+            path = %loaded.path.display(),
+            "image mapped natively"
+        );
+        crate::threads::mapped(&loaded);
+        return Ok(loaded);
     }
-    tracing::debug!(
-        base = format_args!("{:#x}", loaded.base()),
-        preferred = format_args!("{:#x}", loaded.info.image_base),
-        path = %loaded.path.display(),
-        "image mapped"
-    );
-    crate::threads::mapped(&loaded);
-    Ok(loaded)
 }
 
 /// Maps the DLLs the title ships in `title_dir` that `main` imports,
@@ -163,6 +193,10 @@ fn map_dll(
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
+    // The mapped copy has a derived file name; the title knows the DLL by
+    // its original one.
+    #[cfg(not(windows))]
+    larp_win64::add_alias(image.base(), &name);
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
@@ -191,6 +225,7 @@ impl ImportResolver for WithTitleDlls<'_> {
     }
 }
 
+#[cfg(windows)]
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
@@ -200,6 +235,23 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
 }
+
+/// The ABI of title functions we call. On Windows `extern "system"` is the
+/// Windows convention; on Linux it is SysV, so the native path names Win64.
+#[cfg(windows)]
+type TitleEntry = unsafe extern "system" fn(*mut c_void) -> u32;
+#[cfg(not(windows))]
+type TitleEntry = larp_win64::abi::Entry;
+
+#[cfg(windows)]
+type TitleDllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+#[cfg(not(windows))]
+type TitleDllMain = larp_win64::abi::DllMain;
+
+#[cfg(windows)]
+type TitleTlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+#[cfg(not(windows))]
+type TitleTlsCallback = larp_win64::abi::TlsCallback;
 
 impl LoadedImage {
     pub fn base(&self) -> usize {
@@ -213,19 +265,35 @@ impl LoadedImage {
 
     /// Address of an export of the image, if it has one by that name.
     pub fn export(&self, name: &str) -> Option<usize> {
-        let name = CString::new(name).ok()?;
-        // SAFETY: valid module handle and NUL-terminated name.
-        unsafe { GetProcAddress(self.module, name.as_ptr().cast()) }
-            .map(|f| f as *const () as usize)
+        #[cfg(windows)]
+        {
+            let name = CString::new(name).ok()?;
+            // SAFETY: valid module handle and NUL-terminated name.
+            return unsafe { GetProcAddress(self.module, name.as_ptr().cast()) }
+                .map(|f| f as *const () as usize);
+        }
+        #[cfg(not(windows))]
+        {
+            larp_win64::export(self.base(), name)
+        }
     }
 
     /// Address of an export, by name or ordinal.
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
         match symbol {
             ImportSymbol::Name { name, .. } => self.export(name),
-            // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
-            ImportSymbol::Ordinal(o) => unsafe { GetProcAddress(self.module, *o as usize as _) }
-                .map(|f| f as *const () as usize),
+            ImportSymbol::Ordinal(o) => {
+                #[cfg(windows)]
+                {
+                    // SAFETY: MAKEINTRESOURCE-style ordinal lookup on a valid module.
+                    return unsafe { GetProcAddress(self.module, *o as usize as _) }
+                        .map(|f| f as *const () as usize);
+                }
+                #[cfg(not(windows))]
+                {
+                    larp_win64::export_ordinal(self.base(), *o)
+                }
+            }
         }
     }
 
@@ -298,7 +366,9 @@ impl LoadedImage {
             .iter()
             .filter(|m| m.dll.to_ascii_lowercase().contains(&dll))
             .flat_map(|m| &m.entries)
-            .find(|e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)))?;
+            .find(
+                |e| matches!(&e.symbol, ImportSymbol::Name { name, .. } if name.contains(symbol)),
+            )?;
         let slot = (self.base() + entry.iat_slot_rva as usize) as *const u64;
         // SAFETY: the parser only yields slots inside the image, which are
         // readable once mapped.
@@ -412,9 +482,9 @@ impl LoadedImage {
     unsafe fn tls_callbacks(&self, reason: u32, reserved: *mut c_void) {
         let Some(tls) = &self.info.tls else { return };
         for &rva in &tls.callback_rvas {
-            type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
             // SAFETY: the RVA came from the image's own TLS directory.
-            let callback: TlsCallback = unsafe { std::mem::transmute(self.base() + rva as usize) };
+            let callback: TitleTlsCallback =
+                unsafe { std::mem::transmute(self.base() + rva as usize) };
             // SAFETY: the caller guarantees imports are bound.
             unsafe { callback(self.module, reason, reserved) };
         }
@@ -465,9 +535,8 @@ impl LoadedImage {
         if !dll_main || !self.info.is_dll() || self.info.entry_rva == 0 {
             return None;
         }
-        type DllMain = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
         // SAFETY: the entry RVA came from the original image header.
-        let main: DllMain =
+        let main: TitleDllMain =
             unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
         // SAFETY: forwarded from the caller.
         Some(unsafe { main(self.module, reason, reserved) })
@@ -506,9 +575,8 @@ impl LoadedImage {
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
                 crate::threads::attached(self.base());
-                type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.
-                let entry: Entry =
+                let entry: TitleEntry =
                     unsafe { std::mem::transmute(self.base() + self.info.entry_rva as usize) };
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 Ok(unsafe { entry(std::ptr::null_mut()) })
@@ -523,8 +591,16 @@ impl LoadedImage {
     /// image may be used afterwards.
     pub unsafe fn unload(self) {
         crate::threads::unmapped(self.base());
+        #[cfg(windows)]
         // SAFETY: guaranteed by the caller.
-        unsafe { FreeLibrary(self.module) };
+        unsafe {
+            FreeLibrary(self.module)
+        };
+        #[cfg(not(windows))]
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            larp_win64::unmap(self.base())
+        };
     }
 }
 

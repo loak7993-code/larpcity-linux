@@ -32,6 +32,9 @@ windows-sys = { workspace = true, features = [
 # The raw Win32 surface, implemented natively on Linux (see larp-winsys).
 [target.'cfg(not(windows))'.dependencies]
 larp-winsys = { path = "../larp-winsys" }
+# Native PE mapping and the Win64 ABI bridge, for running title code
+# without the Windows loader.
+larp-win64 = { path = "../larp-win64" }
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).

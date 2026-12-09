@@ -43,7 +43,7 @@ pub struct ImportSite {
     pub calls: AtomicU64,
 }
 
-extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
+fn unimplemented_import_body(site: &'static ImportSite) -> u64 {
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
@@ -68,6 +68,19 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
             std::process::abort();
         }
     }
+}
+
+/// The stub's tail jump enters here with the site in RCX (the first Win64
+/// argument register) on Linux, or the first SysV argument register on
+/// Windows: each declaration matches the convention the stub was built for.
+#[cfg(windows)]
+extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
+    unimplemented_import_body(site)
+}
+
+#[cfg(not(windows))]
+extern "win64" fn unimplemented_import(site: &'static ImportSite) -> u64 {
+    unimplemented_import_body(site)
 }
 
 const THUNK_SIZE: usize = 32;
@@ -110,7 +123,10 @@ impl ThunkBlock {
         code[0..2].copy_from_slice(&[0x48, 0xB9]);
         code[2..10].copy_from_slice(&(site as *const ImportSite as u64).to_le_bytes());
         code[10..12].copy_from_slice(&[0x48, 0xB8]);
+        #[cfg(windows)]
         let handler = unimplemented_import as extern "system" fn(&'static ImportSite) -> u64;
+        #[cfg(not(windows))]
+        let handler = unimplemented_import as extern "win64" fn(&'static ImportSite) -> u64;
         code[12..20].copy_from_slice(&(handler as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
         // SAFETY: `used + THUNK_SIZE <= len`, and the block is still writable.

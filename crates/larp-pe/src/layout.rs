@@ -22,6 +22,8 @@ pub const OPT_ADDRESS_OF_ENTRY_POINT: usize = 16;
 pub const OPT_CHECKSUM: usize = 64;
 /// `IMAGE_OPTIONAL_HEADER64::DllCharacteristics` (u16).
 pub const OPT_DLL_CHARACTERISTICS: usize = 70;
+/// `IMAGE_OPTIONAL_HEADER64::SizeOfHeaders` (u32).
+pub const OPT_SIZE_OF_HEADERS: usize = 60;
 /// `IMAGE_OPTIONAL_HEADER64::NumberOfRvaAndSizes` (u32).
 pub const OPT_NUMBER_OF_RVA_AND_SIZES: usize = 108;
 /// First `IMAGE_DATA_DIRECTORY` entry (each is `{ rva: u32, size: u32 }`).
@@ -34,6 +36,7 @@ pub const TLS64_ADDRESS_OF_CALLBACKS: usize = 24;
 
 /// Data directory indices.
 pub mod dir {
+    pub const EXPORT: usize = 0;
     pub const IMPORT: usize = 1;
     pub const EXCEPTION: usize = 3;
     pub const BASERELOC: usize = 5;
