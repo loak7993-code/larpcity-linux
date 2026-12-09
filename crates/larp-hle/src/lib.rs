@@ -54,6 +54,7 @@ pub mod mapmouse;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
+mod win64;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

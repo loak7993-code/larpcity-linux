@@ -1,7 +1,9 @@
 //! Implementations, one module per area of the console API.
 //!
 //! Adding an API: write an `extern "system"` function named exactly like
-//! the import, then list it with `hle_export!` in the module's `module()`.
+//! the import, give it a Win64 entry point (`hle_win64!` inside the module's
+//! `mod win64`, see `crate::win64`), then list it with
+//! `hle_export_win64!` in the module's `module()`.
 //! Run `larp census` over your titles to see what is still missing.
 //!
 //! Planned areas (driven by census results, not by completeness):

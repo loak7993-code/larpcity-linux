@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 /// Measures how long `Sleep(1)` takes in diagnostics builds (1 ms vs 15.6 ms).
 #[cfg(feature = "diagnostics")]
@@ -1572,16 +1572,16 @@ pub(crate) fn module() -> HleModule {
         name: "audio",
         dlls: &["acphal.dll"],
         exports: vec![
-            hle_export!(AcpHalAllocateShapeContexts),
-            hle_export!(AcpHalReleaseShapeContexts),
-            hle_export!(AcpHalCreate),
-            hle_export!(ApuAlloc),
-            hle_export!(ApuCreateHeap),
-            hle_export!(ApuFree),
-            hle_export!(ApuHeapGetState),
-            hle_export!(ApuIsVirtualAddressValid),
-            hle_export!(ApuMapApuAddress),
-            hle_export!(ApuMapVirtualAddress),
+            hle_export_win64!(AcpHalAllocateShapeContexts),
+            hle_export_win64!(AcpHalReleaseShapeContexts),
+            hle_export_win64!(AcpHalCreate),
+            hle_export_win64!(ApuAlloc),
+            hle_export_win64!(ApuCreateHeap),
+            hle_export_win64!(ApuFree),
+            hle_export_win64!(ApuHeapGetState),
+            hle_export_win64!(ApuIsVirtualAddressValid),
+            hle_export_win64!(ApuMapApuAddress),
+            hle_export_win64!(ApuMapVirtualAddress),
         ],
     }
 }
@@ -2614,5 +2614,25 @@ mod abi {
     fn layouts_match_the_console() {
         assert_layout!(ShapeContexts, 96, { counts: 0, arrays: 24, apu: 72 });
         assert_layout!(Message, 28, { kind: 0, dropped: 4, usec: 8, data: 12 });
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts) -> HRESULT;
+        fn AcpHalReleaseShapeContexts() -> HRESULT;
+        fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT;
+        fn ApuAlloc(out: *mut *mut c_void, apu: *mut u32, size: u32, align: u32, flags: u32,) -> HRESULT;
+        fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT;
+        fn ApuFree(ptr: *mut c_void);
+        fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> HRESULT;
+        fn ApuIsVirtualAddressValid(ptr: *const c_void, align: u32) -> bool;
+        fn ApuMapApuAddress(apu: u32) -> *mut c_void;
+        fn ApuMapVirtualAddress(ptr: *const c_void) -> u32;
     }
 }

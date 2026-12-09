@@ -46,6 +46,34 @@ macro_rules! hle_export {
     };
 }
 
+/// Declares an export whose Win64 entry point is `win64::$f`, declared with
+/// [`hle_win64!`](crate::hle_win64) in the same module.
+///
+/// On Windows there is no `win64` module and the function item is the export
+/// (it already uses the Win64 ABI); on Linux the address is the wrapper.
+#[cfg(not(all(not(windows), target_arch = "x86_64")))]
+#[macro_export]
+macro_rules! hle_export_win64 {
+    ($f:ident) => {
+        $crate::HleExport {
+            name: stringify!($f),
+            address: $f as *const () as usize,
+        }
+    };
+}
+
+/// See the Windows definition: on Linux the address is `win64::$f`.
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+#[macro_export]
+macro_rules! hle_export_win64 {
+    ($f:ident) => {
+        $crate::HleExport {
+            name: stringify!($f),
+            address: win64::$f as *const () as usize,
+        }
+    };
+}
+
 static REGISTRY: LazyLock<Vec<HleModule>> = LazyLock::new(modules::all);
 
 /// All modules we implement.

@@ -30,7 +30,7 @@ use windows_sys::Win32::System::ProcessStatus::{
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
 
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 const MIB: usize = 1 << 20;
 
@@ -1840,19 +1840,19 @@ pub(crate) fn module() -> HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],
         exports: vec![
-            hle_export!(XMemAlloc),
-            hle_export!(XMemFree),
-            hle_export!(XMemAllocDefault),
-            hle_export!(XMemFreeDefault),
-            hle_export!(XMemIsToolsMemAvailable),
-            hle_export!(XMemAllocatePhysicalPages),
-            hle_export!(XMemFreePhysicalPages),
-            hle_export!(XMemMapPhysicalPages),
-            hle_export!(XMemMapPhysicalPagesScatter),
-            hle_export!(XMemVirtualAlloc),
-            hle_export!(XMemVirtualQuery),
-            hle_export!(XMemGetWorkingSetStatistics),
-            hle_export!(XMemTransferMemory),
+            hle_export_win64!(XMemAlloc),
+            hle_export_win64!(XMemFree),
+            hle_export_win64!(XMemAllocDefault),
+            hle_export_win64!(XMemFreeDefault),
+            hle_export_win64!(XMemIsToolsMemAvailable),
+            hle_export_win64!(XMemAllocatePhysicalPages),
+            hle_export_win64!(XMemFreePhysicalPages),
+            hle_export_win64!(XMemMapPhysicalPages),
+            hle_export_win64!(XMemMapPhysicalPagesScatter),
+            hle_export_win64!(XMemVirtualAlloc),
+            hle_export_win64!(XMemVirtualQuery),
+            hle_export_win64!(XMemGetWorkingSetStatistics),
+            hle_export_win64!(XMemTransferMemory),
         ],
     }
 }
@@ -2251,5 +2251,28 @@ mod tests {
         assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
         known.one(6 * PAGE, PAGE);
         assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void;
+        fn XMemFree(address: *mut c_void, attributes: u64);
+        fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void;
+        fn XMemFreeDefault(address: *mut c_void, attributes: u64);
+        fn XMemIsToolsMemAvailable() -> BOOL;
+        fn XMemAllocatePhysicalPages(flags: u64, count: *mut usize, pages: *mut usize,) -> BOOL;
+        fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL;
+        fn XMemMapPhysicalPages(address: *mut c_void, n: usize, pages: *const usize,) -> *mut c_void;
+        fn XMemMapPhysicalPagesScatter(addresses: *const *mut c_void, n: usize, pages: *const usize,) -> BOOL;
+        fn XMemVirtualAlloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect: u32,) -> *mut c_void;
+        fn XMemVirtualQuery(process: HANDLE, address: *const c_void, out: *mut BasicInformation,) -> BOOL;
+        fn XMemGetWorkingSetStatistics(_which: u32, out: *mut WorkingSet) -> BOOL;
+        fn XMemTransferMemory(kind: u32, size: usize) -> BOOL;
     }
 }

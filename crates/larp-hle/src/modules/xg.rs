@@ -17,7 +17,7 @@ use larp_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureD
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
@@ -602,8 +602,20 @@ pub(crate) fn module() -> HleModule {
         name: "xg",
         dlls: &["xg_xs.dll"],
         exports: vec![
-            hle_export!(XGCreateTextureComputer),
-            hle_export!(XGSuggestSwizzleMode),
+            hle_export_win64!(XGCreateTextureComputer),
+            hle_export_win64!(XGSuggestSwizzleMode),
         ],
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn XGCreateTextureComputer(desc: *const ResourceDesc, out: *mut This,) -> HRESULT;
+        fn XGSuggestSwizzleMode(desc: *const ResourceDesc, _flags: u32, out: *mut u32,) -> HRESULT;
     }
 }

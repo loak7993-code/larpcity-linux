@@ -141,7 +141,7 @@ mod device_type {
     use larp_gpu::console::{self, Console};
 
     use crate::modules::files::host;
-    use crate::{HleModule, hle_export};
+    use crate::{HleModule, hle_export_win64};
 
     type Key = *mut c_void;
     const LOCAL_MACHINE: Key = 0xffff_ffff_8000_0002_u64 as Key;
@@ -271,13 +271,39 @@ mod device_type {
             name: "device type",
             dlls: &["advapi32.dll", "api-ms-win-core-registry-*"],
             exports: vec![
-                hle_export!(RegOpenKeyW),
-                hle_export!(RegOpenKeyExW),
-                hle_export!(RegQueryValueExW),
-                hle_export!(RegCloseKey),
+                hle_export_win64!(RegOpenKeyW),
+                hle_export_win64!(RegOpenKeyExW),
+                hle_export_win64!(RegQueryValueExW),
+                hle_export_win64!(RegCloseKey),
             ],
         }
     }
 
+    /// Win64 entry points for the exports above (title code calls with the
+    /// Windows x64 ABI; see `crate::win64`).
+    #[cfg(all(not(windows), target_arch = "x86_64"))]
+    mod win64 {
+        use super::*;
+
+        crate::hle_win64! {
+            fn RegOpenKeyW(root: Key, sub: *const u16, out: *mut Key) -> u32;
+            fn RegOpenKeyExW(
+                root: Key,
+                sub: *const u16,
+                options: u32,
+                access: u32,
+                out: *mut Key,
+            ) -> u32;
+            fn RegQueryValueExW(
+                key: Key,
+                name: *const u16,
+                reserved: *mut u32,
+                kind: *mut u32,
+                data: *mut u8,
+                size: *mut u32,
+            ) -> u32;
+            fn RegCloseKey(key: Key) -> u32;
+        }
+    }
 }
 pub(crate) use device_type::module;

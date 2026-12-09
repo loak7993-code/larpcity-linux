@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::files;
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
@@ -467,7 +467,7 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "media",
         dlls: &["mfplat.dll"],
-        exports: vec![hle_export!(MFCreateSourceResolver)],
+        exports: vec![hle_export_win64!(MFCreateSourceResolver)],
     }
 }
 
@@ -532,5 +532,16 @@ mod tests {
                 "expected UNC file: URL to be rejected: {url}"
             );
         }
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn MFCreateSourceResolver(out: *mut *mut Resolver) -> HRESULT;
     }
 }

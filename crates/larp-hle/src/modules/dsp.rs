@@ -27,7 +27,7 @@ use convolution::ConvolutionState;
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -291,11 +291,11 @@ pub(crate) fn module() -> HleModule {
         name: "dsp",
         dlls: &["chad.dll"],
         exports: vec![
-            hle_export!(XDspConnectWithMaximumStreamLimit),
-            hle_export!(XDspDisconnect),
-            hle_export!(XDspActivate),
-            hle_export!(XDspDeactivate),
-            hle_export!(XDspSubmitCommand),
+            hle_export_win64!(XDspConnectWithMaximumStreamLimit),
+            hle_export_win64!(XDspDisconnect),
+            hle_export_win64!(XDspActivate),
+            hle_export_win64!(XDspDeactivate),
+            hle_export_win64!(XDspSubmitCommand),
         ],
     }
 }
@@ -483,5 +483,20 @@ mod abi {
             output: 16,
             reserved: 24,
         });
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn XDspConnectWithMaximumStreamLimit(base: *mut c_void, base_length: u32, ir_seconds: u32, max_streams: u32, max_channels: u32, out: *mut *mut Dsp,) -> HRESULT;
+        fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT;
+        fn XDspActivate(dsp: *mut Dsp, desc: *const StreamDesc, status: *mut *const Status, stream: *mut *mut Stream,) -> HRESULT;
+        fn XDspDeactivate(stream: *mut Stream) -> HRESULT;
+        fn XDspSubmitCommand(stream: *mut Stream, command: *const Command, ticket: *mut u32,) -> HRESULT;
     }
 }

@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -761,11 +761,11 @@ pub(crate) fn module() -> HleModule {
         name: "apu",
         dlls: &["xapu.dll"],
         exports: vec![
-            hle_export!(XApuConnect),
-            hle_export!(XApuDisconnect),
-            hle_export!(XApuEnqueueCommand),
-            hle_export!(XApuDequeueResult),
-            hle_export!(XApuGetResultCount),
+            hle_export_win64!(XApuConnect),
+            hle_export_win64!(XApuDisconnect),
+            hle_export_win64!(XApuEnqueueCommand),
+            hle_export_win64!(XApuDequeueResult),
+            hle_export_win64!(XApuGetResultCount),
         ],
     }
 }
@@ -1344,5 +1344,20 @@ mod abi {
             id: 0, state: 24, state_data: 28, usec: 36, error: 44, frames: 48, output_length: 52,
             output: 56, pitch: 64, input_length: 68, input: 72,
         });
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn XApuConnect(input: *const ConnectInput, output: *mut ConnectOutput, handle: *mut *mut Connection,) -> HRESULT;
+        fn XApuDisconnect(handle: *mut Connection) -> HRESULT;
+        fn XApuEnqueueCommand(handle: *mut Connection, command: *const CommandId, total: *mut u32,) -> HRESULT;
+        fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT;
+        fn XApuGetResultCount(handle: *mut Connection, total: *mut u32) -> u32;
     }
 }

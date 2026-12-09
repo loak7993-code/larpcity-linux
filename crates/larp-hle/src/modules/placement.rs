@@ -61,7 +61,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -542,7 +542,7 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![hle_export_win64!(SetThreadGroupAffinity), hle_export_win64!(SetThreadAffinityMask), hle_export_win64!(CreateThread)],
     }
 }
 
@@ -646,5 +646,18 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity,) -> i32;
+        fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize;
+        fn CreateThread(attributes: *const c_void, stack: usize, start: *const c_void, parameter: *mut c_void, flags: u32, id: *mut u32,) -> *mut c_void;
     }
 }

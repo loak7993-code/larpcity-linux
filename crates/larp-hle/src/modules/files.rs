@@ -21,7 +21,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
-use crate::{HleExport, HleModule, hle_export};
+use crate::{HleExport, HleModule, hle_export_win64};
 
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
@@ -808,37 +808,37 @@ pub(crate) fn module() -> HleModule {
             "msvcp140.dll",
         ],
         exports: vec![
-            hle_export!(ReadFile),
-            hle_export!(fread),
-            hle_export!(CreateFileW),
-            hle_export!(CreateFileA),
-            hle_export!(CreateFile2),
-            hle_export!(DeleteFileA),
-            hle_export!(DeleteFileW),
-            hle_export!(RemoveDirectoryW),
-            hle_export!(SetFileAttributesW),
-            hle_export!(GetFileAttributesA),
-            hle_export!(CreateDirectoryW),
-            hle_export!(GetFileAttributesW),
-            hle_export!(GetFileAttributesExW),
-            hle_export!(GetDiskFreeSpaceExW),
-            hle_export!(GetDiskFreeSpaceW),
-            hle_export!(FindFirstFileW),
-            hle_export!(FindFirstFileExW),
-            hle_export!(MoveFileExW),
-            hle_export!(SetCurrentDirectoryA),
-            hle_export!(_wfopen),
-            hle_export!(_wfopen_s),
-            hle_export!(_wfsopen),
-            hle_export!(fopen),
-            hle_export!(fopen_s),
-            hle_export!(_open),
-            hle_export!(_wopen),
-            hle_export!(_wstat64),
-            hle_export!(_stat64i32),
-            hle_export!(remove),
-            hle_export!(_wchmod),
-            hle_export!(_wutime64),
+            hle_export_win64!(ReadFile),
+            hle_export_win64!(fread),
+            hle_export_win64!(CreateFileW),
+            hle_export_win64!(CreateFileA),
+            hle_export_win64!(CreateFile2),
+            hle_export_win64!(DeleteFileA),
+            hle_export_win64!(DeleteFileW),
+            hle_export_win64!(RemoveDirectoryW),
+            hle_export_win64!(SetFileAttributesW),
+            hle_export_win64!(GetFileAttributesA),
+            hle_export_win64!(CreateDirectoryW),
+            hle_export_win64!(GetFileAttributesW),
+            hle_export_win64!(GetFileAttributesExW),
+            hle_export_win64!(GetDiskFreeSpaceExW),
+            hle_export_win64!(GetDiskFreeSpaceW),
+            hle_export_win64!(FindFirstFileW),
+            hle_export_win64!(FindFirstFileExW),
+            hle_export_win64!(MoveFileExW),
+            hle_export_win64!(SetCurrentDirectoryA),
+            hle_export_win64!(_wfopen),
+            hle_export_win64!(_wfopen_s),
+            hle_export_win64!(_wfsopen),
+            hle_export_win64!(fopen),
+            hle_export_win64!(fopen_s),
+            hle_export_win64!(_open),
+            hle_export_win64!(_wopen),
+            hle_export_win64!(_wstat64),
+            hle_export_win64!(_stat64i32),
+            hle_export_win64!(remove),
+            hle_export_win64!(_wchmod),
+            hle_export_win64!(_wutime64),
             HleExport {
                 name: FIOPEN,
                 address: fiopen as *const () as usize,
@@ -1058,5 +1058,46 @@ mod tests {
             new_unmounted_a.as_secs_f64() * 1e3,
             old_unmounted_a.as_secs_f64() / new_unmounted_a.as_secs_f64(),
         );
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn ReadFile(file: *mut c_void, buffer: *mut u8, len: u32, read: *mut u32, overlapped: *mut c_void,) -> i32;
+        fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize;
+        fn CreateFileW(path: *const u16, access: u32, share: u32, security: *const c_void, disposition: u32, flags: u32, template: Handle,) -> Handle;
+        fn CreateFileA(path: *const c_char, access: u32, share: u32, security: *const c_void, disposition: u32, flags: u32, template: Handle,) -> Handle;
+        fn CreateFile2(path: *const u16, access: u32, share: u32, disposition: u32, params: *const c_void,) -> Handle;
+        fn DeleteFileA(path: *const c_char) -> i32;
+        fn DeleteFileW(path: *const u16) -> i32;
+        fn RemoveDirectoryW(path: *const u16) -> i32;
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+        fn GetFileAttributesA(path: *const c_char) -> u32;
+        fn CreateDirectoryW(path: *const u16, security: *const c_void) -> i32;
+        fn GetFileAttributesW(path: *const u16) -> u32;
+        fn GetFileAttributesExW(path: *const u16, level: i32, info: *mut c_void,) -> i32;
+        fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64,) -> i32;
+        fn GetDiskFreeSpaceW(root: *const u16, sectors_per_cluster: *mut u32, bytes_per_sector: *mut u32, free_clusters: *mut u32, clusters: *mut u32,) -> i32;
+        fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle;
+        fn FindFirstFileExW(path: *const u16, level: i32, data: *mut c_void, search: i32, filter: *mut c_void, flags: u32,) -> Handle;
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        fn SetCurrentDirectoryA(path: *const c_char) -> i32;
+        fn _wfopen(path: *const u16, mode: *const u16) -> File;
+        fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32;
+        fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File;
+        fn fopen(path: *const c_char, mode: *const c_char) -> File;
+        fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32;
+        fn _open(path: *const c_char, flags: i32, mode: i32) -> i32;
+        fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32;
+        fn _wstat64(path: *const u16, stat: *mut c_void) -> i32;
+        fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32;
+        fn remove(path: *const c_char) -> i32;
+        fn _wchmod(path: *const u16, mode: i32) -> i32;
+        fn _wutime64(path: *const u16, times: *mut c_void) -> i32;
     }
 }

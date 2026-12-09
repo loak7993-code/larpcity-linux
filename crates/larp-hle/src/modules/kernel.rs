@@ -10,7 +10,7 @@
 use std::ffi::{CStr, c_void};
 
 use crate::modules::files::host;
-use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
+use crate::{HleModule, HostPolicy, hle_export_win64, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
 /// title images and our console modules are found by name.
@@ -468,28 +468,28 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-crt-runtime-*",
         ],
         exports: vec![
-            hle_export!(GetModuleHandleW),
-            hle_export!(GetModuleHandleA),
-            hle_export!(GetModuleFileNameW),
-            hle_export!(GetModuleFileNameA),
-            hle_export!(LoadLibraryExA),
-            hle_export!(LoadLibraryExW),
-            hle_export!(LoadLibraryA),
-            hle_export!(LoadLibraryW),
-            hle_export!(GetProcAddress),
-            hle_export!(FreeLibrary),
-            hle_export!(DisableThreadLibraryCalls),
-            hle_export!(OutputDebugStringA),
-            hle_export!(OutputDebugStringW),
-            hle_export!(exit),
-            hle_export!(abort),
-            hle_export!(terminate),
-            hle_export!(_invalid_parameter_noinfo_noreturn),
-            hle_export!(TerminateProcess),
-            hle_export!(SetUnhandledExceptionFilter),
-            hle_export!(__p___argc),
-            hle_export!(__p___argv),
-            hle_export!(_register_thread_local_exe_atexit_callback),
+            hle_export_win64!(GetModuleHandleW),
+            hle_export_win64!(GetModuleHandleA),
+            hle_export_win64!(GetModuleFileNameW),
+            hle_export_win64!(GetModuleFileNameA),
+            hle_export_win64!(LoadLibraryExA),
+            hle_export_win64!(LoadLibraryExW),
+            hle_export_win64!(LoadLibraryA),
+            hle_export_win64!(LoadLibraryW),
+            hle_export_win64!(GetProcAddress),
+            hle_export_win64!(FreeLibrary),
+            hle_export_win64!(DisableThreadLibraryCalls),
+            hle_export_win64!(OutputDebugStringA),
+            hle_export_win64!(OutputDebugStringW),
+            hle_export_win64!(exit),
+            hle_export_win64!(abort),
+            hle_export_win64!(terminate),
+            hle_export_win64!(_invalid_parameter_noinfo_noreturn),
+            hle_export_win64!(TerminateProcess),
+            hle_export_win64!(SetUnhandledExceptionFilter),
+            hle_export_win64!(__p___argc),
+            hle_export_win64!(__p___argv),
+            hle_export_win64!(_register_thread_local_exe_atexit_callback),
         ],
     }
 }
@@ -631,5 +631,37 @@ mod host {
             .map(|&f| larp_loader::locate(f as usize))
             .collect();
         names.join(" < ")
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetModuleHandleA(name: *const u8) -> *mut c_void;
+        fn GetModuleFileNameW(module: *mut c_void, out: *mut u16, size: u32) -> u32;
+        fn GetModuleFileNameA(module: *mut c_void, out: *mut u8, size: u32) -> u32;
+        fn LoadLibraryExA(name: *const u8, file: *mut c_void, flags: u32,) -> *mut c_void;
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32,) -> *mut c_void;
+        fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+        fn DisableThreadLibraryCalls(module: *mut c_void) -> i32;
+        fn OutputDebugStringA(text: *const u8);
+        fn OutputDebugStringW(text: *const u16);
+        fn exit(code: i32) -> !;
+        fn abort() -> !;
+        fn terminate() -> !;
+        fn _invalid_parameter_noinfo_noreturn() -> !;
+        fn TerminateProcess(process: *mut c_void, code: u32) -> i32;
+        fn SetUnhandledExceptionFilter(filter: usize) -> usize;
+        fn __p___argc() -> *mut i32;
+        fn __p___argv() -> *mut *mut *mut std::ffi::c_char;
+        fn _register_thread_local_exe_atexit_callback(_callback: usize);
     }
 }

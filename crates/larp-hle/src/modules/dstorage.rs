@@ -42,7 +42,7 @@ use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -1421,7 +1421,7 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
-        exports: vec![hle_export!(DStorageGetFactory)],
+        exports: vec![hle_export_win64!(DStorageGetFactory)],
     }
 }
 
@@ -1966,5 +1966,16 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn DStorageGetFactory(iid: *const Guid, out: Out) -> HRESULT;
     }
 }

@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use windows_sys::Win32::Foundation::SetLastError;
 
 use crate::modules::files::host;
-use crate::{HleExport, HleModule, hle_export};
+use crate::{HleExport, HleModule, hle_export_win64};
 
 const SOCKET_ERROR: i32 = -1;
 const INVALID_SOCKET: Socket = !0;
@@ -836,37 +836,37 @@ pub(crate) fn module() -> HleModule {
         name: "net",
         dlls: &["ws2_32.dll", "winhttp.dll"],
         exports: vec![
-            hle_export!(connect),
-            hle_export!(WSAConnect),
-            hle_export!(WSAConnectByNameA),
-            hle_export!(WSAConnectByNameW),
-            hle_export!(WSAConnectByList),
-            hle_export!(WSAJoinLeaf),
-            hle_export!(WSAIoctl),
-            hle_export!(sendto),
-            hle_export!(WSASendTo),
-            hle_export!(WSASendMsg),
-            hle_export!(bind),
-            hle_export!(getaddrinfo),
-            hle_export!(GetAddrInfoW),
-            hle_export!(GetAddrInfoExA),
-            hle_export!(GetAddrInfoExW),
-            hle_export!(gethostbyname),
-            hle_export!(WSAAsyncGetHostByName),
-            hle_export!(WSALookupServiceBeginA),
-            hle_export!(WSALookupServiceBeginW),
-            hle_export!(gethostbyaddr),
-            hle_export!(WSAAsyncGetHostByAddr),
-            hle_export!(getnameinfo),
-            hle_export!(GetNameInfoW),
-            hle_export!(WinHttpConnect),
-            hle_export!(WinHttpOpen),
-            hle_export!(WinHttpSetOption),
-            hle_export!(WinHttpDetectAutoProxyConfigUrl),
-            hle_export!(WinHttpGetProxyForUrl),
-            hle_export!(WinHttpGetProxyForUrlEx),
-            hle_export!(WinHttpGetProxyForUrlEx2),
-            hle_export!(WinHttpGetProxySettingsEx),
+            hle_export_win64!(connect),
+            hle_export_win64!(WSAConnect),
+            hle_export_win64!(WSAConnectByNameA),
+            hle_export_win64!(WSAConnectByNameW),
+            hle_export_win64!(WSAConnectByList),
+            hle_export_win64!(WSAJoinLeaf),
+            hle_export_win64!(WSAIoctl),
+            hle_export_win64!(sendto),
+            hle_export_win64!(WSASendTo),
+            hle_export_win64!(WSASendMsg),
+            hle_export_win64!(bind),
+            hle_export_win64!(getaddrinfo),
+            hle_export_win64!(GetAddrInfoW),
+            hle_export_win64!(GetAddrInfoExA),
+            hle_export_win64!(GetAddrInfoExW),
+            hle_export_win64!(gethostbyname),
+            hle_export_win64!(WSAAsyncGetHostByName),
+            hle_export_win64!(WSALookupServiceBeginA),
+            hle_export_win64!(WSALookupServiceBeginW),
+            hle_export_win64!(gethostbyaddr),
+            hle_export_win64!(WSAAsyncGetHostByAddr),
+            hle_export_win64!(getnameinfo),
+            hle_export_win64!(GetNameInfoW),
+            hle_export_win64!(WinHttpConnect),
+            hle_export_win64!(WinHttpOpen),
+            hle_export_win64!(WinHttpSetOption),
+            hle_export_win64!(WinHttpDetectAutoProxyConfigUrl),
+            hle_export_win64!(WinHttpGetProxyForUrl),
+            hle_export_win64!(WinHttpGetProxyForUrlEx),
+            hle_export_win64!(WinHttpGetProxyForUrlEx2),
+            hle_export_win64!(WinHttpGetProxySettingsEx),
             ordinal("#2", bind as *const () as usize),
             ordinal("#4", connect as *const () as usize),
             ordinal("#20", sendto as *const () as usize),
@@ -875,5 +875,46 @@ pub(crate) fn module() -> HleModule {
             ordinal("#102", WSAAsyncGetHostByAddr as *const () as usize),
             ordinal("#103", WSAAsyncGetHostByName as *const () as usize),
         ],
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn connect(s: Socket, name: *const u8, len: i32) -> i32;
+        fn WSAConnect(s: Socket, name: *const u8, len: i32, caller_data: *const c_void, callee_data: *mut c_void, sqos: *const c_void, gqos: *const c_void,) -> i32;
+        fn WSAConnectByNameA(s: Socket, node: *const c_char, service: *const c_char, local_len: *mut u32, local: *mut c_void, remote_len: *mut u32, remote: *mut c_void, timeout: *const c_void, reserved: *mut c_void,) -> i32;
+        fn WSAConnectByNameW(s: Socket, node: *const u16, service: *const u16, local_len: *mut u32, local: *mut c_void, remote_len: *mut u32, remote: *mut c_void, timeout: *const c_void, reserved: *mut c_void,) -> i32;
+        fn WSAConnectByList(s: Socket, list: *const u8, local_len: *mut u32, local: *mut c_void, remote_len: *mut u32, remote: *mut c_void, timeout: *const c_void, reserved: *mut c_void,) -> i32;
+        fn WSAJoinLeaf(s: Socket, name: *const u8, len: i32, caller_data: *const c_void, callee_data: *mut c_void, sqos: *const c_void, gqos: *const c_void, flags: u32,) -> Socket;
+        fn WSAIoctl(s: Socket, code: u32, input: *const c_void, input_len: u32, output: *mut c_void, output_len: u32, returned: *mut u32, overlapped: *mut c_void, completion: *const c_void,) -> i32;
+        fn sendto(s: Socket, buf: *const u8, len: i32, flags: i32, to: *const u8, to_len: i32,) -> i32;
+        fn WSASendTo(s: Socket, buffers: *const c_void, count: u32, sent: *mut u32, flags: u32, to: *const u8, to_len: i32, overlapped: *mut c_void, completion: *const c_void,) -> i32;
+        fn WSASendMsg(s: Socket, message: *const c_void, flags: u32, sent: *mut u32, overlapped: *mut c_void, completion: *const c_void,) -> i32;
+        fn bind(s: Socket, name: *const u8, len: i32) -> i32;
+        fn getaddrinfo(node: *const c_char, service: *const c_char, hints: *const c_void, result: *mut *mut c_void,) -> i32;
+        fn GetAddrInfoW(node: *const u16, service: *const u16, hints: *const c_void, result: *mut *mut c_void,) -> i32;
+        fn GetAddrInfoExA(name: *const c_char, service: *const c_char, namespace: u32, provider: *const c_void, hints: *const c_void, result: *mut *mut c_void, timeout: *const c_void, overlapped: *mut c_void, completion: *const c_void, handle: *mut Handle,) -> i32;
+        fn GetAddrInfoExW(name: *const u16, service: *const u16, namespace: u32, provider: *const c_void, hints: *const c_void, result: *mut *mut c_void, timeout: *const c_void, overlapped: *mut c_void, completion: *const c_void, handle: *mut Handle,) -> i32;
+        fn gethostbyname(name: *const c_char) -> *mut c_void;
+        fn WSAAsyncGetHostByName(window: Handle, message: u32, name: *const c_char, buf: *mut c_char, buf_len: i32,) -> Handle;
+        fn WSALookupServiceBeginA(_restrictions: *const c_void, _flags: u32, _lookup: *mut Handle,) -> i32;
+        fn WSALookupServiceBeginW(restrictions: *const c_void, flags: u32, lookup: *mut Handle,) -> i32;
+        fn gethostbyaddr(addr: *const c_char, len: i32, kind: i32) -> *mut c_void;
+        fn WSAAsyncGetHostByAddr(window: Handle, message: u32, addr: *const c_char, len: i32, kind: i32, buf: *mut c_char, buf_len: i32,) -> Handle;
+        fn getnameinfo(sa: *const u8, sa_len: i32, host: *mut c_char, host_len: u32, serv: *mut c_char, serv_len: u32, flags: i32,) -> i32;
+        fn GetNameInfoW(sa: *const u8, sa_len: i32, host: *mut u16, host_len: u32, serv: *mut u16, serv_len: u32, flags: i32,) -> i32;
+        fn WinHttpConnect(session: Handle, server: *const u16, port: u16, reserved: u32,) -> Handle;
+        fn WinHttpOpen(agent: *const u16, access: u32, _proxy: *const u16, _bypass: *const u16, flags: u32,) -> Handle;
+        fn WinHttpSetOption(handle: Handle, option: u32, buffer: *const c_void, len: u32,) -> i32;
+        fn WinHttpDetectAutoProxyConfigUrl(_flags: u32, _url: *mut *mut u16) -> i32;
+        fn WinHttpGetProxyForUrl(_session: Handle, _url: *const u16, _options: *const c_void, _info: *mut c_void,) -> i32;
+        fn WinHttpGetProxyForUrlEx(_resolver: Handle, _url: *const u16, _options: *const c_void, _context: usize,) -> u32;
+        fn WinHttpGetProxyForUrlEx2(_resolver: Handle, _url: *const u16, _options: *const c_void, _selection_len: u32, _selection: *const u8, _context: usize,) -> u32;
+        fn WinHttpGetProxySettingsEx(_resolver: Handle, _kind: i32, _params: *const c_void, _context: usize,) -> u32;
     }
 }

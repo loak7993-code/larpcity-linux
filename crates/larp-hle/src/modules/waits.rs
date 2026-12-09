@@ -17,17 +17,22 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
-use crate::{HleModule, hle_export, runtime};
+use crate::{HleModule, hle_export, hle_export_win64, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
 /// only here, before any frame of ours.
+///
+/// Declared with the title's own ABI rather than behind a forwarding
+/// wrapper (`crate::win64`): a wrapper's frame would hide the title's
+/// return address from the assembly below. `extern "win64"` is
+/// `extern "system"` on Windows, so its behaviour there is unchanged.
 #[unsafe(naked)]
-extern "system" fn Sleep(_ms: u32) {
+extern "win64" fn Sleep(_ms: u32) {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {from}", from = sym sleep_from)
 }
 
 /// `Sleep(ms)` called from `caller`.
-extern "system" fn sleep_from(ms: u32, caller: usize) {
+extern "win64" fn sleep_from(ms: u32, caller: usize) {
     // An offset past the image's end is a caller above the title, and
     // reads as one.
     let place = runtime::main_image()
@@ -164,12 +169,14 @@ extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alerta
 }
 
 pub(crate) fn module() -> HleModule {
+    // `Sleep` is itself a Win64 entry point (see its declaration); the waits
+    // below go through their wrappers.
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
     if wait_spin_us() != 0 {
-        exports.push(hle_export!(WaitForSingleObject));
-        exports.push(hle_export!(WaitForSingleObjectEx));
+        exports.push(hle_export_win64!(WaitForSingleObject));
+        exports.push(hle_export_win64!(WaitForSingleObjectEx));
     }
 
     HleModule {
@@ -355,5 +362,16 @@ mod tests {
 
         // SAFETY: close the handle created above after the signaler has joined.
         assert_ne!(unsafe { CloseHandle(event) }, 0);
+    }
+}
+
+/// Win64 entry points for the waits the title imports (see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32;
+        fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32;
     }
 }

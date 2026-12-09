@@ -28,7 +28,7 @@ use super::{
     display, speech, storage, xasync, xgame, xgamesave, xgameui, xnetworking, xpackage, xstore,
     xsystem, xuser,
 };
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 pub type HRESULT = i32;
 pub const S_OK: HRESULT = 0;
@@ -267,14 +267,32 @@ pub(crate) fn module() -> HleModule {
         name: "xgameruntime",
         dlls: &["xgameruntime.dll"],
         exports: vec![
-            hle_export!(XGameRuntimeInitialize),
-            hle_export!(XGameRuntimeUninitialize),
-            hle_export!(InitializeApiImpl),
-            hle_export!(InitializeApiImplEx),
-            hle_export!(InitializeApiImplEx2),
-            hle_export!(UninitializeApiImpl),
-            hle_export!(QueryApiImpl),
-            hle_export!(XErrorReport),
+            hle_export_win64!(XGameRuntimeInitialize),
+            hle_export_win64!(XGameRuntimeUninitialize),
+            hle_export_win64!(InitializeApiImpl),
+            hle_export_win64!(InitializeApiImplEx),
+            hle_export_win64!(InitializeApiImplEx2),
+            hle_export_win64!(UninitializeApiImpl),
+            hle_export_win64!(QueryApiImpl),
+            hle_export_win64!(XErrorReport),
         ],
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn XGameRuntimeInitialize() -> HRESULT;
+        fn XGameRuntimeUninitialize();
+        fn InitializeApiImpl(version: u64, build: u64) -> HRESULT;
+        fn InitializeApiImplEx(version: u64, build: u64, flags: u64) -> HRESULT;
+        fn InitializeApiImplEx2(version: u64, build: u64, flags: u64, options: *const c_void,) -> HRESULT;
+        fn UninitializeApiImpl();
+        fn QueryApiImpl(provider: *const Guid, iid: *const Guid, out: *mut *mut c_void,) -> HRESULT;
+        fn XErrorReport(hr: HRESULT, message: *const c_char);
     }
 }

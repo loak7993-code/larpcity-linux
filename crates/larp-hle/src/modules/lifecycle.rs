@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR};
 
-use crate::{HleModule, hle_export};
+use crate::{HleModule, hle_export_win64};
 
 type Routine = extern "system" fn(quiesced: u8, context: *mut c_void);
 
@@ -480,12 +480,12 @@ pub(crate) fn module() -> HleModule {
             "ext-ms-win-rtcore-ntuser-window-*",
         ],
         exports: vec![
-            hle_export!(RegisterAppStateChangeNotification),
-            hle_export!(UnregisterAppStateChangeNotification),
-            hle_export!(RegisterAppConstrainedChangeNotification),
-            hle_export!(UnregisterAppConstrainedChangeNotification),
-            hle_export!(CreateWindowExW),
-            hle_export!(CreateWindowExA),
+            hle_export_win64!(RegisterAppStateChangeNotification),
+            hle_export_win64!(UnregisterAppStateChangeNotification),
+            hle_export_win64!(RegisterAppConstrainedChangeNotification),
+            hle_export_win64!(UnregisterAppConstrainedChangeNotification),
+            hle_export_win64!(CreateWindowExW),
+            hle_export_win64!(CreateWindowExA),
         ],
     }
 }
@@ -600,5 +600,21 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+/// Win64 entry points for the exports above (title code calls with the
+/// Windows x64 ABI; see `crate::win64`).
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+mod win64 {
+    use super::*;
+
+    crate::hle_win64! {
+        fn RegisterAppStateChangeNotification(routine: Option<Routine>, context: *mut c_void, registration: *mut usize,) -> u32;
+        fn UnregisterAppStateChangeNotification(registration: usize);
+        fn RegisterAppConstrainedChangeNotification(routine: Option<Routine>, context: *mut c_void, registration: *mut usize,) -> u32;
+        fn UnregisterAppConstrainedChangeNotification(registration: usize);
+        fn CreateWindowExW(ex_style: u32, class: PCWSTR, name: PCWSTR, style: u32, x: i32, y: i32, width: i32, height: i32, parent: HWND, menu: HMENU, instance: HINSTANCE, param: *const c_void,) -> HWND;
+        fn CreateWindowExA(ex_style: u32, class: PCSTR, name: PCSTR, style: u32, x: i32, y: i32, width: i32, height: i32, parent: HWND, menu: HMENU, instance: HINSTANCE, param: *const c_void,) -> HWND;
     }
 }
