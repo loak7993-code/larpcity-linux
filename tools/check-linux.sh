@@ -16,6 +16,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode="${1:-check}"
 target=x86_64-unknown-linux-gnu
+case "$mode" in
+    check|test|all) ;;
+    *)
+        printf 'unknown mode: %s (use check, test or all)\n' "$mode" >&2
+        exit 2
+        ;;
+esac
 
 say() { printf '\n== %s\n' "$*"; }
 
@@ -33,6 +40,21 @@ if [ "$mode" = check ] || [ "$mode" = all ]; then
 fi
 
 if [ "$mode" = test ] || [ "$mode" = all ]; then
+    # The tests need a real GPU and an X display; say so instead of letting
+    # every suite skip and still reporting success.
+    command -v vulkaninfo >/dev/null 2>&1 || {
+        printf 'vulkaninfo is missing: install vulkan-tools\n' >&2
+        exit 1
+    }
+    vulkaninfo --summary 2>/dev/null | grep -q "deviceName" || {
+        printf 'no Vulkan device is visible: the GPU tests would all skip\n' >&2
+        exit 1
+    }
+    if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        printf 'no display: the window and present tests would all skip\n' >&2
+        exit 1
+    fi
+
     say "Vulkan host layer"
     cargo test -p larp-vk
 
@@ -48,6 +70,10 @@ if [ "$mode" = test ] || [ "$mode" = all ]; then
 
     say "PE mapping and the Win64 ABI"
     cargo test -p larp-win64
+
+    say "title runtime (hle, loader, win64, input, audio)"
+    cargo test -p larp-hle
+    cargo test -p larp-loader
 fi
 
 say "done"
