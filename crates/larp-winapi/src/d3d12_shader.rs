@@ -433,7 +433,8 @@ mod tests {
     /// (a) A translation runs once; the same request, and one from a fresh
     /// memory cache (a restart), run none.
     #[test]
-    fn a_translation_is_made_once_then_served_from_disk() {        let dir = scratch("hit");
+    fn a_translation_is_made_once_then_served_from_disk() {
+        let dir = scratch("hit");
         let container = b"a container the counting translator knows";
         let calls = AtomicU64::new(0);
 
@@ -448,8 +449,10 @@ mod tests {
         assert_eq!(first.words, fake(41).words);
 
         // The same memory cache answers without the translator or the disk.
-        let again = cached_with(&memory, Some(&disk), container, |_| panic!("translated again"))
-            .expect("from memory");
+        let again = cached_with(&memory, Some(&disk), container, |_| {
+            panic!("translated again")
+        })
+        .expect("from memory");
         assert_eq!(again.words, first.words);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
@@ -473,7 +476,9 @@ mod tests {
         });
         assert!(failure.is_err());
         assert_eq!(
-            std::fs::read_dir(&dir).map(|entries| entries.count()).unwrap_or(0),
+            std::fs::read_dir(&dir)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
             0,
             "nothing written for a failure"
         );

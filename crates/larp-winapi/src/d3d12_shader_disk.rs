@@ -54,7 +54,10 @@ const STAGES: [HwStage; 8] = [
 ];
 
 fn stage_code(stage: HwStage) -> Option<u32> {
-    STAGES.iter().position(|&known| known == stage).map(|index| index as u32)
+    STAGES
+        .iter()
+        .position(|&known| known == stage)
+        .map(|index| index as u32)
 }
 
 fn stage_of(code: u32) -> Option<HwStage> {
@@ -357,9 +360,8 @@ mod tests {
             // Distinct modification times, oldest first.
             let path = cache.path(&key(n));
             if let Ok(file) = std::fs::File::options().write(true).open(&path) {
-                let _ = file.set_modified(
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(n * 10),
-                );
+                let _ = file
+                    .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(n * 10));
             }
         }
         let total: u64 = std::fs::read_dir(&dir)

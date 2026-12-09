@@ -33,9 +33,9 @@ use larp_vk::instance::Instance;
 /// keeps them: `set LARP_CACHE_DIR="D:\my cache"`), empty is unset.
 fn env_path(name: &str) -> Option<PathBuf> {
     let value = std::env::var_os(name)?;
-    let value = value
-        .to_str()
-        .map_or(value.as_os_str(), |text| OsStr::new(text.trim().trim_matches('"')));
+    let value = value.to_str().map_or(value.as_os_str(), |text| {
+        OsStr::new(text.trim().trim_matches('"'))
+    });
     (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
@@ -175,8 +175,11 @@ pub(crate) fn predicted_adapter(instance: &Instance) -> Option<AdapterIdentity> 
             continue;
         }
         // SAFETY: as above.
-        let families =
-            unsafe { instance.raw().get_physical_device_queue_family_properties(physical) };
+        let families = unsafe {
+            instance
+                .raw()
+                .get_physical_device_queue_family_properties(physical)
+        };
         if !families
             .iter()
             .any(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
@@ -203,8 +206,10 @@ impl PipelineCacheDisk {
     }
 
     fn path(&self, identity: &AdapterIdentity) -> PathBuf {
-        self.dir
-            .join(format!("vulkan-pipeline-cache-{:016x}.bin", identity.digest()))
+        self.dir.join(format!(
+            "vulkan-pipeline-cache-{:016x}.bin",
+            identity.digest()
+        ))
     }
 
     /// The cache data kept for `identity`, if a file exists and reads back.
@@ -333,7 +338,10 @@ mod tests {
     fn a_pipeline_cache_entry_round_trips() {
         let data = [0u8, 1, 2, 3, 0xff, 0xfe];
         let bytes = encode_pipeline_cache(&identity(), &data);
-        assert_eq!(decode_pipeline_cache(&identity(), &bytes), Some(data.to_vec()));
+        assert_eq!(
+            decode_pipeline_cache(&identity(), &bytes),
+            Some(data.to_vec())
+        );
     }
 
     #[test]
@@ -357,10 +365,7 @@ mod tests {
 
     #[test]
     fn the_adapter_identity_names_the_choice() {
-        assert_eq!(
-            identity().text(),
-            "Test Adapter|10de:2504|535000"
-        );
+        assert_eq!(identity().text(), "Test Adapter|10de:2504|535000");
         assert_ne!(identity().digest(), {
             let mut other = identity();
             other.name.push(' ');
@@ -382,7 +387,10 @@ mod tests {
         assert_eq!(disk.save(&identity(), &[]), None, "nothing to save");
         let data = [1u8, 2, 3, 4, 5, 6, 7];
         let path = disk.save(&identity(), &data).expect("saved");
-        assert_eq!(PipelineCacheDisk::open(dir.clone()).load(&identity()), Some(data.to_vec()));
+        assert_eq!(
+            PipelineCacheDisk::open(dir.clone()).load(&identity()),
+            Some(data.to_vec())
+        );
         let mut other = identity();
         other.driver_version += 1;
         assert_eq!(disk.load(&other), None, "another driver's blob is not read");
