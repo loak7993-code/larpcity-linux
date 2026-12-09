@@ -52,6 +52,31 @@ mod mixed {
     pub use win64::blend as blend_win64;
 }
 
+/// A return value larger than 8 bytes: Win64 returns it through a hidden
+/// pointer in RCX (sret), SysV through RDI.
+mod aggregate {
+    #[repr(C)]
+    #[derive(Debug, PartialEq)]
+    pub struct Pair {
+        pub first: u64,
+        pub second: u64,
+    }
+
+    pub extern "system" fn make(first: u64, second: u64) -> Pair {
+        Pair { first, second }
+    }
+
+    mod win64 {
+        use super::*;
+
+        larp_hle::hle_win64! {
+            fn make(first: u64, second: u64) -> Pair;
+        }
+    }
+
+    pub use win64::make as make_win64;
+}
+
 /// An export as the title would reach it: looked up in the registry.
 fn export(dll: &str, name: &str) -> Option<usize> {
     larp_hle::registry()
@@ -76,6 +101,18 @@ fn mixed_float_and_integer_arguments_keep_their_values() {
     let expected = mixed::blend(3, 0.5, 7, 2.0, 4.0);
     assert_eq!(call(3, 0.5, 7, 2.0, 4.0), expected);
     assert_eq!(expected, 16.5);
+}
+
+#[test]
+fn a_large_return_goes_through_the_win64_sret_pointer() {
+    let call: extern "win64" fn(u64, u64) -> aggregate::Pair = aggregate::make_win64;
+    assert_eq!(
+        call(7, 9),
+        aggregate::Pair {
+            first: 7,
+            second: 9
+        }
+    );
 }
 
 #[test]
