@@ -21,6 +21,9 @@ use crate::Win32::Foundation::{
 use crate::core::{Error, GUID, Interface, Result};
 
 pub use crate::d3d12_types::*;
+// The D3D12 feature structs and constants the vendored type file does not
+// carry, and the answers to `CheckFeatureSupport`.
+pub use d3d12_caps::*;
 pub use d3d12_desc::ViewKind;
 pub use d3d12_pso::PipelineKind;
 // The root-signature and shader-model values live with the Direct3D types
@@ -620,6 +623,10 @@ impl crate::core::CanInto<crate::core::IUnknown> for ID3DBlob {}
 
 
 // The Vulkan-backed implementations, one module per D3D12 object family.
+#[path = "d3d12_barrier.rs"]
+pub(crate) mod d3d12_barrier;
+#[path = "d3d12_caps.rs"]
+pub(crate) mod d3d12_caps;
 #[path = "d3d12_format.rs"]
 pub(crate) mod d3d12_format;
 #[path = "d3d12_resource.rs"]

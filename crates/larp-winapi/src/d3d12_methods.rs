@@ -68,11 +68,20 @@ impl ID3D12Debug2 {
 
 impl ID3D12Device {
     pub unsafe fn CheckFeatureSupport(&self, feature: D3D12_FEATURE, pfeaturesupportdata: *mut core::ffi::c_void, featuresupportdatasize: u32) -> crate::core::Result<()> {
-        // The Vulkan device answers its own feature queries; D3D12 feature
-        // structs are filled with the closest values where they matter.
-        // TODO(port): fill each D3D12_FEATURE struct from the Vulkan limits.
-        let _ = (feature, pfeaturesupportdata, featuresupportdatasize);
-        Ok(())
+        // The host Vulkan device's features answer the D3D12 structs
+        // (`d3d12_caps`), with unknown features E_INVALIDARG as D3D12's are.
+        match &self.object.kind {
+            // SAFETY: the caller's buffer is the same one D3D12 writes.
+            super::Kind::Device(state) => unsafe {
+                super::d3d12_caps::check(
+                    &state.device,
+                    feature,
+                    pfeaturesupportdata,
+                    featuresupportdatasize,
+                )
+            },
+            _ => Err(crate::core::Error::from_hresult(E_FAIL)),
+        }
     }
     pub unsafe fn GetCopyableFootprints(&self, presourcedesc: *const D3D12_RESOURCE_DESC, firstsubresource: u32, numsubresources: u32, baseoffset: u64, playouts: Option<*mut D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, pnumrows: Option<*mut u32>, prowsizeinbytes: Option<*mut u64>, ptotalbytes: Option<*mut u64>) {
         // TODO(port): the D3D12 subresource footprint of a texture: row
@@ -160,9 +169,9 @@ impl ID3D12Device {
 
 impl ID3D12GraphicsCommandList {
     pub unsafe fn Barrier(&self, pbarriergroups: &[D3D12_BARRIER_GROUP]) {
-        // TODO(port): the enhanced barrier groups (buffer/texture/global)
-        // map onto the same Vulkan barriers as `ResourceBarrier`.
-        let _ = pbarriergroups;
+        // The enhanced barrier groups map onto Vulkan pipeline barriers
+        // (`d3d12_barrier`), updating the same tracking `ResourceBarrier`.
+        super::d3d12_barrier::barrier(self, pbarriergroups);
     }
     pub unsafe fn BeginEvent(&self, metadata: u32, pdata: Option<*const core::ffi::c_void>, size: u32) {
         let _ = (metadata, pdata, size);
@@ -280,7 +289,7 @@ impl ID3D12Resource {
 
 impl IDXGIAdapter {
     pub unsafe fn CheckInterfaceSupport(&self, interfacename: *const crate::core::GUID) -> crate::core::Result<i64> {
-        unimplemented!("IDXGIAdapter::CheckInterfaceSupport")
+        adapter_driver_version(self, interfacename)
     }
     pub unsafe fn GetDesc1(&self) -> crate::core::Result<DXGI_ADAPTER_DESC1> {
         crate::dxgi::adapter_desc1(self)
@@ -305,7 +314,7 @@ impl IDXGIAdapter1 {
 
 impl IDXGIAdapter3 {
     pub unsafe fn CheckInterfaceSupport(&self, interfacename: *const crate::core::GUID) -> crate::core::Result<i64> {
-        unimplemented!("IDXGIAdapter3::CheckInterfaceSupport")
+        adapter_driver_version(self, interfacename)
     }
     pub unsafe fn GetDesc1(&self) -> crate::core::Result<DXGI_ADAPTER_DESC1> {
         crate::dxgi::adapter_desc1(self)
@@ -444,4 +453,36 @@ impl ID3D12DeviceRemovedExtendedData1 {
     pub unsafe fn GetPageFaultAllocationOutput1(&self) -> crate::core::Result<D3D12_DRED_PAGE_FAULT_OUTPUT1> {
         Ok(D3D12_DRED_PAGE_FAULT_OUTPUT1::default())
     }
+}
+
+/// `IDXGIAdapter(1|3)::CheckInterfaceSupport`: the adapter's driver
+/// package version.
+///
+/// On Windows DXGI reports the selected adapter's UMD version here (the
+/// pipeline blob identity uses it, and so do NVIDIA's driver-version
+/// workarounds). The port has no UMD: the version that corresponds is the
+/// Vulkan driver version of the physical device with the adapter's vendor
+/// and device IDs. There is no interface to refuse (every facade interface
+/// answers the same IID), so any non-null name is answered.
+fn adapter_driver_version(
+    adapter: &impl crate::d3d12::HasObject,
+    interfacename: *const crate::core::GUID,
+) -> CoreResult<i64> {
+    if interfacename.is_null() {
+        return Err(crate::core::Error::from_hresult(E_INVALIDARG));
+    }
+    let desc = crate::dxgi::adapter_desc1(adapter)?;
+    let instance = larp_vk::instance::Instance::new(&larp_vk::instance::InstanceOptions::from_env())
+        .map_err(|_| crate::core::Error::from_hresult(E_FAIL))?;
+    let devices = instance
+        .physical_devices()
+        .map_err(|_| crate::core::Error::from_hresult(E_FAIL))?;
+    for physical in devices {
+        // SAFETY: the instance and physical device are alive.
+        let properties = unsafe { instance.raw().get_physical_device_properties(physical) };
+        if properties.vendor_id == desc.VendorId && properties.device_id == desc.DeviceId {
+            return Ok(i64::from(properties.driver_version));
+        }
+    }
+    Err(crate::core::Error::from_hresult(E_FAIL))
 }
