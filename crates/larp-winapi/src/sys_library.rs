@@ -10,10 +10,11 @@
 //! handles (`sys`).
 //!
 //! A fixed set of Windows DLL names has no ELF counterpart but is answered
-//! natively: `kernel32.dll`, `kernelbase.dll`, `ucrtbase.dll`, `msvcp140.dll`
-//! and the API-set names larp-hle forwards to the host. They resolve to a
-//! pseudo module handle whose `GetProcAddress` reads the export table in
-//! [`crate::sys_kernel32`]; everything else stays on `dlopen`.
+//! natively: `kernel32.dll`, `kernelbase.dll`, `ucrtbase.dll`, `msvcp140.dll`,
+//! `xaudio2_9.dll` and the API-set names larp-hle forwards to the host. They
+//! resolve to a pseudo module handle whose `GetProcAddress` reads the export
+//! tables in [`crate::sys_kernel32`] and [`crate::sys_xaudio2`]; everything
+//! else stays on `dlopen`.
 
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 use crate::Win32::Foundation::{
@@ -43,10 +44,17 @@ fn builtin(name: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         base.as_str(),
-        "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcp140.dll" | "msvcp140_1.dll"
+        "kernel32.dll"
+            | "kernelbase.dll"
+            | "ucrtbase.dll"
+            | "msvcp140.dll"
+            | "msvcp140_1.dll"
+            | "xaudio2_9.dll"
     ) || [
         "api-ms-win-core-file-",
         "api-ms-win-core-processenvironment-",
+        "api-ms-win-core-xaudio2-",
+        "api-ms-win-xaudio2-",
         "api-ms-win-crt-stdio-",
         "api-ms-win-crt-filesystem-",
         "api-ms-win-crt-time-",
@@ -247,14 +255,28 @@ pub mod sys {
             return None;
         }
         // `MAKEINTRESOURCE(n)` passes the ordinal as the pointer: there is no
-        // string to read, and the native tables are by name only.
+        // string to read. The built-in tables are by name, except XAudio2's
+        // ordinal 1, which is `XAudio2Create` (as xaudio2_9.dll exports it).
         if (lpprocname as usize) < 0x10000 {
-            SetLastError(ERROR_PROC_NOT_FOUND);
-            return None;
+            let address = if hmodule as usize == BUILTIN_MODULE {
+                crate::sys_xaudio2::export_ordinal(lpprocname as usize)
+            } else {
+                None
+            };
+            if address.is_none() {
+                SetLastError(ERROR_PROC_NOT_FOUND);
+            }
+            return address.map(|address| {
+                // SAFETY: a function address from the export table.
+                unsafe {
+                    core::mem::transmute::<usize, unsafe extern "system" fn() -> isize>(address)
+                }
+            });
         }
         let name = narrow_to_string(lpprocname)?;
         if hmodule as usize == BUILTIN_MODULE {
-            let address = crate::sys_kernel32::export(&name);
+            let address = crate::sys_kernel32::export(&name)
+                .or_else(|| crate::sys_xaudio2::export(&name));
             if address.is_none() {
                 SetLastError(ERROR_PROC_NOT_FOUND);
             }

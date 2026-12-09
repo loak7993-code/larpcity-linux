@@ -90,6 +90,15 @@ pub mod Graphics {
     }
 }
 
+pub mod Media {
+    pub mod Audio {
+        /// XAudio2: the 2.9 COM interfaces over the native mixer.
+        pub mod XAudio2 {
+            pub use crate::sys_xaudio2::*;
+        }
+    }
+}
+
 pub mod Security {
     pub mod WinTrust {
         pub use crate::Win32::wintrust::*;
