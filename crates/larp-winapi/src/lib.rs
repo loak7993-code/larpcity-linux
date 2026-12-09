@@ -53,6 +53,10 @@ pub mod core;
 
 #[cfg(not(windows))]
 pub mod sys;
+#[cfg(not(windows))]
+mod sys_kernel32;
+#[cfg(not(windows))]
+mod sys_kernel32_path;
 
 /// Linux-only helpers: the objects behind the Win32 handles.
 #[cfg(not(windows))]

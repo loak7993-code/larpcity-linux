@@ -8,6 +8,12 @@
 //! Both faces live here because they disagree in shape: the `windows` crate
 //! returns `Result`s and takes `Option`s (`win`), `windows-sys` returns raw
 //! handles (`sys`).
+//!
+//! A fixed set of Windows DLL names has no ELF counterpart but is answered
+//! natively: `kernel32.dll`, `kernelbase.dll`, `ucrtbase.dll`, `msvcp140.dll`
+//! and the API-set names larp-hle forwards to the host. They resolve to a
+//! pseudo module handle whose `GetProcAddress` reads the export table in
+//! [`crate::sys_kernel32`]; everything else stays on `dlopen`.
 
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 use crate::Win32::Foundation::{
@@ -15,6 +21,51 @@ use crate::Win32::Foundation::{
 };
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+
+/// The pseudo module handle the built-in exports answer under: small and
+/// non-null, so it can never collide with a `dlopen` handle (a mapped
+/// address).
+const BUILTIN_MODULE: usize = 0x10;
+
+/// Whether `name` is answered by the native export table instead of
+/// `dlopen`: the Windows DLLs larp-hle forwards to the host, whose functions
+/// [`crate::sys_kernel32`] implements on Linux.
+///
+/// Path components are ignored (`C:\Windows\System32\kernel32.dll`), and the
+/// API-set names match by family prefix: on Windows they are forwarders to
+/// the same kernel32/ucrtbase functions.
+fn builtin(name: &str) -> bool {
+    let base = name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "kernel32.dll" | "kernelbase.dll" | "ucrtbase.dll" | "msvcp140.dll" | "msvcp140_1.dll"
+    ) || [
+        "api-ms-win-core-file-",
+        "api-ms-win-core-processenvironment-",
+        "api-ms-win-crt-stdio-",
+        "api-ms-win-crt-filesystem-",
+        "api-ms-win-crt-time-",
+    ]
+    .iter()
+    .any(|prefix| base.starts_with(prefix))
+}
+
+/// Loads by Windows name: the built-in table first, then `dlopen`.
+fn load(name: &str) -> HMODULE {
+    if builtin(name) {
+        return BUILTIN_MODULE as HMODULE;
+    }
+    let module = open(name, c::RTLD_NOW);
+    if module.is_null() {
+        SetLastError(ERROR_MOD_NOT_FOUND);
+    }
+    module
+}
 
 /// The C library's dynamic loader.
 mod c {
@@ -137,6 +188,15 @@ pub mod sys {
         unsafe { LoadLibraryExW(lplibfilename, core::ptr::null_mut(), 0) }
     }
 
+    /// Loads a library by narrow name.
+    ///
+    /// # Safety
+    /// `lplibfilename` must be a NUL-terminated string.
+    pub unsafe fn LoadLibraryA(lplibfilename: PCSTR) -> HMODULE {
+        // SAFETY: the caller passed a string.
+        unsafe { LoadLibraryExA(lplibfilename, core::ptr::null_mut(), 0) }
+    }
+
     /// Loads a library by name, with flags (the search flags have no Linux
     /// meaning and are ignored).
     ///
@@ -152,11 +212,24 @@ pub mod sys {
             SetLastError(ERROR_MOD_NOT_FOUND);
             return core::ptr::null_mut();
         };
-        let module = open(&name, c::RTLD_NOW);
-        if module.is_null() {
+        load(&name)
+    }
+
+    /// [`LoadLibraryExW`] with a narrow name.
+    ///
+    /// # Safety
+    /// `lplibfilename` must be a NUL-terminated string.
+    pub unsafe fn LoadLibraryExA(
+        lplibfilename: PCSTR,
+        hfile: impl Into<Option<HANDLE>>,
+        _dwflags: LOAD_LIBRARY_FLAGS,
+    ) -> HMODULE {
+        let _ = hfile.into();
+        let Some(name) = narrow_to_string(lplibfilename) else {
             SetLastError(ERROR_MOD_NOT_FOUND);
-        }
-        module
+            return core::ptr::null_mut();
+        };
+        load(&name)
     }
 
     /// Looks an export up in a loaded module.
@@ -168,6 +241,18 @@ pub mod sys {
             return None;
         }
         let name = narrow_to_string(lpprocname)?;
+        if hmodule as usize == BUILTIN_MODULE {
+            let address = crate::sys_kernel32::export(&name);
+            if address.is_none() {
+                SetLastError(ERROR_PROC_NOT_FOUND);
+            }
+            return address.map(|address| {
+                // SAFETY: a function address from the export table.
+                unsafe {
+                    core::mem::transmute::<usize, unsafe extern "system" fn() -> isize>(address)
+                }
+            });
+        }
         let Ok(c) = std::ffi::CString::new(name) else {
             return None;
         };
@@ -197,6 +282,9 @@ pub mod sys {
         let Some(name) = wide_to_string(lpmodulename) else {
             return core::ptr::null_mut();
         };
+        if builtin(&name) {
+            return BUILTIN_MODULE as HMODULE;
+        }
         open(&name, c::RTLD_NOW | c::RTLD_NOLOAD)
     }
 
@@ -207,7 +295,12 @@ pub mod sys {
     pub unsafe fn GetModuleHandleA(lpmodulename: PCSTR) -> HMODULE {
         match narrow_to_string(lpmodulename) {
             None => main_module(),
-            Some(name) => open(&name, c::RTLD_NOW | c::RTLD_NOLOAD),
+            Some(name) => {
+                if builtin(&name) {
+                    return BUILTIN_MODULE as HMODULE;
+                }
+                open(&name, c::RTLD_NOW | c::RTLD_NOLOAD)
+            }
         }
     }
 
@@ -280,6 +373,10 @@ pub mod sys {
     pub fn FreeLibrary(hlibmodule: HMODULE) -> BOOL {
         if hlibmodule.is_null() {
             return FALSE;
+        }
+        // The built-in table is not a dlopen handle: nothing to release.
+        if hlibmodule as usize == BUILTIN_MODULE {
+            return TRUE;
         }
         // SAFETY: a handle from LoadLibrary.
         if unsafe { c::dlclose(hlibmodule) } == 0 {
