@@ -1071,6 +1071,10 @@ mod tests {
         }
     }
 
+    // The benchmark opens its files with Windows share modes; on Linux
+    // `std::fs::OpenOptions` has no share mode (POSIX has none), so it runs
+    // where that exists.
+    #[cfg(windows)]
     #[test]
     #[ignore = "benchmark"]
     fn benchmark_read_and_write_throughput() {

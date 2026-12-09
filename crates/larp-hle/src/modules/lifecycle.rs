@@ -490,7 +490,9 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-#[cfg(test)]
+// The window subclassing tests drive real user32/GDI calls (paint
+// messages, GDI paints): Windows only, like the calls they test.
+#[cfg(all(test, windows))]
 mod wndproc_tests {
     use super::*;
     use std::ffi::CString;
