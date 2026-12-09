@@ -1,13 +1,31 @@
 //! The shader bridge of pipeline creation: DXIL (a DXBC container) to the
 //! SPIR-V a Vulkan pipeline consumes.
 //!
-//! The title's pipelines carry DXBC containers. [`translate`] runs them
-//! through `larp-shader`'s SPIR-V emitter and caches the result by container
-//! hash, so a pipeline rebuilt from the same shader translates once. The
-//! cache is also kept on disk ([`disk`]), so the next run starts with the
-//! translations of the last. A container the translator does not cover yet
-//! is remembered as its error too: it is logged once (with the unsupported
-//! operation's name), and the pipeline falls back to a stub.
+//! Two kinds of DXBC container reach pipeline creation, and they are not the
+//! same program ([`Program`]):
+//!
+//! * The **title's console container**: its `DXIL` part holds the console's
+//!   native GFX10 programs in an `XDAT` table. [`translate`] runs these
+//!   through `larp-shader`'s SPIR-V emitter (`emit::translate_spirv`) and
+//!   caches the result by container hash, so a pipeline rebuilt from the same
+//!   shader translates once.
+//! * A **host DXIL container**: what `larp-shader::emit` writes for the
+//!   renderer's host D3D12 path. Its `DXIL` part is a PC DXIL program header
+//!   around LLVM bitcode, with no console `XDAT`/`FSSM` program. This module
+//!   cannot turn it into SPIR-V: the Linux SPIR-V compiler, `dxc`, compiles
+//!   **HLSL only** — it parses a DXIL container as source text, its
+//!   `-recompile` mode recompiles the HLSL stored in a PDB and emits DXBC (not
+//!   SPIR-V), and `libdxcompiler.so` exports no DXIL-to-SPIR-V entry point
+//!   (measured; see [`translate_uncached`]). The pipeline stays a stub and one
+//!   clear warning names the missing codegen. This is the honest fallback the
+//!   port documents: the real fix is `larp-shader`'s in-tree emitter from the
+//!   console IR, not a host-DXIL translator.
+//!
+//! The cache is also kept on disk ([`disk`]), so the next run starts with the
+//! translations of the last, keyed by the container hash, the translator's
+//! version and the converter's identity ([`CONVERTER_IDENTITY`]). A container
+//! the translator does not cover is remembered as its error too: it is logged
+//! once, and the pipeline falls back to a stub.
 //!
 //! Only the vertex, pixel and compute stages are bridged; hull, domain,
 //! geometry, mesh and amplification shaders answer `E_NOTIMPL` from pipeline
@@ -51,6 +69,46 @@ pub fn sniff(bytes: &[u8]) -> Bytecode {
         Bytecode::Dxbc
     } else {
         Bytecode::Unknown
+    }
+}
+
+/// What a DXBC container's `DXIL` part holds: the two container kinds the
+/// renderer hands pipeline creation are different programs, and only one of
+/// them has a SPIR-V translator here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Program {
+    /// The console's native GFX10 programs, in an `XDAT` table in the part.
+    /// `larp-shader` decodes and lowers these to SPIR-V
+    /// (`emit::translate_spirv`).
+    ConsoleNative,
+    /// Host DXIL: a PC DXIL program header around LLVM bitcode, with no
+    /// console native program. `larp-shader::emit` writes these for the
+    /// renderer's host D3D12 path; there is no DXIL-to-SPIR-V codegen here
+    /// (see [`translate_uncached`]), so pipeline creation leaves a stub.
+    HostDxil,
+    /// Something else (no `DXIL` part, or a part that is neither of the
+    /// above).
+    Other,
+}
+
+/// Classifies a DXBC container's `DXIL` part. Non-DXBC bytes and containers
+/// without a usable part are [`Program::Other`].
+pub fn program(container: &[u8]) -> Program {
+    let Ok(c) = larp_shader::Container::parse(container) else {
+        return Program::Other;
+    };
+    let Some(part) = c.part(larp_shader::FourCC::DXIL) else {
+        return Program::Other;
+    };
+    // A console part carries the `XDAT` table at 0x18; a host part carries
+    // LLVM bitcode there (PC DXIL puts the bitcode at offset 16 of the
+    // program header, i.e. 0x18 of the part body).
+    if part.data.get(0x18..0x1c) == Some(b"XDAT") {
+        Program::ConsoleNative
+    } else if larp_shader::DxilProgram::parse(part.data).is_ok() {
+        Program::HostDxil
+    } else {
+        Program::Other
     }
 }
 
@@ -120,6 +178,10 @@ pub enum CachedError {
         found: HwStage,
         wanted: HwStage,
     },
+    /// A host DXIL container: a PC DXIL program and LLVM bitcode, with no
+    /// console native program. No DXIL-to-SPIR-V codegen is available (dxc
+    /// compiles HLSL only), so the pipeline stays a stub.
+    HostDxil,
 }
 
 impl From<ShaderError> for CachedError {
@@ -147,6 +209,12 @@ impl std::fmt::Display for CachedError {
             CachedError::StageMismatch { found, wanted } => {
                 write!(f, "the program runs as {found:?}, not {wanted:?}")
             }
+            CachedError::HostDxil => write!(
+                f,
+                "host DXIL (a PC DXIL container with no console XDAT/FSSM program); \
+                 DXIL to SPIR-V needs larp-shader's in-tree emitter or an external DXIL translator \
+                 (dxc, the Linux SPIR-V compiler, compiles HLSL only, never DXIL)"
+            ),
         }
     }
 }
@@ -229,17 +297,28 @@ fn key(bytes: &[u8]) -> (u64, u64) {
     (forward.finish(), backward.finish())
 }
 
+/// The converter's identity, folded into every cache key so a change to what
+/// this bridge does with a container never serves an old answer. The console
+/// program is lowered by `larp-shader`'s SPIR-V emitter ([`translate_spirv`]);
+/// host DXIL is diagnosed as unsupported and never cached
+/// ([`CachedError::HostDxil`]). A new converter (an in-tree DXIL emitter, an
+/// external DXIL translator) must change this string to invalidate entries.
+pub const CONVERTER_IDENTITY: &str =
+    "larp-winapi 1: console XDAT -> larp_shader::emit::translate_spirv; host DXIL -> unsupported";
+
 /// What identifies this translator on disk: the hash of `larp-shader`'s
 /// sources, of the switches a translation reads ([`larp_shader::SWITCHES`]),
 /// of the loop limit and of the clean-up passes it runs with - the same
-/// ingredients `larp-gpu`'s shader cache keys its translations on. A changed
-/// translator never serves an old translation; one that did not change keeps
-/// them through a rebuild.
+/// ingredients `larp-gpu`'s shader cache keys its translations on - and the
+/// converter's identity ([`CONVERTER_IDENTITY`]). A changed translator never
+/// serves an old translation; one that did not change keeps them through a
+/// rebuild.
 fn translator_version() -> u64 {
     static VERSION: OnceLock<u64> = OnceLock::new();
     *VERSION.get_or_init(|| {
         let mut hasher = DefaultHasher::new();
-        hasher.write(b"larp-winapi spirv cache 1");
+        hasher.write(b"larp-winapi spirv cache 2");
+        hasher.write(CONVERTER_IDENTITY.as_bytes());
         for source in larp_shader::sources() {
             hasher.write_usize(source.len());
             hasher.write(source.as_bytes());
@@ -329,10 +408,25 @@ fn cached_with(
         .clone()
 }
 
-/// The one translation of a container: the emitter's answer, logged when it
+/// The one translation of a container: the converter's answer, logged when it
 /// is an error (the cache calls this once per unique container).
+///
+/// A console container (`XDAT` native programs) goes through
+/// `larp-shader`'s SPIR-V emitter. A host DXIL container cannot: its program is
+/// LLVM bitcode the renderer's host path made, and nothing on Linux turns DXIL
+/// into SPIR-V — `dxc` compiles HLSL only (its `-spirv` mode never reads DXIL:
+/// a DXIL container is parsed as source text, `-recompile` recompiles the HLSL
+/// stored in a PDB and emits DXBC, and `libdxcompiler.so` exports no
+/// DXIL-to-SPIR-V entry). So it is diagnosed once, with the exact reason, and
+/// the pipeline stays a stub; the alternative is a crash or a silently wrong
+/// pipeline.
 fn translate_uncached(container: &[u8]) -> Result<Translated, CachedError> {
     TRANSLATIONS.fetch_add(1, Ordering::Relaxed);
+    if program(container) == Program::HostDxil {
+        let error = CachedError::HostDxil;
+        eprintln!("warn: DXIL shader: {error}; leaving a stub pipeline");
+        return Err(error);
+    }
     match translate_spirv(container) {
         Ok(shader) => Ok(Translated {
             stage: shader.stage,
@@ -428,6 +522,79 @@ mod tests {
             stage: HwStage::Cs,
             words: vec![SPIRV_MAGIC, n, n + 1],
         }
+    }
+
+    /// A well-formed DXBC container with one part of `body`.
+    fn one_part(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        const HEADER: usize = 0x20;
+        let part = HEADER + 4;
+        let total = part + 8 + body.len();
+        let mut bytes = vec![0u8; total];
+        bytes[0..4].copy_from_slice(b"DXBC");
+        bytes[0x14..0x16].copy_from_slice(&1u16.to_le_bytes());
+        bytes[0x16..0x18].copy_from_slice(&5u16.to_le_bytes());
+        bytes[0x18..0x1c].copy_from_slice(&(total as u32).to_le_bytes());
+        bytes[0x1c..0x20].copy_from_slice(&1u32.to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&(part as u32).to_le_bytes());
+        bytes[part..part + 4].copy_from_slice(fourcc);
+        bytes[part + 4..part + 8].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        bytes[part + 8..].copy_from_slice(body);
+        bytes
+    }
+
+    /// A console `DXIL` part: the program header plus the `XDAT` table at
+    /// 0x18, which is what `native_programs` reads.
+    fn console_container() -> Vec<u8> {
+        let mut body = vec![0u8; 0x40];
+        body[0..4].copy_from_slice(&0x0005_0066u32.to_le_bytes());
+        body[4..8].copy_from_slice(&16u32.to_le_bytes());
+        body[8..12].copy_from_slice(b"DXIL");
+        body[0x18..0x1c].copy_from_slice(b"XDAT");
+        body[0x1c..0x20].copy_from_slice(&0u32.to_le_bytes());
+        one_part(b"DXIL", &body)
+    }
+
+    /// A host `DXIL` part: a PC program header whose bitcode (at 0x18, offset
+    /// 16 of the header) starts with the LLVM magic, as `larp-shader::emit`
+    /// and `dxc` write.
+    fn host_dxil_container() -> Vec<u8> {
+        // Program header is 24 bytes; the bitcode starts at 8 + 16 = 24.
+        let mut body = vec![0u8; 0x18];
+        body[0..4].copy_from_slice(&0x0005_0066u32.to_le_bytes());
+        body[4..8].copy_from_slice(&7u32.to_le_bytes()); // 28 bytes / 4
+        body[8..12].copy_from_slice(b"DXIL");
+        body[12..16].copy_from_slice(&0x0000_0106u32.to_le_bytes());
+        body[16..20].copy_from_slice(&16u32.to_le_bytes()); // bitcode at 8 + 16
+        body[20..24].copy_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&[0x42, 0x43, 0xC0, 0xDE]);
+        one_part(b"DXIL", &body)
+    }
+
+    #[test]
+    fn program_tells_console_native_from_host_dxil() {
+        assert_eq!(program(&console_container()), Program::ConsoleNative);
+        assert_eq!(program(&host_dxil_container()), Program::HostDxil);
+        assert_eq!(program(&empty_container()), Program::Other);
+        assert_eq!(program(b"not a container"), Program::Other);
+        assert_eq!(program(&[]), Program::Other);
+    }
+
+    /// A host DXIL container is diagnosed with the missing DXIL-to-SPIR-V
+    /// codegen, cached as that error, and never panics.
+    #[test]
+    fn host_dxil_is_diagnosed_and_kept_as_a_stub() {
+        let container = host_dxil_container();
+        let first = translate(&container, Stage::Compute);
+        assert_eq!(first, Err(TranslateError::Failed(CachedError::HostDxil)));
+        // The message names the missing codegen and the compiler that cannot
+        // provide it.
+        let message = CachedError::HostDxil.to_string();
+        assert!(message.contains("DXIL"), "{message}");
+        assert!(message.contains("SPIR-V"), "{message}");
+        assert!(message.contains("dxc"), "{message}");
+        // The failure is cached: the second request takes the same answer.
+        let second = translate(&container, Stage::Compute);
+        assert_eq!(first, second);
     }
 
     /// (a) A translation runs once; the same request, and one from a fresh

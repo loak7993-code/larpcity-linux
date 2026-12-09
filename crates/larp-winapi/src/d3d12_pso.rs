@@ -350,16 +350,28 @@ pub fn create_graphics(
     let root = root_of(&desc.pRootSignature);
     let mut pipeline = None;
     let mut kind = PipelineKind::Stub;
-    if let (Some(vs), Some(fs)) = (code(&desc.VS), code(&desc.PS)) {
+    // A vertex program is required, a pixel program is not: a depth-only
+    // pipeline (no PS) builds with a null fragment stage, as D3D12 allows.
+    // A pixel stage the description carries must translate - a failure keeps
+    // the stub rather than silently dropping it. Mesh pipelines stay a stub
+    // (TODO(port): mesh shaders are not built on Vulkan yet).
+    if let Some(vs) = code(&desc.VS) {
         let vertex = shader_module(&vulkan, vs, ShaderStage::Vertex)?;
-        let fragment = shader_module(&vulkan, fs, ShaderStage::Fragment)?;
-        if let (Some(vertex), Some(fragment)) = (vertex, fragment) {
+        let depth_only = code(&desc.PS).is_none();
+        let fragment = match code(&desc.PS) {
+            Some(fs) => shader_module(&vulkan, fs, ShaderStage::Fragment)?,
+            None => None,
+        };
+        if let Some(vertex) = vertex
+            && (depth_only || fragment.is_some())
+        {
             let layout = layout_of(&vulkan, &root)?;
-            let vertex = Stage::new(vertex, "main");
-            let fragment = Stage::new(fragment, "main");
             let mut builder = larp_vk::pipeline::GraphicsPipelineBuilder::new()
-                .vertex(vertex)
-                .fragment(fragment)
+                .vertex(Stage::new(vertex, "main"));
+            if let Some(fragment) = fragment {
+                builder = builder.fragment(Stage::new(fragment, "main"));
+            }
+            let mut builder = builder
                 .topology(topology_of(desc.PrimitiveTopologyType))
                 .samples(match desc.SampleDesc.Count.max(1) {
                     2 => vk::SampleCountFlags::TYPE_2,
