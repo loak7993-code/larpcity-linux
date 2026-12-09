@@ -12,6 +12,8 @@ windows = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
 larp-vk = { path = "../larp-vk" }
+larp-shader.workspace = true
+larp-window = { path = "../larp-window" }
 ash = "0.38"
 
 [lints]

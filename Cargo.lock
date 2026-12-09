@@ -391,7 +391,9 @@ name = "larp-winapi"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "larp-shader",
  "larp-vk",
+ "larp-window",
  "windows",
 ]
 
