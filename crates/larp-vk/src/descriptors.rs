@@ -508,12 +508,22 @@ impl std::fmt::Debug for DescriptorSet {
     }
 }
 
+/// The descriptor info of one push write.
+enum PushInfo {
+    Image(vk::DescriptorImageInfo),
+    Buffer(vk::DescriptorBufferInfo),
+}
+
+struct PushEntry {
+    binding: u32,
+    ty: vk::DescriptorType,
+    info: PushInfo,
+}
+
 /// Builds the push-descriptor writes a command list sends.
 #[derive(Default)]
 pub struct PushWrites {
-    images: Vec<vk::DescriptorImageInfo>,
-    buffers: Vec<vk::DescriptorBufferInfo>,
-    writes: Vec<(u32, vk::DescriptorType, usize, usize)>,
+    entries: Vec<PushEntry>,
 }
 
 impl PushWrites {
@@ -521,9 +531,36 @@ impl PushWrites {
         Self::default()
     }
 
+    /// An empty builder with room for `writes` bindings.
+    pub fn with_capacity(writes: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(writes),
+        }
+    }
+
     /// Whether any write was added.
     pub fn has_writes(&self) -> bool {
-        !self.writes.is_empty()
+        !self.entries.is_empty()
+    }
+
+    /// How many writes were added.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no write was added.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Empties it, keeping the allocation for the next draw.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Makes room for `additional` more writes.
+    pub fn reserve(&mut self, additional: usize) {
+        self.entries.reserve(additional);
     }
 
     /// Adds an image write.
@@ -535,14 +572,16 @@ impl PushWrites {
         sampler: vk::Sampler,
         layout: vk::ImageLayout,
     ) -> &mut Self {
-        let index = self.images.len();
-        self.images.push(
-            vk::DescriptorImageInfo::default()
-                .image_view(view)
-                .sampler(sampler)
-                .image_layout(layout),
-        );
-        self.writes.push((binding, ty, index, 1));
+        self.entries.push(PushEntry {
+            binding,
+            ty,
+            info: PushInfo::Image(
+                vk::DescriptorImageInfo::default()
+                    .image_view(view)
+                    .sampler(sampler)
+                    .image_layout(layout),
+            ),
+        });
         self
     }
 
@@ -555,33 +594,62 @@ impl PushWrites {
         offset: u64,
         size: u64,
     ) -> &mut Self {
-        let index = self.buffers.len();
-        self.buffers.push(
-            vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(offset)
-                .range(size),
-        );
-        self.writes.push((binding, ty, index, 0));
+        self.entries.push(PushEntry {
+            binding,
+            ty,
+            info: PushInfo::Buffer(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(buffer)
+                    .offset(offset)
+                    .range(size),
+            ),
+        });
         self
+    }
+
+    /// The write for one entry.
+    fn write_at<'a>(
+        &'a self,
+        set: vk::DescriptorSet,
+        entry: &'a PushEntry,
+    ) -> vk::WriteDescriptorSet<'a> {
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(entry.binding)
+            .descriptor_type(entry.ty);
+        match &entry.info {
+            PushInfo::Image(info) => write.image_info(std::slice::from_ref(info)),
+            PushInfo::Buffer(info) => write.buffer_info(std::slice::from_ref(info)),
+        }
+    }
+
+    /// Fills `out` with the writes, in order.
+    fn fill<'a>(&'a self, set: vk::DescriptorSet, out: &mut [vk::WriteDescriptorSet<'a>]) {
+        for (slot, entry) in out.iter_mut().zip(&self.entries) {
+            *slot = self.write_at(set, entry);
+        }
+    }
+
+    /// Appends the writes to `out` (cleared first), borrowing the accumulated
+    /// descriptor info.
+    ///
+    /// `out` is the caller's scratch: a hot path reuses one Vec across calls
+    /// instead of allocating per push.
+    pub fn build_into<'a>(
+        &'a self,
+        set: vk::DescriptorSet,
+        out: &mut Vec<vk::WriteDescriptorSet<'a>>,
+    ) {
+        out.clear();
+        out.resize(self.entries.len(), vk::WriteDescriptorSet::default());
+        self.fill(set, out);
     }
 
     /// The writes, borrowing the accumulated info.
     fn build(&self, set: vk::DescriptorSet) -> Vec<vk::WriteDescriptorSet<'_>> {
-        self.writes
-            .iter()
-            .map(|(binding, ty, index, kind)| {
-                let write = vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(*binding)
-                    .descriptor_type(*ty);
-                if *kind == 1 {
-                    write.image_info(std::slice::from_ref(&self.images[*index]))
-                } else {
-                    write.buffer_info(std::slice::from_ref(&self.buffers[*index]))
-                }
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.entries.len());
+        self.build_into(set, &mut out);
+        out
     }
 }
 
@@ -593,25 +661,44 @@ impl crate::commands::CommandList {
         layout: vk::PipelineLayout,
         writes: &PushWrites,
     ) {
-        if !self.device().features().push_descriptor {
+        let Some(functions) = self.device().push_descriptor_fn() else {
             return;
-        }
-        let raw = writes.build(vk::DescriptorSet::null());
-        let loader = ash::khr::push_descriptor::Device::new(
-            self.device().instance().raw(),
-            self.device().raw(),
-        );
-        // SAFETY: the command buffer is recording and the writes borrow
-        // locals that outlive the call.
-        unsafe {
-            loader.cmd_push_descriptor_set(
-                self.handle(),
-                bind_point,
-                layout,
-                0,
-                &raw,
-            )
         };
+        // The per-draw root path binds a handful of descriptors: up to this
+        // many go in a stack buffer, so it never allocates.
+        const INLINE_WRITES: usize = 16;
+        let count = writes.len();
+        if count <= INLINE_WRITES {
+            let mut inline: [vk::WriteDescriptorSet<'_>; INLINE_WRITES] =
+                [vk::WriteDescriptorSet::default(); INLINE_WRITES];
+            writes.fill(vk::DescriptorSet::null(), &mut inline[..count]);
+            // SAFETY: the command buffer is recording, the writes borrow
+            // `writes` (alive for the call) and the function was loaded from
+            // this device.
+            unsafe {
+                (functions.cmd_push_descriptor_set_khr)(
+                    self.handle(),
+                    bind_point,
+                    layout,
+                    0,
+                    count as u32,
+                    inline.as_ptr(),
+                )
+            };
+        } else {
+            let raw = writes.build(vk::DescriptorSet::null());
+            // SAFETY: as above, with the writes owning the Vec for the call.
+            unsafe {
+                (functions.cmd_push_descriptor_set_khr)(
+                    self.handle(),
+                    bind_point,
+                    layout,
+                    0,
+                    count as u32,
+                    raw.as_ptr(),
+                )
+            };
+        }
     }
 }
 

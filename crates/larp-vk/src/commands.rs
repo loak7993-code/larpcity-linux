@@ -98,7 +98,27 @@ impl CommandPool {
 
     /// Allocates one primary command list.
     pub fn one(&self) -> Result<CommandList> {
-        Ok(self.allocate(1)?.pop().expect("asked for one"))
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.inner.pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let device = self.inner.device.raw();
+        let mut buffer = vk::CommandBuffer::null();
+        // SAFETY: the pool is alive and `buffer` is room for exactly the
+        // one buffer the info asks for. Going through the entry point
+        // directly keeps the single-buffer path free of ash's result Vec.
+        let result = unsafe {
+            (device.fp_v1_0().allocate_command_buffers)(device.handle(), &info, &mut buffer)
+        };
+        if result != vk::Result::SUCCESS {
+            return Err(anyhow::anyhow!("allocating a command buffer: {result:?}"));
+        }
+        Ok(CommandList {
+            device: self.inner.device.clone(),
+            pool: self.clone(),
+            buffer,
+            recording: false,
+        })
     }
 
     /// Frees a command list early (its Drop does the same).
@@ -192,6 +212,31 @@ impl CommandList {
         };
     }
 
+    /// A barrier batch: one `vkCmdPipelineBarrier2` carrying every buffer and
+    /// image barrier in the slices.
+    ///
+    /// Each barrier's own stage and access masks scope it, so a batch needs no
+    /// extra memory barrier, and this allocates nothing: the dependency
+    /// borrows the caller's slices.
+    pub fn barriers(
+        &mut self,
+        buffers: &[vk::BufferMemoryBarrier2<'_>],
+        images: &[vk::ImageMemoryBarrier2<'_>],
+    ) {
+        if buffers.is_empty() && images.is_empty() {
+            return;
+        }
+        let dependency = vk::DependencyInfo::default()
+            .buffer_memory_barriers(buffers)
+            .image_memory_barriers(images);
+        // SAFETY: the buffer is recording and the barriers are the caller's.
+        unsafe {
+            self.device
+                .raw()
+                .cmd_pipeline_barrier2(self.buffer, &dependency)
+        };
+    }
+
     /// A full barrier between two uses of everything.
     pub fn full_barrier(
         &mut self,
@@ -237,17 +282,18 @@ impl CommandList {
         dst_stage: vk::PipelineStageFlags2,
         dst_access: vk::AccessFlags2,
     ) {
-        let old_layout = image.layout();
-        self.image_barrier_raw(
-            image.handle(),
-            full_range(image),
-            old_layout,
-            new_layout,
-            src_stage,
-            src_access,
-            dst_stage,
-            dst_access,
-        );
+        let barrier = vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)
+            .old_layout(image.layout())
+            .new_layout(new_layout)
+            .image(image.handle())
+            .subresource_range(full_range(image));
+        // One batched call, no memory barrier: the image barrier's own masks
+        // order every access to this image.
+        self.barriers(&[], std::slice::from_ref(&barrier));
         image.set_layout(new_layout);
     }
 

@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ash::vk;
 use gpu_allocator::vulkan::Allocator;
@@ -119,6 +119,17 @@ pub struct AdapterInfo {
     pub max_descriptor_set_storage_buffers_dynamic: u32,
 }
 
+/// The vectors one submission fills, kept in the queue so the next one
+/// reuses their allocations.
+#[derive(Default)]
+pub(crate) struct SubmitScratch {
+    wait_semaphores: Vec<vk::Semaphore>,
+    wait_values: Vec<u64>,
+    wait_stages: Vec<vk::PipelineStageFlags>,
+    signal_semaphores: Vec<vk::Semaphore>,
+    signal_values: Vec<u64>,
+}
+
 /// A queue, with the lock Vulkan requires around its external
 /// synchronization.
 pub struct Queue {
@@ -126,7 +137,10 @@ pub struct Queue {
     family: u32,
     index: u32,
     timestamp_valid_bits: u32,
-    lock: Arc<Mutex<()>>,
+    /// Serializes submissions and presents (Vulkan requires the host to
+    /// synchronize access to a queue), and holds the scratch vectors a
+    /// submission reuses.
+    lock: Arc<Mutex<SubmitScratch>>,
 }
 
 impl Queue {
@@ -144,7 +158,7 @@ impl Queue {
         self.timestamp_valid_bits
     }
     /// Locks the queue for a submission or present.
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, SubmitScratch> {
         self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -163,6 +177,9 @@ struct DeviceInner {
     /// Created lazily by [`Device::allocator`]; dropped before the device.
     allocator: Mutex<Option<Allocator>>,
     pipeline_cache: vk::PipelineCache,
+    /// The push-descriptor entry points, loaded once on first use (making
+    /// the ash loader calls `vkGetDeviceProcAddr`).
+    push_descriptor: OnceLock<ash::khr::push_descriptor::DeviceFn>,
 }
 
 impl Drop for DeviceInner {
@@ -516,7 +533,7 @@ impl Device {
             family: family.index,
             index: 0,
             timestamp_valid_bits: family.timestamp_valid_bits,
-            lock: Arc::new(Mutex::new(())),
+            lock: Arc::new(Mutex::new(SubmitScratch::default())),
         };
         let graphics = make_queue(graphics);
         let compute = make_queue(compute);
@@ -624,6 +641,7 @@ impl Device {
                 transfer,
                 allocator: Mutex::new(None),
                 pipeline_cache,
+                push_descriptor: OnceLock::new(),
             }),
         })
     }
@@ -708,6 +726,25 @@ impl Device {
         Ok(())
     }
 
+    /// The push-descriptor entry points, loaded once per device.
+    ///
+    /// `None` when the device was made without `VK_KHR_push_descriptor`.
+    /// Making the ash loader resolves its functions through
+    /// `vkGetDeviceProcAddr`, so callers on a hot path must not make one per
+    /// call.
+    pub fn push_descriptor_fn(&self) -> Option<&ash::khr::push_descriptor::DeviceFn> {
+        if !self.inner.features.push_descriptor {
+            return None;
+        }
+        Some(self.inner.push_descriptor.get_or_init(|| {
+            let loader = ash::khr::push_descriptor::Device::new(
+                self.inner.instance.raw(),
+                &self.inner.device,
+            );
+            loader.fp().clone()
+        }))
+    }
+
     /// Submits command buffers to a queue.
     ///
     /// Timelines wait and signal as described; binary semaphores are for
@@ -721,50 +758,78 @@ impl Device {
         binary_signals: &[vk::Semaphore],
         commands: &[vk::CommandBuffer],
     ) -> Result<()> {
-        let _guard = queue.lock();
-        let wait_semaphores: Vec<vk::Semaphore> = waits
-            .iter()
-            .map(|wait| wait.semaphore)
-            .chain(binary_waits.iter().copied())
-            .collect();
-        let wait_values: Vec<u64> = waits
-            .iter()
-            .map(|wait| wait.value)
-            .chain(std::iter::repeat_n(0, binary_waits.len()))
-            .collect();
-        let wait_stages: Vec<vk::PipelineStageFlags> = waits
-            .iter()
-            .map(|wait| wait.stage)
-            .chain(std::iter::repeat_n(
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                binary_waits.len(),
-            ))
-            .collect();
-        let signal_semaphores: Vec<vk::Semaphore> = signals
-            .iter()
-            .map(|signal| signal.semaphore)
-            .chain(binary_signals.iter().copied())
-            .collect();
-        let signal_values: Vec<u64> = signals
-            .iter()
-            .map(|signal| signal.value)
-            .chain(std::iter::repeat_n(0, binary_signals.len()))
-            .collect();
+        let mut guard = queue.lock();
+        // The common case: no semaphores at all. The submit info borrows the
+        // caller's slices, so nothing is copied.
+        if waits.is_empty()
+            && signals.is_empty()
+            && binary_waits.is_empty()
+            && binary_signals.is_empty()
+        {
+            let submit = vk::SubmitInfo::default().command_buffers(commands);
+            // SAFETY: the submit info borrows the caller's slice, and the
+            // queue is locked.
+            return unsafe {
+                self.inner
+                    .device
+                    .queue_submit(queue.handle, &[submit], vk::Fence::null())
+            }
+            .map_err(|error| anyhow::anyhow!("submitting to the queue: {error}"));
+        }
+
+        // Otherwise fill the queue's scratch vectors, reusing their
+        // allocations from the last submit.
+        let scratch = &mut *guard;
+        scratch.wait_semaphores.clear();
+        scratch.wait_semaphores.reserve(waits.len() + binary_waits.len());
+        scratch
+            .wait_semaphores
+            .extend(waits.iter().map(|wait| wait.semaphore));
+        scratch
+            .wait_semaphores
+            .extend(binary_waits.iter().copied());
+        scratch.wait_values.clear();
+        scratch.wait_values.extend(waits.iter().map(|wait| wait.value));
+        scratch
+            .wait_values
+            .extend(std::iter::repeat_n(0, binary_waits.len()));
+        scratch.wait_stages.clear();
+        scratch.wait_stages.extend(waits.iter().map(|wait| wait.stage));
+        scratch.wait_stages.extend(std::iter::repeat_n(
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            binary_waits.len(),
+        ));
+        scratch.signal_semaphores.clear();
+        scratch
+            .signal_semaphores
+            .reserve(signals.len() + binary_signals.len());
+        scratch
+            .signal_semaphores
+            .extend(signals.iter().map(|signal| signal.semaphore));
+        scratch
+            .signal_semaphores
+            .extend(binary_signals.iter().copied());
+        scratch.signal_values.clear();
+        scratch
+            .signal_values
+            .extend(signals.iter().map(|signal| signal.value));
+        scratch
+            .signal_values
+            .extend(std::iter::repeat_n(0, binary_signals.len()));
         let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default()
-            .wait_semaphore_values(&wait_values)
-            .signal_semaphore_values(&signal_values);
-        let command_buffers: Vec<vk::CommandBuffer> = commands.to_vec();
+            .wait_semaphore_values(&scratch.wait_values)
+            .signal_semaphore_values(&scratch.signal_values);
         let submit = vk::SubmitInfo::default()
-            .wait_semaphores(&wait_semaphores)
-            .wait_dst_stage_mask(&wait_stages)
-            .command_buffers(&command_buffers)
-            .signal_semaphores(&signal_semaphores);
+            .wait_semaphores(&scratch.wait_semaphores)
+            .wait_dst_stage_mask(&scratch.wait_stages)
+            .command_buffers(commands)
+            .signal_semaphores(&scratch.signal_semaphores);
         // The timeline values are only meaningful when a timeline
         // semaphore takes part; with binary semaphores alone the values
         // slice would be empty anyway, so chain it only when needed.
         let result = if waits.is_empty() && signals.is_empty() {
-            // SAFETY: the submit info borrows locals that outlive the call,
-            // and the queue is locked.
+            // SAFETY: the submit info borrows the scratch vectors, which
+            // outlive the call, and the queue is locked.
             unsafe {
                 self.inner
                     .device
