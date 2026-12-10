@@ -178,8 +178,10 @@ fn file_from_handle(handle: *mut c_void) -> Option<std::fs::File> {
 }
 
 #[cfg(not(windows))]
-fn file_from_handle(_handle: *mut c_void) -> Option<std::fs::File> {
-    None
+fn file_from_handle(handle: *mut c_void) -> Option<std::fs::File> {
+    // The handle is one of the facade's file table: take a duplicate of the
+    // std file behind it and read that (positional reads).
+    larp_winapi::sys::duplicate_file(handle)
 }
 
 /// `(capacity, name, iid, out)`.

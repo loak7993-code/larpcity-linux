@@ -162,6 +162,15 @@ pub(crate) fn set_file_times(
     .unwrap_or(false)
 }
 
+/// A duplicate of the std file behind a Win32 file handle, for a layer that
+/// reads the file itself (DirectStorage). The duplicate shares the file
+/// offset with the original (`dup`), so callers use positional reads; the
+/// handle table keeps ownership, so closing this one does not close ours.
+pub fn duplicate_file(handle: *mut core::ffi::c_void) -> Option<std::fs::File> {
+    let table = files_locked();
+    table.get(&(handle as usize))?.file.try_clone().ok()
+}
+
 /// Runs `action` on the file behind `handle`, if it is one of ours.
 fn with_file<T>(handle: Handle, action: impl FnOnce(&mut FileHandle) -> T) -> Option<T> {
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {

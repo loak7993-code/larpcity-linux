@@ -8,6 +8,13 @@
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
 pub use crate::Win32::*;
 
+/// A duplicate of the std file behind a Win32 file handle, for layers that
+/// read the file themselves (DirectStorage): `dup` semantics, positional
+/// reads recommended.
+pub fn duplicate_file(handle: *mut core::ffi::c_void) -> Option<std::fs::File> {
+    crate::sys_kernel32::duplicate_file(handle)
+}
+
 /// The raw handle spelling `windows-sys` uses.
 pub type HANDLE = crate::Win32::Foundation::HANDLE_RAW;
 

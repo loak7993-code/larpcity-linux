@@ -314,17 +314,19 @@ fn from_linux_family(buffer: &mut [u8]) {
 // =====================================================================
 
 pub unsafe extern "win64" fn WSAStartup(version: u16, data: *mut WSADATA) -> i32 {
-    // Refuse a version this Winsock does not speak (2.2 is the ceiling). A
-    // `socket` handle mistaken for the version (an import bound to the wrong
-    // ordinal) lands here instead of scribbling on the second argument.
-    if !(0x0101..=0x0202).contains(&version) {
+    // Wine (and Windows in practice) accepts any nonzero version up to
+    // 2.2 and answers with what it will speak; a title that asks for
+    // "version 2" gets 2 back rather than WSAVERNOTSUPPORTED. Zero is the
+    // one request that is refused.
+    if version == 0 {
         return 10_092; // WSAVERNOTSUPPORTED
     }
+    let negotiated = version.min(0x0202);
     if !data.is_null() {
         // A local value, zeroed, then written once to the caller's buffer.
         // SAFETY: every field of WSADATA is plain data.
         let mut value: WSADATA = unsafe { core::mem::zeroed() };
-        value.wVersion = 0x0202;
+        value.wVersion = negotiated;
         value.wHighVersion = 0x0202;
         let description = b"larp native Winsock";
         value.szDescription[..description.len()].copy_from_slice(description);
@@ -335,7 +337,6 @@ pub unsafe extern "win64" fn WSAStartup(version: u16, data: *mut WSADATA) -> i32
         // SAFETY: the caller passed room for a WSADATA (408 bytes on x64).
         unsafe { core::ptr::write(data, value) };
     }
-    let _ = version;
     0
 }
 
