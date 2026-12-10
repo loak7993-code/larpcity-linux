@@ -105,3 +105,117 @@ mod win64 {
 pub use larp_gpu::hud_layout::{
     enable_live, selected_edges, selected_virtual_size, set_active_virtual_size, virtual_hud,
 };
+
+/// The round trip the upscaler needs: a root signature the title
+/// serialized comes back through `D3D12CreateRootSignatureDeserializer`
+/// with its parameters and samplers intact.
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    use larp_winapi::Win32::Graphics::Direct3D12 as d3d12;
+
+    /// `IID_ID3D12RootSignatureDeserializer` in memory order.
+    const DESERIALIZER_IID: Iid = [
+        0x7b, 0x64, 0xab, 0x34, 0xc8, 0x3c, 0xac, 0x46, 0x84, 0x1b, 0xc0, 0x96, 0x56, 0x45,
+        0xc0, 0x46,
+    ];
+
+    #[test]
+    fn a_serialized_root_signature_round_trips_through_the_deserializer() {
+        let constants = d3d12::D3D12_ROOT_PARAMETER {
+            ParameterType: d3d12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: d3d12::D3D12_ROOT_PARAMETER_0 {
+                Constants: d3d12::D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 2,
+                    RegisterSpace: 1,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: d3d12::D3D12_SHADER_VISIBILITY_ALL,
+        };
+        let mut sampler = d3d12::D3D12_STATIC_SAMPLER_DESC::default();
+        sampler.ShaderRegister = 5;
+        sampler.RegisterSpace = 2;
+        sampler.ShaderVisibility = d3d12::D3D12_SHADER_VISIBILITY_ALL;
+        let desc = d3d12::D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: 1,
+            pParameters: &constants,
+            NumStaticSamplers: 1,
+            pStaticSamplers: &sampler,
+            Flags: d3d12::D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let versioned = d3d12::D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: d3d12::D3D_ROOT_SIGNATURE_VERSION_1,
+            Anonymous: d3d12::D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_0: desc },
+        };
+        let mut blob: Option<d3d12::ID3DBlob> = None;
+        let mut error: Option<d3d12::ID3DBlob> = None;
+        // SAFETY: a live description and out parameters.
+        unsafe {
+            d3d12::D3D12SerializeVersionedRootSignature(&versioned, &mut blob, Some(&mut error))
+        }
+        .expect("serialized");
+        let blob = blob.expect("a blob");
+        let bytes = unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+        }
+        .to_vec();
+
+        let mut out: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the blob bytes and an out pointer.
+        let hr = unsafe {
+            create_deserializer(
+                bytes.as_ptr(),
+                bytes.len(),
+                &DESERIALIZER_IID as *const Iid,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0, "S_OK");
+        assert!(!out.is_null());
+
+        // The vtable's `GetRootSignatureDesc` (slot 3) and `Release` (slot 2).
+        // SAFETY: our deserializer object and its static table.
+        let table = unsafe { *(out.cast::<*const *const ()>()) };
+        let get: extern "win64" fn(*const Object) -> *const d3d12::D3D12_ROOT_SIGNATURE_DESC =
+            unsafe { std::mem::transmute(*table.add(3)) };
+        // SAFETY: a live deserializer and description.
+        let got = unsafe { &*get(out.cast::<Object>()) };
+        assert_eq!(got.NumParameters, 1);
+        assert_eq!(got.NumStaticSamplers, 1);
+        // SAFETY: the arrays are as long as the counts.
+        unsafe {
+            let param = &*got.pParameters;
+            assert_eq!(
+                param.ParameterType,
+                d3d12::D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS
+            );
+            assert_eq!(param.Anonymous.Constants.ShaderRegister, 2);
+            assert_eq!(param.Anonymous.Constants.RegisterSpace, 1);
+            assert_eq!(param.Anonymous.Constants.Num32BitValues, 4);
+            let sampler = &*got.pStaticSamplers;
+            assert_eq!(sampler.ShaderRegister, 5);
+            assert_eq!(sampler.RegisterSpace, 2);
+        }
+        let release: extern "win64" fn(*const Object) -> u32 =
+            unsafe { std::mem::transmute(*table.add(2)) };
+        // SAFETY: the last reference.
+        assert_eq!(unsafe { release(out.cast::<Object>()) }, 0);
+    }
+
+    #[test]
+    fn a_blob_that_is_not_lrs1_is_refused() {
+        let mut out: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a readable short buffer and an out pointer.
+        let hr = unsafe {
+            create_deserializer(
+                b"not a root signature".as_ptr(),
+                19,
+                &DESERIALIZER_IID as *const Iid,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, 0x8007_0057_u32 as i32, "E_INVALIDARG");
+        assert!(out.is_null());
+    }
+}
