@@ -255,8 +255,18 @@ pub unsafe fn GetProcAddress(hmodule: HMODULE, lpprocname: PCSTR) -> FARPROC {
     if hmodule.is_null() || lpprocname.is_null() {
         return None;
     }
-    // `MAKEINTRESOURCE(n)`: an ordinal, not a string pointer.
+    // `MAKEINTRESOURCE(n)`: an ordinal, not a string pointer. The facade
+    // keeps a per-DLL ordinal table for the built-in Windows DLLs
+    // (`ws2_32.dll!#115` is `WSAStartup`); anything else has no ordinals
+    // in our tables.
     if (lpprocname as usize) < 0x10000 {
+        // SAFETY: the caller passed a module handle and an ordinal.
+        let exported = unsafe {
+            larp_winapi::Win32::library::sys::GetProcAddress(hmodule, lpprocname)
+        };
+        if exported.is_some() {
+            return exported;
+        }
         return None;
     }
     // The facade resolves the native export tables (and `dlsym`s the rest).
@@ -316,6 +326,19 @@ pub unsafe fn FreeLibrary(hlibmodule: HMODULE) -> BOOL {
 /// As Win32: `lpmodulename`, if non-null, must be a NUL-terminated wide
 /// string.
 pub unsafe fn GetModuleHandleW(lpmodulename: PCWSTR) -> HMODULE {
+    if !lpmodulename.is_null() {
+        // The built-in Windows DLLs are answered natively: hand back the
+        // facade's pseudo module so `GetProcAddress` finds the tables. A
+        // title that resolves an API set through GetModuleHandleW (the
+        // common lazy-load pattern) must find it.
+        // SAFETY: the caller passed a NUL-terminated name.
+        let builtin = unsafe {
+            larp_winapi::Win32::library::sys::GetModuleHandleW(lpmodulename)
+        };
+        if !builtin.is_null() {
+            return builtin;
+        }
+    }
     if lpmodulename.is_null() {
         return main_module();
     }
