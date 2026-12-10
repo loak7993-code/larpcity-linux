@@ -14,7 +14,8 @@
 //! - handles are ids into a process-wide table, like the event handles in
 //!   [`crate::foundation`]; sharing modes are accepted and ignored (POSIX
 //!   has no mandatory sharing), `FILE_FLAG_OVERLAPPED` is accepted but
-//!   every I/O stays synchronous (an offset in the `OVERLAPPED` is honored),
+//!   every I/O stays synchronous; an `OVERLAPPED`'s offset (0 included) is
+//!   used for that transfer and the file pointer is left where it was,
 //! - security descriptors and ACLs are not modelled; a read-only attribute
 //!   is the owner write bit,
 //! - CRT streams are a [`File`] in a box handed out as a `FILE *`, and CRT
@@ -419,10 +420,14 @@ pub unsafe extern "win64" fn CreateFile2(
     }
 }
 
-/// The offset an `OVERLAPPED` asks for, if it names one.
+/// The offset an `OVERLAPPED` asks for, if the caller passed one.
 ///
 /// OVERLAPPED is { Internal, InternalHigh, union { Offset/OffsetHigh,
-/// Pointer }, hEvent } on x64: the offset is two u32 at byte 16.
+/// Pointer }, hEvent } on x64: the offset is two u32 at byte 16. `Some(0)`
+/// is a real answer (read at the start): Win32 uses the overlapped offset
+/// whenever the structure is given, whatever the file pointer holds. The
+/// title's file reads pass an `OVERLAPPED` naming the offset and expect it
+/// honoured even after a plain read moved the pointer (`fiDevice` pages).
 unsafe fn overlapped_offset(overlapped: *mut c_void) -> Option<u64> {
     if overlapped.is_null() {
         return None;
@@ -432,8 +437,37 @@ unsafe fn overlapped_offset(overlapped: *mut c_void) -> Option<u64> {
     let low = unsafe { core::ptr::read_unaligned(base.add(16) as *const u32) };
     // SAFETY: as above.
     let high = unsafe { core::ptr::read_unaligned(base.add(20) as *const u32) };
-    let offset = u64::from(low) | (u64::from(high) << 32);
-    (offset != 0).then_some(offset)
+    Some(u64::from(low) | (u64::from(high) << 32))
+}
+
+/// A positional read: the file pointer stays where it is, as Win32's
+/// overlapped I/O leaves it (`ReadFile` with an `OVERLAPPED` neither uses
+/// nor updates the pointer).
+fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        file.seek_read(buffer, at)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_at(buffer, at)
+    }
+}
+
+/// A positional write, as [`read_at`] is for reads.
+fn write_at(file: &File, buffer: &[u8], at: u64) -> std::io::Result<usize> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt as _;
+        file.seek_write(buffer, at)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.write_at(buffer, at)
+    }
 }
 
 /// Records bytes transferred in an `OVERLAPPED` (InternalHigh), if any.
@@ -470,17 +504,16 @@ pub unsafe extern "win64" fn ReadFile(
         if nnumberofbytestoread == 0 {
             return 1;
         }
-        // SAFETY: an offset read out of the caller's OVERLAPPED, if any.
-        if let Some(offset) = unsafe { overlapped_offset(lpoverlapped) }
-            && let Err(error) = handle.file.seek(SeekFrom::Start(offset))
-        {
-            SetLastError(p::io_code(&error, Path::new("")));
-            return 0;
-        }
         // SAFETY: the caller's buffer holds that many bytes.
         let buffer =
             unsafe { core::slice::from_raw_parts_mut(lpbuffer, nnumberofbytestoread as usize) };
-        match handle.file.read(buffer) {
+        // An OVERLAPPED names the offset (0 included) and leaves the file
+        // pointer alone; without one the read starts at the pointer.
+        let read = match unsafe { overlapped_offset(lpoverlapped) } {
+            Some(offset) => read_at(&handle.file, buffer, offset),
+            None => handle.file.read(buffer),
+        };
+        match read {
             Ok(read) => {
                 if !lpnumberofbytesread.is_null() {
                     // SAFETY: a writable out pointer, checked above.
@@ -529,15 +562,9 @@ pub unsafe extern "win64" fn WriteFile(
             return 1;
         }
         if handle.append {
+            // FILE_APPEND_DATA: every write goes to the end, wherever the
+            // pointer is (an OVERLAPPED offset does not move it).
             if let Err(error) = handle.file.seek(SeekFrom::End(0)) {
-                SetLastError(p::io_code(&error, Path::new("")));
-                return 0;
-            }
-        } else {
-            // SAFETY: an offset read out of the caller's OVERLAPPED, if any.
-            if let Some(offset) = unsafe { overlapped_offset(lpoverlapped) }
-                && let Err(error) = handle.file.seek(SeekFrom::Start(offset))
-            {
                 SetLastError(p::io_code(&error, Path::new("")));
                 return 0;
             }
@@ -545,7 +572,17 @@ pub unsafe extern "win64" fn WriteFile(
         // SAFETY: the caller's buffer holds that many bytes.
         let buffer =
             unsafe { core::slice::from_raw_parts(lpbuffer, nnumberofbytestowrite as usize) };
-        match handle.file.write(buffer) {
+        // An OVERLAPPED names the offset (0 included) and leaves the file
+        // pointer alone; without one the write starts at the pointer.
+        let written = if handle.append {
+            handle.file.write(buffer)
+        } else {
+            match unsafe { overlapped_offset(lpoverlapped) } {
+                Some(offset) => write_at(&handle.file, buffer, offset),
+                None => handle.file.write(buffer),
+            }
+        };
+        match written {
             Ok(written) => {
                 if !lpnumberofbyteswritten.is_null() {
                     // SAFETY: a writable out pointer, checked above.

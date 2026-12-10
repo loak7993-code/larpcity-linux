@@ -1586,6 +1586,7 @@ mod queue_tests {
 
     /// Workers reading one file at once each read through a handle of
     /// their own, which is kept for the next read.
+    #[cfg(windows)]
     #[test]
     fn concurrent_reads_of_a_file_take_handles_of_their_own() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-readers-{}", std::process::id()));
@@ -1626,6 +1627,7 @@ mod queue_tests {
 
     /// Only a drive known not to seek reads side by side: one that seeks,
     /// or one the host can't tell, keeps reading through its one handle.
+    #[cfg(windows)]
     #[test]
     fn only_a_drive_known_not_to_seek_reads_side_by_side() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
@@ -1665,6 +1667,7 @@ mod queue_tests {
 
     /// A file the host refuses to reopen (here: held without sharing)
     /// stops trying and reads through its own handle, to the end and past.
+    #[cfg(windows)]
     #[test]
     fn a_file_that_cannot_be_reopened_reads_through_its_own_handle() {
         use std::os::windows::fs::OpenOptionsExt;

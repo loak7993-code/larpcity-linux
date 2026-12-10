@@ -643,3 +643,101 @@ fn current_directory_and_disk_space() {
     assert!(available <= total);
     let _ = free;
 }
+
+/// `OVERLAPPED` on x64: `Internal`, `InternalHigh`, then the offset's two
+/// halves at byte 16 and the event at 24.
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset_low: u32,
+    offset_high: u32,
+    event: *mut c_void,
+}
+
+#[test]
+fn overlapped_reads_name_their_offset_and_leave_the_pointer() {
+    let kernel = Kernel::new();
+    let path = temp_dir("overlapped").join("file.bin");
+    std::fs::write(&path, b"header0000toc-data").unwrap();
+    let handle = open_file(&kernel, &path, GENERIC_READ, OPEN_EXISTING);
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+    let read_file: ReadFile = kernel.call("ReadFile");
+
+    // A plain read of the header moves the file pointer to 16.
+    assert_eq!(read_all(&kernel, handle, 10), b"header0000");
+
+    // An overlapped read at 0 must read at 0 even though the pointer is at
+    // 16 (the title's fiDevice pages ask this way after its own header
+    // read), and must leave the pointer at 16.
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset_low: 0,
+        offset_high: 0,
+        event: std::ptr::null_mut(),
+    };
+    let mut header = [0u8; 10];
+    let mut read = 0u32;
+    // SAFETY: a live handle, a buffer of that length, out-parameters, and a
+    // live OVERLAPPED naming offset 0.
+    let done = unsafe {
+        read_file(
+            handle,
+            header.as_mut_ptr(),
+            10,
+            &mut read,
+            &mut overlapped as *mut Overlapped as *mut c_void,
+        )
+    };
+    assert_ne!(done, 0, "overlapped ReadFile failed: {}", GetLastError());
+    assert_eq!(read, 10);
+    assert_eq!(&header, b"header0000");
+    assert_eq!(overlapped.internal_high, 10, "transferred count recorded");
+    // The pointer did not move: the next plain read continues after it.
+    assert_eq!(read_all(&kernel, handle, 8), b"toc-data");
+
+    // An overlapped read from a non-zero offset is positional too.
+    overlapped.offset_low = 6;
+    let mut tail = [0u8; 4];
+    // SAFETY: as above; offset 6 is inside the file.
+    let done = unsafe {
+        read_file(
+            handle,
+            tail.as_mut_ptr(),
+            4,
+            &mut read,
+            &mut overlapped as *mut Overlapped as *mut c_void,
+        )
+    };
+    assert_ne!(done, 0, "overlapped ReadFile failed: {}", GetLastError());
+    assert_eq!(&tail, b"0000");
+    // And the plain read still continues where it was (offset 18: EOF).
+    assert!(read_all(&kernel, handle, 4).is_empty());
+
+    close(&kernel, handle);
+}
+
+#[test]
+fn a_duplicate_read_does_not_disturb_the_handles_position() {
+    let kernel = Kernel::new();
+    let path = temp_dir("duplicate").join("file.bin");
+    let bytes: Vec<u8> = (0..64u8).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let handle = open_file(&kernel, &path, GENERIC_READ, OPEN_EXISTING);
+    assert_ne!(handle, INVALID_HANDLE_VALUE);
+
+    // DirectStorage's Linux path duplicates the facade's file and reads it
+    // positionally (`pread`); a read at 40 must leave the handle's own
+    // position at 0 for the title's next plain ReadFile.
+    let mut duplicate = larp_winapi::sys::duplicate_file(handle).expect("a duplicate of the file");
+    use std::os::unix::fs::FileExt;
+    let mut tail = [0u8; 4];
+    assert_eq!(duplicate.read_at(&mut tail, 40).unwrap(), 4);
+    assert_eq!(&tail, &bytes[40..44]);
+
+    assert_eq!(read_all(&kernel, handle, 4), bytes[0..4]);
+    assert_eq!(read_all(&kernel, handle, 4), bytes[4..8]);
+    close(&kernel, handle);
+}
