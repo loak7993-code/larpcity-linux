@@ -2552,6 +2552,37 @@ pub unsafe extern "win64" fn fiopen_wide(
 }
 
 // =====================================================================
+// Vectored exception handlers: the title's first-chance callbacks, run by
+// larp-win64's signal bridge.
+// =====================================================================
+
+/// `AddVectoredExceptionHandler`: registers a title handler. The title's
+/// pointers are Win64 code, which is the bridge's handler type; the token
+/// is the handle `RemoveVectoredExceptionHandler` takes back.
+pub unsafe extern "win64" fn AddVectoredExceptionHandler(
+    first: u32,
+    handler: *const core::ffi::c_void,
+) -> *mut core::ffi::c_void {
+    if handler.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the title passes a handler with the console's Win64 signature.
+    let handler: larp_win64::seh::dispatch::VectoredHandler =
+        unsafe { core::mem::transmute(handler) };
+    match larp_win64::seh::dispatch::add_vectored_exception_handler(first != 0, handler) {
+        Some(token) => token as *mut core::ffi::c_void,
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// `RemoveVectoredExceptionHandler`: removes the handler its token names.
+pub unsafe extern "win64" fn RemoveVectoredExceptionHandler(
+    handle: *mut core::ffi::c_void,
+) -> u32 {
+    larp_win64::seh::dispatch::remove_vectored_exception_handler(handle as usize) as u32
+}
+
+// =====================================================================
 // Export table
 // =====================================================================
 
@@ -2709,6 +2740,9 @@ pub fn export(name: &str) -> Option<usize> {
         "SetCurrentDirectoryW" => SetCurrentDirectoryW,
         "SetCurrentDirectoryA" => SetCurrentDirectoryA,
         "CloseHandle" => CloseHandle,
+        // kernel32 / kernelbase: first-chance exception handlers.
+        "AddVectoredExceptionHandler" => AddVectoredExceptionHandler,
+        "RemoveVectoredExceptionHandler" => RemoveVectoredExceptionHandler,
         // ucrtbase: streams.
         "_wfopen" => _wfopen,
         "_wfopen_s" => _wfopen_s,
@@ -2766,6 +2800,9 @@ fn thread_export(name: &str) -> Option<usize> {
         "GetProcessIdOfThread" => Some(thread::GetProcessIdOfThread as *const () as usize),
         "SetThreadAffinityMask" => Some(thread::SetThreadAffinityMask as *const () as usize),
         "SetThreadGroupAffinity" => Some(thread::SetThreadGroupAffinity as *const () as usize),
+        "SetThreadIdealProcessorEx" => {
+            Some(thread::SetThreadIdealProcessorEx as *const () as usize)
+        }
         "GetThreadPriority" => Some(thread::GetThreadPriority as *const () as usize),
         "SetThreadPriority" => Some(thread::SetThreadPriority as *const () as usize),
         "SetThreadDescription" => Some(thread::SetThreadDescription as *const () as usize),

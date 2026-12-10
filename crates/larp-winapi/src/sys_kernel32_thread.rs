@@ -18,7 +18,9 @@
 //!   `setpriority` (nice), and a thread name is the kernel's `comm`
 //!   (truncated to 15 bytes, as Linux does).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
 
 use crate::Win32::Foundation::{
     BOOL, E_NOTIMPL, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, FALSE, HANDLE, SetLastError,
@@ -50,6 +52,15 @@ pub struct GROUP_AFFINITY {
     pub Mask: usize,
     pub Group: u16,
     pub Reserved: [u16; 3],
+}
+
+/// `PROCESSOR_NUMBER`: a group and a processor in it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PROCESSOR_NUMBER {
+    pub Group: u16,
+    pub Number: u8,
+    pub Reserved: u8,
 }
 
 /// The thread a handle names: the pseudo handle, a handle, or a thread id.
@@ -294,6 +305,59 @@ pub extern "win64" fn SetThreadGroupAffinity(
                 Mask: old,
                 Group: 0,
                 Reserved: [0; 3],
+            }
+        };
+    }
+    TRUE
+}
+
+/// The ideal processor each thread was last told to prefer. Linux has no
+/// ideal-processor knob: the hint is recorded (so a later call reports the
+/// previous one) and the scheduler stays free to place the thread, which is
+/// what "ideal" means on Windows too.
+fn ideal_processors() -> &'static Mutex<HashMap<u32, u8>> {
+    static IDEALS: OnceLock<Mutex<HashMap<u32, u8>>> = OnceLock::new();
+    IDEALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `SetThreadIdealProcessorEx`: validates the processor against the host's
+/// topology, records the hint and reports the previous one.
+pub unsafe extern "win64" fn SetThreadIdealProcessorEx(
+    thread: HANDLE,
+    ideal: *const PROCESSOR_NUMBER,
+    previous: *mut PROCESSOR_NUMBER,
+) -> BOOL {
+    if ideal.is_null() {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let Some(tid) = thread_id(thread) else {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    // SAFETY: the caller passes a `PROCESSOR_NUMBER`.
+    let wanted = unsafe { *ideal };
+    let processors = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    // Linux reports one processor group; a number outside this host's
+    // processors is invalid, as it is on the host Windows runs on.
+    if wanted.Group != 0 || usize::from(wanted.Number) >= processors {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let mut ideals = ideal_processors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let old = ideals.insert(tid, wanted.Number).unwrap_or(0);
+    drop(ideals);
+    if !previous.is_null() {
+        // SAFETY: the caller passed room for a `PROCESSOR_NUMBER`.
+        unsafe {
+            *previous = PROCESSOR_NUMBER {
+                Group: 0,
+                Number: old,
+                Reserved: 0,
             }
         };
     }

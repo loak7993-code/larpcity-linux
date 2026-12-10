@@ -305,6 +305,7 @@ fn kernel32_export_table_answers_thread_names() {
         "GetCurrentThreadId",
         "SetThreadAffinityMask",
         "SetThreadGroupAffinity",
+        "SetThreadIdealProcessorEx",
         "GetThreadPriority",
         "SetThreadPriority",
         "SetThreadDescription",
@@ -317,4 +318,58 @@ fn kernel32_export_table_answers_thread_names() {
         let address = unsafe { GetProcAddress(module, symbol.as_ptr().cast()) };
         assert!(address.is_some(), "kernel32!{export} is not exported");
     }
+}
+
+/// `PROCESSOR_NUMBER`'s layout, spelled out here so the test checks the ABI
+/// the title's DLLs pass.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcessorNumber {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+#[test]
+fn thread_ideal_processor_ex_accepts_a_processor_and_remembers_it() {
+    use larp_winapi::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExA};
+
+    type SetIdeal =
+        unsafe extern "win64" fn(HANDLE, *const ProcessorNumber, *mut ProcessorNumber) -> BOOL;
+
+    let module =
+        unsafe { LoadLibraryExA(c"kernel32.dll".as_ptr().cast(), std::ptr::null_mut(), 0) };
+    assert!(!module.is_null());
+    let address =
+        unsafe { GetProcAddress(module, c"SetThreadIdealProcessorEx".as_ptr().cast()) }
+        .expect("kernel32!SetThreadIdealProcessorEx is not exported");
+    // SAFETY: the export has this signature.
+    let set: SetIdeal = unsafe { std::mem::transmute(address as usize) };
+
+    // `GetCurrentThread()`'s pseudo handle.
+    let me = (-2isize) as HANDLE;
+    let wanted = ProcessorNumber {
+        group: 0,
+        number: 0,
+        reserved: 0,
+    };
+    let mut previous = ProcessorNumber {
+        group: 1,
+        number: 9,
+        reserved: 0,
+    };
+    // SAFETY: the pseudo handle and two `PROCESSOR_NUMBER`s.
+    assert!(unsafe { set(me, &wanted, &mut previous) }.as_bool());
+    assert_eq!(previous.group, 0);
+    assert_eq!(previous.number, 0, "the hint starts at processor 0");
+
+    let bad = ProcessorNumber {
+        group: 0,
+        number: u8::MAX,
+        reserved: 0,
+    };
+    let mut ignored = ProcessorNumber::default();
+    // SAFETY: as above.
+    assert!(!unsafe { set(me, &bad, &mut ignored) }.as_bool());
+    assert_eq!(GetLastError(), 87, "ERROR_INVALID_PARAMETER");
 }

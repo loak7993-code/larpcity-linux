@@ -110,6 +110,8 @@ const MISSING: &[&str] = &[
 
 /// The extra entry points implemented beside the missing ones.
 const EXTRA: &[&str] = &[
+    "AddVectoredExceptionHandler",
+    "RemoveVectoredExceptionHandler",
     "AcquireSRWLockShared",
     "ReleaseSRWLockShared",
     "TryAcquireSRWLockExclusive",
