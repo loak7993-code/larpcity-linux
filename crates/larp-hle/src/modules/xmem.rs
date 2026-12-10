@@ -598,12 +598,11 @@ fn hooks() -> [usize; 2] {
         // Looked up once the title is mapped, which is before it runs.
         None => match crate::runtime::main_image() {
             Some(base) => *AT.get_or_init(|| {
-                use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
-                // SAFETY: a mapped image and a NUL-terminated name.
-                let at = unsafe {
-                    GetProcAddress(base as _, c"__XMemAllocationHooks__".as_ptr().cast())
-                }
-                .map_or(0, |f| f as usize);
+                // The HLE's `GetProcAddress`: the title image's exports are
+                // its PE export table's (the host's loader never saw it).
+                let at =
+                    super::kernel::GetProcAddress(base as *mut c_void, c"__XMemAllocationHooks__".as_ptr().cast())
+                        as usize;
                 tracing::debug!(found = at != 0, "xmem allocation hooks: looked up");
                 at
             }),

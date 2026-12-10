@@ -276,18 +276,23 @@ pub unsafe extern "win64" fn MultiByteToWideChar(
     if input.is_null() {
         return 0;
     }
-    let bytes: &[u8] = if input_length < 0 {
+    // `-1` means the input is NUL-terminated and the terminator is part of
+    // the transfer: the count includes it and the output buffer gets it.
+    let (bytes, terminated) = if input_length < 0 {
         // SAFETY: a NUL-terminated string by the contract.
-        unsafe { std::ffi::CStr::from_ptr(input.cast()) }.to_bytes()
+        (unsafe { std::ffi::CStr::from_ptr(input.cast()) }.to_bytes(), true)
     } else {
         // SAFETY: `input_length` readable bytes by the contract.
-        unsafe { core::slice::from_raw_parts(input, input_length as usize) }
+        (unsafe { core::slice::from_raw_parts(input, input_length as usize) }, false)
     };
     let Ok(text) = decode(bytes, flags) else {
         SetLastError(ERROR_NO_UNICODE_TRANSLATION);
         return 0;
     };
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    if terminated {
+        units.push(0);
+    }
     if output_length == 0 {
         return units.len() as i32;
     }
@@ -314,24 +319,29 @@ pub unsafe extern "win64" fn WideCharToMultiByte(
     if input.is_null() {
         return 0;
     }
-    let units: &[u16] = if input_length < 0 {
+    // `-1` means the input is NUL-terminated and the terminator is part of
+    // the transfer: the count includes it and the output buffer gets it.
+    let (units, terminated): (&[u16], bool) = if input_length < 0 {
         let mut len = 0usize;
         // SAFETY: a NUL-terminated string by the contract.
         while unsafe { *input.add(len) } != 0 {
             len += 1;
         }
         // SAFETY: `len` units precede the NUL.
-        unsafe { core::slice::from_raw_parts(input, len) }
+        (unsafe { core::slice::from_raw_parts(input, len) }, true)
     } else {
         // SAFETY: `input_length` readable units by the contract.
-        unsafe { core::slice::from_raw_parts(input, input_length as usize) }
+        (unsafe { core::slice::from_raw_parts(input, input_length as usize) }, false)
     };
     let text = String::from_utf16_lossy(units);
     if flags & WC_ERR_INVALID_CHARS != 0 && String::from_utf16(units).is_err() {
         SetLastError(ERROR_NO_UNICODE_TRANSLATION);
         return 0;
     }
-    let bytes = text.as_bytes();
+    let mut bytes = text.into_bytes();
+    if terminated {
+        bytes.push(0);
+    }
     if output_length == 0 {
         return bytes.len() as i32;
     }

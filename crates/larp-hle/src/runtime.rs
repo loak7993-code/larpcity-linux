@@ -220,3 +220,56 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
 }
+
+/// An export of a title image, by name, from its own PE export table: the
+/// title and its DLLs look each other's exports up the way Win32 does
+/// (`GetProcAddress` on their own module, `GetModuleHandle(NULL)` for the
+/// exe). `None` if the image has no such export or no export table.
+///
+/// The image is mapped with its sections at their relative virtual
+/// addresses, so an RVA is `base + rva`; its headers and export directory
+/// stay mapped while it is loaded.
+pub fn image_export(base: usize, name: &str) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `base` is a title image the loader mapped; every read below is
+    // inside that image's headers and export directory.
+    unsafe {
+        if (base as *const u16).read_unaligned() != 0x5a4d {
+            return None; // "MZ"
+        }
+        let nt = base + ((base + 0x3c) as *const u32).read_unaligned() as usize;
+        if (nt as *const u32).read_unaligned() != 0x0000_4550 {
+            return None; // "PE\0\0"
+        }
+        let optional = nt + 0x18;
+        let magic = (optional as *const u16).read_unaligned();
+        let directories = optional + if magic == 0x20b { 0x70 } else { 0x60 };
+        let export_rva = (directories as *const u32).read_unaligned() as usize;
+        if export_rva == 0 {
+            return None;
+        }
+        let directory = base + export_rva;
+        let functions = base + ((directory + 0x1c) as *const u32).read_unaligned() as usize;
+        let names = base + ((directory + 0x20) as *const u32).read_unaligned() as usize;
+        let ordinals = base + ((directory + 0x24) as *const u32).read_unaligned() as usize;
+        let count = ((directory + 0x18) as *const u32).read_unaligned() as usize;
+        for index in 0..count {
+            let name_rva = (names as *const u32).add(index).read_unaligned() as usize;
+            let at = base + name_rva;
+            let mut length = 0usize;
+            while (at as *const u8).add(length).read() != 0 {
+                length += 1;
+            }
+            // SAFETY: the name is NUL-terminated in the image's name table.
+            let candidate = core::slice::from_raw_parts(at as *const u8, length);
+            if candidate == name.as_bytes() {
+                let slot = (ordinals as *const u16).add(index).read_unaligned() as usize;
+                let rva = (functions as *const u32).add(slot).read_unaligned() as usize;
+                return (rva != 0).then_some(base + rva);
+            }
+        }
+        None
+    }
+}

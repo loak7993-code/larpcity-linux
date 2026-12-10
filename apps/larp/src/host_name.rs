@@ -127,8 +127,8 @@ mod imp {
     const ENTRY_FULL_NAME: usize = 0x48;
     const ENTRY_BASE_NAME: usize = 0x58;
 
-    type LockFn = unsafe extern "system" fn(u32, *mut u32, *mut usize) -> i32;
-    type UnlockFn = unsafe extern "system" fn(u32, usize) -> i32;
+    type LockFn = unsafe extern "win64" fn(u32, *mut u32, *mut usize) -> i32;
+    type UnlockFn = unsafe extern "win64" fn(u32, usize) -> i32;
 
     /// The loader lock, held while the entry's names are swapped, so that no
     /// other thread's loader call reads a half-written pair.

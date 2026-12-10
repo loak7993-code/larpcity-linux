@@ -154,6 +154,20 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
         module
     };
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        // A title image's exports are its own PE export table's: the title
+        // looks up `__XMemAllocationHooks__` this way, middleware its
+        // exports. A miss is a miss, not the host's symbol table.
+        if runtime::image_path(module as usize).is_some() {
+            if (name as usize) >= 0x1_0000 {
+                // SAFETY: not an ordinal, so a NUL-terminated name.
+                let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
+                if let Some(at) = runtime::image_export(module as usize, &name) {
+                    return at as *mut c_void;
+                }
+            }
+            host::set_last_error(ERROR_PROC_NOT_FOUND);
+            return std::ptr::null_mut();
+        }
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only. A miss

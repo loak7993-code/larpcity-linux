@@ -200,3 +200,34 @@ fn interface_versions_of_one_device_share_an_object() {
     let wrong: larp_winapi::core::Result<ID3D12Device2> = fence.cast();
     assert!(wrong.is_err());
 }
+
+/// `XMemVirtualAlloc` makes placeholder reservations and the title frees
+/// one with `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER` and a size: the range
+/// must stay reserved (a placeholder), not disappear or fail.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_placeholder_release_keeps_its_range_reserved() {
+    use larp_winapi::Win32::System::Memory::*;
+    // SAFETY: the test owns the range until the final VirtualFree.
+    unsafe {
+        let base = VirtualAlloc(
+            std::ptr::null(),
+            2 * 4096,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+        );
+        assert!(!base.is_null());
+        assert_eq!(
+            VirtualFree(base, 2 * 4096, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+            TRUE
+        );
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a live address in the range and a local structure.
+        assert_eq!(
+            VirtualQuery(base, &mut info, size_of_val(&info)),
+            size_of_val(&info)
+        );
+        assert_ne!(info.State, MEM_FREE, "the placeholder stays address space");
+        assert_eq!(VirtualFree(base, 0, MEM_RELEASE), TRUE);
+    }
+}

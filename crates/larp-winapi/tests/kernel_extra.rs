@@ -988,3 +988,68 @@ fn the_api_set_names_route_to_the_native_table() {
         );
     }
 }
+
+// =====================================================================
+// Code-page conversions
+// =====================================================================
+
+type MultiByteToWideChar =
+    unsafe extern "win64" fn(u32, u32, *const u8, i32, *mut u16, i32) -> i32;
+type WideCharToMultiByte =
+    unsafe extern "win64" fn(u32, u32, *const u16, i32, *mut u8, i32, *const u8, *mut i32) -> i32;
+
+const CP_UTF8: u32 = 65001;
+
+/// `cbMultiByte`/`cchWideChar` of -1 means "NUL-terminated, and the
+/// terminator is part of the transfer": the returned count includes it and
+/// the output buffer receives it. The title's device path conversion asks
+/// this way and reads the result as a C string, so a missing terminator
+/// leaves whatever the buffer held before on the end of the path.
+#[test]
+fn code_page_conversions_carry_the_terminator_for_minus_one() {
+    let wide_from_narrow: MultiByteToWideChar = load("MultiByteToWideChar");
+    let narrow_from_wide: WideCharToMultiByte = load("WideCharToMultiByte");
+    let input: &[u8] = b"G:/common.rpf\0";
+
+    // Size query includes the terminator.
+    // SAFETY: a NUL-terminated input and a null output asks for the length.
+    let needed = unsafe { wide_from_narrow(CP_UTF8, 0, input.as_ptr(), -1, std::ptr::null_mut(), 0) };
+    assert_eq!(needed, 14, "13 characters and the NUL");
+
+    let mut wide = vec![0xAAAAu16; 32];
+    // SAFETY: a NUL-terminated input and a buffer of 32 units.
+    let written = unsafe {
+        wide_from_narrow(CP_UTF8, 0, input.as_ptr(), -1, wide.as_mut_ptr(), wide.len() as i32)
+    };
+    assert_eq!(written, 14);
+    let expected: Vec<u16> = "G:/common.rpf".encode_utf16().chain([0]).collect();
+    assert_eq!(&wide[..written as usize], &expected[..]);
+    assert_eq!(wide[13], 0, "the terminator is written");
+
+    // An explicit length does not add one, and leaves the rest untouched.
+    let mut short = vec![0xAAAAu16; 32];
+    // SAFETY: 13 readable bytes and a buffer of 32 units.
+    let written = unsafe {
+        wide_from_narrow(CP_UTF8, 0, input.as_ptr(), 13, short.as_mut_ptr(), short.len() as i32)
+    };
+    assert_eq!(written, 13);
+    assert_eq!(short[13], 0xAAAA, "no terminator for an explicit length");
+
+    // The reverse direction has the same contract.
+    // SAFETY: a NUL-terminated wide input and a null output asks for the length.
+    let needed = unsafe {
+        narrow_from_wide(CP_UTF8, 0, expected.as_ptr(), -1, std::ptr::null_mut(), 0, std::ptr::null(), std::ptr::null_mut())
+    };
+    assert_eq!(needed, 14);
+    let mut narrow = vec![0xAAu8; 32];
+    // SAFETY: a NUL-terminated input and a buffer of 32 bytes.
+    let written = unsafe {
+        narrow_from_wide(
+            CP_UTF8, 0, expected.as_ptr(), -1, narrow.as_mut_ptr(), narrow.len() as i32,
+            std::ptr::null(), std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(written, 14);
+    assert_eq!(&narrow[..written as usize], input);
+    assert_eq!(narrow[13], 0, "the terminator is written");
+}

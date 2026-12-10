@@ -1958,7 +1958,10 @@ fn parse_hex_float(text: &str) -> Option<f64> {
 }
 
 /// The body of both `vsscanf` entry points.
-unsafe fn scan_into(input: &[u32], format: &[char], args: &mut Args) -> c_int {
+/// `wide_text`: the default width of `%c`/`%s`/`%[` output: a wide scanf
+/// writes wide text, a narrow one narrow text; `l` forces wide and `h`
+/// forces narrow in either (MSVC's `wscanf`/`scanf` split).
+unsafe fn scan_into(input: &[u32], format: &[char], wide_text: bool, args: &mut Args) -> c_int {
     let mut scanner = Scanner { input, position: 0 };
     let mut assigned: c_int = 0;
     let mut index = 0usize;
@@ -2115,7 +2118,11 @@ unsafe fn scan_into(input: &[u32], format: &[char], args: &mut Args) -> c_int {
             }
             'c' => {
                 let count = width.unwrap_or(1);
-                let wide = length == Length::Long || length == Length::Wide;
+                let wide = match length {
+                    Length::Long | Length::Wide => true,
+                    Length::Short | Length::Char => false,
+                    _ => wide_text,
+                };
                 let pointer = if suppress {
                     core::ptr::null_mut()
                 } else {
@@ -2143,7 +2150,11 @@ unsafe fn scan_into(input: &[u32], format: &[char], args: &mut Args) -> c_int {
                 }
             }
             's' => {
-                let wide = length == Length::Long || length == Length::Wide;
+                let wide = match length {
+                    Length::Long | Length::Wide => true,
+                    Length::Short | Length::Char => false,
+                    _ => wide_text,
+                };
                 let pointer = if suppress {
                     core::ptr::null_mut()
                 } else {
@@ -2220,7 +2231,11 @@ unsafe fn scan_into(input: &[u32], format: &[char], args: &mut Args) -> c_int {
                 } else {
                     unsafe { args.pointer::<c_void>() }
                 };
-                let wide = length == Length::Long || length == Length::Wide;
+                let wide = match length {
+                    Length::Long | Length::Wide => true,
+                    Length::Short | Length::Char => false,
+                    _ => wide_text,
+                };
                 let limit = width.unwrap_or(usize::MAX);
                 let mut written = 0usize;
                 while written < limit {
@@ -2302,7 +2317,9 @@ pub unsafe extern "win64" fn __stdio_common_vsscanf(
     if input.is_null() || format.is_null() {
         return -1;
     }
-    let input_len = if length == 0 {
+    // UCRT's `sscanf` passes `SIZE_MAX` (and some callers 0): the source
+    // is NUL-terminated then, not a `length`-byte buffer.
+    let input_len = if length == 0 || length == usize::MAX {
         unsafe { crate::sys_msvcrt::sys_msvcrt_string::narrow_len(input) }
     } else {
         length
@@ -2312,7 +2329,7 @@ pub unsafe extern "win64" fn __stdio_common_vsscanf(
     let format_bytes = unsafe { core::slice::from_raw_parts(format as *const u8, format_len) };
     let input: Vec<u32> = input_bytes.iter().map(|&byte| u32::from(byte)).collect();
     let mut cursor = Args { pointer: args };
-    unsafe { scan_into(&input, &narrow_chars(format_bytes), &mut cursor) }
+    unsafe { scan_into(&input, &narrow_chars(format_bytes), false, &mut cursor) }
 }
 
 /// `int __stdio_common_vswscanf(unsigned __int64 options, const wchar_t *input,
@@ -2332,7 +2349,9 @@ pub unsafe extern "win64" fn __stdio_common_vswscanf(
     if input.is_null() || format.is_null() {
         return -1;
     }
-    let input_len = if length == 0 {
+    // UCRT's `swscanf` passes `SIZE_MAX` (and some callers 0): the source
+    // is NUL-terminated then, not a `length`-unit buffer.
+    let input_len = if length == 0 || length == usize::MAX {
         unsafe { crate::sys_msvcrt::sys_msvcrt_string::wide_len(input) }
     } else {
         length
@@ -2344,5 +2363,58 @@ pub unsafe extern "win64" fn __stdio_common_vswscanf(
         .map(|character| character.unwrap_or('\u{fffd}') as u32)
         .collect();
     let mut cursor = Args { pointer: args };
-    unsafe { scan_into(&decoded, &wide_chars(format_units), &mut cursor) }
+    unsafe { scan_into(&decoded, &wide_chars(format_units), true, &mut cursor) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `sscanf` reaches `__stdio_common_vsscanf` with `SIZE_MAX` as the
+    /// length (and 0 seen from other callers): both mean "NUL-terminated".
+    /// Treating the sentinel as a buffer size made a `Vec` of it: the
+    /// title's `[VERSION_NUMBER]` parse aborted with a capacity overflow.
+    #[test]
+    fn vsscanf_takes_the_size_max_length_as_nul_terminated() {
+        let input = b"[VERSION_NUMBER]\0";
+        let format = b"%s\0";
+        let mut out = [0u8; 32];
+        let mut args = [out.as_mut_ptr() as u64];
+        // SAFETY: NUL-terminated input/format, and a one-slot flat va_list
+        // holding the `%s` destination.
+        let scanned = unsafe {
+            __stdio_common_vsscanf(
+                0,
+                input.as_ptr().cast(),
+                usize::MAX,
+                format.as_ptr().cast(),
+                std::ptr::null_mut(),
+                args.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(scanned, 1);
+        assert_eq!(&out[..16], b"[VERSION_NUMBER]");
+        assert_eq!(out[16], 0);
+
+        // The wide form has the same sentinel handling.
+        let wide_input: Vec<u16> = "[VERSION_NUMBER]".encode_utf16().chain([0]).collect();
+        let wide_format: Vec<u16> = "%s".encode_utf16().chain([0]).collect();
+        let mut wide_out = [0u16; 32];
+        let mut wide_args = [wide_out.as_mut_ptr() as u64];
+        // SAFETY: NUL-terminated inputs and a one-slot flat va_list.
+        let scanned = unsafe {
+            __stdio_common_vswscanf(
+                0,
+                wide_input.as_ptr(),
+                usize::MAX,
+                wide_format.as_ptr(),
+                std::ptr::null_mut(),
+                wide_args.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(scanned, 1);
+        let written: Vec<u16> = wide_out[..16].to_vec();
+        assert_eq!(String::from_utf16(&written).unwrap(), "[VERSION_NUMBER]");
+        assert_eq!(wide_out[16], 0);
+    }
 }

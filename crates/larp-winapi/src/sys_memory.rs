@@ -30,6 +30,14 @@ pub const MEM_PRIVATE: PAGE_TYPE = 0x20000;
 pub const MEM_MAPPED: PAGE_TYPE = 0x40000;
 pub const MEM_RESET: VIRTUAL_ALLOCATION_TYPE = 0x80000;
 pub const MEM_IMAGE: PAGE_TYPE = 0x100_0000;
+/// With `MEM_RELEASE`, keeps the released placeholder in the address space.
+pub const MEM_PRESERVE_PLACEHOLDER: VIRTUAL_FREE_TYPE = 0x0000_0002;
+/// With `MEM_RELEASE`, joins the placeholders the range tiles.
+pub const MEM_COALESCE_PLACEHOLDERS: VIRTUAL_FREE_TYPE = 0x0000_0001;
+/// A reservation a view can replace later (`XMemVirtualAlloc`'s pools).
+pub const MEM_RESERVE_PLACEHOLDER: VIRTUAL_ALLOCATION_TYPE = 0x0004_0000;
+/// With `VirtualAlloc`, replaces a placeholder's range with the allocation.
+pub const MEM_REPLACE_PLACEHOLDER: VIRTUAL_ALLOCATION_TYPE = 0x0000_4000;
 
 pub const PAGE_NOACCESS: PAGE_PROTECTION_FLAGS = 0x01;
 pub const PAGE_READONLY: PAGE_PROTECTION_FLAGS = 0x02;
@@ -361,6 +369,20 @@ pub unsafe fn VirtualFree(
     dwfreetype: VIRTUAL_FREE_TYPE,
 ) -> BOOL {
     if dwfreetype & MEM_RELEASE != 0 {
+        // `XMemVirtualAlloc` makes placeholder reservations, and the title
+        // frees one with `MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER` (and a
+        // size, which the console takes): the range stays address space, so
+        // the placeholder stays where the `VirtualAlloc2` face put it. Only
+        // whether anything is mapped there is checked here.
+        if dwfreetype & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 {
+            let address = lpaddress as usize;
+            let mapped = mapping_at_or_after(address).is_some_and(|mapping| mapping.start <= address);
+            if !mapped {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            return TRUE;
+        }
         let mut reservations = reservations().lock().unwrap_or_else(|e| e.into_inner());
         let Some(index) = reservations
             .iter()

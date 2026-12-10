@@ -74,7 +74,7 @@ pub fn resetting() {
     unsafe {
         let current = &*(address as *const AtomicU64);
         if current.load(Ordering::Acquire) == desired { return; }
-        let settings: extern "system" fn() -> *mut u8 = std::mem::transmute(base + 0x0504_c1b0);
+        let settings: extern "win64" fn() -> *mut u8 = std::mem::transmute(base + 0x0504_c1b0);
         let settings = settings();
         if settings.is_null() { return; }
         (settings.add(0x1ec) as *mut u32).write_unaligned(stage.0);
