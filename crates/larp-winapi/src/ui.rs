@@ -678,6 +678,57 @@ pub unsafe fn GetMessageW(
     }
 }
 
+/// `PeekMessageW`'s flag: leave the message in the queue.
+pub const PM_NOREMOVE: u32 = 0;
+/// `PeekMessageW`'s flag: take the message out of the queue.
+pub const PM_REMOVE: u32 = 1;
+
+/// Takes the next posted message without waiting, if one matches.
+///
+/// The ANSI message sets (`ext-ms-win-rtcore-ntuser-message-*`) answer
+/// `PeekMessageA` through this one: the facade's `MSG` carries no text.
+///
+/// # Safety
+/// `message` must be a writable `MSG`.
+pub unsafe fn PeekMessageW(
+    message: *mut MSG,
+    hwnd: Option<HWND>,
+    filter_min: u32,
+    filter_max: u32,
+    remove: u32,
+) -> BOOL {
+    if message.is_null() {
+        return FALSE;
+    }
+    let _ = hwnd;
+    let (queue_lock, _) = queue();
+    let mut queue = queue_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted = |code: u32| {
+        (filter_min == 0 && filter_max == 0) || (filter_min..=filter_max).contains(&code)
+    };
+    let Some(index) = queue.iter().position(|&(_, code, _, _)| wanted(code)) else {
+        return FALSE;
+    };
+    let (window, code, wparam, lparam) = if remove == PM_REMOVE {
+        queue.remove(index).unwrap_or((0, 0, 0, 0))
+    } else {
+        queue[index]
+    };
+    drop(queue);
+    // SAFETY: the caller's out pointer (checked above).
+    unsafe {
+        *message = MSG {
+            hwnd: HWND(window as *mut core::ffi::c_void),
+            message: code,
+            wParam: WPARAM(wparam),
+            lParam: LPARAM(lparam),
+            time: 0,
+            pt: POINT::default(),
+        }
+    };
+    TRUE
+}
+
 /// Translates key messages into character messages (nothing here).
 ///
 /// # Safety

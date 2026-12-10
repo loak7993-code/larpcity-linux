@@ -241,11 +241,14 @@ fn builtin_dlls_answer_through_load_library() {
     // SAFETY: a valid module and a NUL-terminated name.
     let address = unsafe { GetProcAddress(kernel, missing.as_ptr() as *const u8) };
     assert!(address.is_none());
-    // The same pseudo module answers the narrow entry, in any case.
+    // The same native table answers the narrow entry, in any case (each DLL
+    // has its own pseudo handle now that ordinals need the DLL identity).
     let name = CString::new("KERNELBASE.DLL").unwrap();
     // SAFETY: a NUL-terminated name.
     let base = unsafe { LoadLibraryExA(name.as_ptr() as *const u8, std::ptr::null_mut(), 0) };
-    assert_eq!(base, kernel);
+    assert!(!base.is_null());
+    assert_ne!(base, kernel);
+    assert!(export(base, "CreateFileW") != 0);
     // SAFETY: a handle this test loaded (the built-in table has nothing to release).
     assert_eq!(FreeLibrary(kernel), TRUE);
     // An API-set name larp-hle forwards maps to the same table.

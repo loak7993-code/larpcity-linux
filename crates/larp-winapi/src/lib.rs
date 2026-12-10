@@ -58,9 +58,28 @@ mod audio_sink;
 #[cfg(not(windows))]
 mod sys_kernel32;
 #[cfg(not(windows))]
+mod sys_kernel32_extra;
+#[cfg(not(windows))]
+mod sys_msvcrt;
+#[cfg(not(windows))]
+mod sys_vcruntime;
+#[cfg(not(windows))]
 mod sys_kernel32_path;
 #[cfg(not(windows))]
 mod sys_xaudio2;
+// The networking, crypto, media and window API sets. The first three are
+// POSIX-socket/`getrandom` implementations and are Linux-only; the window
+// wrappers ride this crate's own `ui` module and are portable.
+#[cfg(not(windows))]
+mod sys_ntuser;
+#[cfg(not(windows))]
+mod sys_winhttp;
+#[cfg(target_os = "linux")]
+mod sys_bcrypt;
+#[cfg(target_os = "linux")]
+mod sys_mf;
+#[cfg(target_os = "linux")]
+mod sys_net;
 
 /// Linux-only helpers: the objects behind the Win32 handles.
 #[cfg(not(windows))]

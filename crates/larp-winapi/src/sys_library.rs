@@ -11,12 +11,17 @@
 //!
 //! A fixed set of Windows DLL names has no ELF counterpart but is answered
 //! natively: `kernel32.dll`, `kernelbase.dll`, `ucrtbase.dll`, `msvcp140.dll`,
-//! `xaudio2_9.dll` and the API-set names larp-hle forwards to the host. They
-//! resolve to a pseudo module handle whose `GetProcAddress` reads the export
-//! tables in [`crate::sys_kernel32`] and [`crate::sys_xaudio2`]; everything
-//! else stays on `dlopen`.
+//! `xaudio2_9.dll`, the networking, crypto, media and window API sets, and
+//! the API-set names larp-hle forwards to the host. Each one resolves to its
+//! own pseudo module handle (a small non-null value, never a `dlopen` handle,
+//! which is a mapped address): `GetProcAddress` maps the handle back to the
+//! DLL name, so a per-DLL name table and a per-DLL ordinal table can be
+//! consulted, and ordinals (`MAKEINTRESOURCE(n)`) work. Everything else
+//! stays on `dlopen`.
 
 #![allow(non_camel_case_types, non_upper_case_globals, dead_code)]
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
 use crate::Win32::Foundation::{
     BOOL, FALSE, FARPROC, HANDLE, HMODULE, PCSTR, PCWSTR, SetLastError, TRUE,
 };
@@ -24,10 +29,56 @@ use crate::Win32::Foundation::{
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
-/// The pseudo module handle the built-in exports answer under: small and
-/// non-null, so it can never collide with a `dlopen` handle (a mapped
+/// Pseudo module handles live in `[BUILTIN_BASE, BUILTIN_LIMIT)`: small and
+/// non-null, so they can never collide with a `dlopen` handle (a mapped
 /// address).
-const BUILTIN_MODULE: usize = 0x10;
+const BUILTIN_BASE: usize = 0x1000;
+const BUILTIN_LIMIT: usize = 0x10000;
+
+/// The lower-case base name of a Windows DLL path (`C:\Windows\System32\
+/// Kernel32.dll` becomes `kernel32.dll`): the identity a pseudo handle keeps.
+fn base_name(name: &str) -> String {
+    name.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+}
+
+/// The registered built-in DLL names: a stable index per name, so a pseudo
+/// handle survives repeated loads of the same DLL.
+fn registry() -> &'static Mutex<Vec<String>> {
+    static REGISTRY: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn registry_locked() -> MutexGuard<'static, Vec<String>> {
+    registry().lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// The pseudo module handle for a built-in DLL name: `0x1000 + index`, with
+/// the index stable for the lifetime of the process.
+fn handle_for(name: &str) -> HMODULE {
+    let base = base_name(name);
+    let mut names = registry_locked();
+    let index = match names.iter().position(|known| *known == base) {
+        Some(index) => index,
+        None => {
+            names.push(base);
+            names.len() - 1
+        }
+    };
+    (BUILTIN_BASE + index) as HMODULE
+}
+
+/// The DLL name a pseudo module handle names, if it is one of ours.
+fn name_for(module: HMODULE) -> Option<String> {
+    let value = module as usize;
+    if !(BUILTIN_BASE..BUILTIN_LIMIT).contains(&value) {
+        return None;
+    }
+    let index = value - BUILTIN_BASE;
+    registry_locked().get(index).cloned()
+}
 
 /// Whether `name` is answered by the native export table instead of
 /// `dlopen`: the Windows DLLs larp-hle forwards to the host, whose functions
@@ -37,11 +88,7 @@ const BUILTIN_MODULE: usize = 0x10;
 /// API-set names match by family prefix: on Windows they are forwarders to
 /// the same kernel32/ucrtbase functions.
 fn builtin(name: &str) -> bool {
-    let base = name
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(name)
-        .to_ascii_lowercase();
+    let base = base_name(name);
     matches!(
         base.as_str(),
         "kernel32.dll"
@@ -61,24 +108,50 @@ fn builtin(name: &str) -> bool {
         "api-ms-win-core-processenvironment-",
         "api-ms-win-core-xaudio2-",
         "api-ms-win-xaudio2-",
-        "api-ms-win-crt-stdio-",
-        "api-ms-win-crt-filesystem-",
-        "api-ms-win-crt-time-",
+        // Every CRT API set forwards to ucrtbase on Windows, and every one
+        // of them is answered by the native CRT table.
+        "api-ms-win-crt-",
+        // The C++ runtime and STL DLLs: their exports are the native
+        // vcruntime/msvcp tables (or named traps where not modelled).
+        "vcruntime140",
+        "msvcp140",
+        "msvcp_win",
+        // System DLLs whose functions the native tables answer.
+        "bcrypt",
+        "bcryptprimitives",
+        "crypt32",
+        "ncrypt",
+        "ole32",
+        "oleaut32",
+        "advapi32",
+        "user32",
+        "combase",
+        "ntdll",
+        "dbghelp",
+        "winhttp",
+        "iphlpapi",
+        "cabinet",
+        "avrt",
+        "mfplat",
+        "mfreadwrite",
+        "ws2_32",
+        // The window, message and input API sets the host stands in for.
+        "ext-ms-win-rtcore-",
     ]
     .iter()
     .any(|prefix| base.starts_with(prefix))
 }
 
-/// Whether `module` is the pseudo handle that names the native export
+/// Whether `module` is one of the pseudo handles naming the native export
 /// tables (not a `dlopen` handle: it must never reach `dlsym`/`dlclose`).
 pub fn is_builtin_module(module: HMODULE) -> bool {
-    module as usize == BUILTIN_MODULE
+    name_for(module).is_some()
 }
 
 /// Loads by Windows name: the built-in table first, then `dlopen`.
 fn load(name: &str) -> HMODULE {
     if builtin(name) {
-        return BUILTIN_MODULE as HMODULE;
+        return handle_for(name);
     }
     let module = open(name, c::RTLD_NOW);
     if module.is_null() {
@@ -261,14 +334,18 @@ pub mod sys {
             return None;
         }
         // `MAKEINTRESOURCE(n)` passes the ordinal as the pointer: there is no
-        // string to read. The built-in tables are by name, except XAudio2's
-        // ordinal 1, which is `XAudio2Create` (as xaudio2_9.dll exports it).
+        // string to read. Each built-in DLL has its own ordinal table
+        // (`ws2_32.dll!#115` is `WSASend`); XAudio2's ordinal 1 is
+        // `XAudio2Create`, as xaudio2_9.dll exports it.
         if (lpprocname as usize) < 0x10000 {
-            let address = if hmodule as usize == BUILTIN_MODULE {
-                crate::sys_xaudio2::export_ordinal(lpprocname as usize)
-            } else {
-                None
-            };
+            let address = name_for(hmodule).and_then(|dll| {
+                let base = base_name(&dll);
+                if base.starts_with("xaudio2") {
+                    crate::sys_xaudio2::export_ordinal(lpprocname as usize)
+                } else {
+                    crate::sys_kernel32::export_ordinal(&base, lpprocname as u32)
+                }
+            });
             if address.is_none() {
                 SetLastError(ERROR_PROC_NOT_FOUND);
             }
@@ -280,9 +357,8 @@ pub mod sys {
             });
         }
         let name = narrow_to_string(lpprocname)?;
-        if hmodule as usize == BUILTIN_MODULE {
-            let address = crate::sys_kernel32::export(&name)
-                .or_else(|| crate::sys_xaudio2::export(&name));
+        if let Some(dll) = name_for(hmodule) {
+            let address = crate::sys_kernel32::export_for(&dll, &name);
             if address.is_none() {
                 SetLastError(ERROR_PROC_NOT_FOUND);
             }
@@ -323,7 +399,7 @@ pub mod sys {
             return core::ptr::null_mut();
         };
         if builtin(&name) {
-            return BUILTIN_MODULE as HMODULE;
+            return handle_for(&name);
         }
         open(&name, c::RTLD_NOW | c::RTLD_NOLOAD)
     }
@@ -337,7 +413,7 @@ pub mod sys {
             None => main_module(),
             Some(name) => {
                 if builtin(&name) {
-                    return BUILTIN_MODULE as HMODULE;
+                    return handle_for(&name);
                 }
                 open(&name, c::RTLD_NOW | c::RTLD_NOLOAD)
             }
@@ -414,8 +490,9 @@ pub mod sys {
         if hlibmodule.is_null() {
             return FALSE;
         }
-        // The built-in table is not a dlopen handle: nothing to release.
-        if hlibmodule as usize == BUILTIN_MODULE {
+        // The built-in pseudo handles are not dlopen handles: nothing to
+        // release (a repeat load of the same DLL keeps its index).
+        if is_builtin_module(hlibmodule) {
             return TRUE;
         }
         // SAFETY: a handle from LoadLibrary.
@@ -495,5 +572,61 @@ pub mod win {
         let name = lpprocname.param().unwrap_or(CorePCSTR::null());
         // SAFETY: the caller passed a symbol name.
         unsafe { sys::GetProcAddress(hmodule, name.0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every DLL family the loader hands to the native tables: a name in
+    /// one of these must never reach `dlopen`.
+    #[test]
+    fn the_native_dll_families_are_built_in() {
+        for name in [
+            "kernel32.dll",
+            "kernelbase.dll",
+            "ucrtbase.dll",
+            "api-ms-win-crt-string-l1-1-0.dll",
+            "api-ms-win-crt-math-l1-1-0.dll",
+            "api-ms-win-crt-heap-l1-1-0.dll",
+            "api-ms-win-crt-convert-l1-1-0.dll",
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "api-ms-win-crt-utility-l1-1-0.dll",
+            "api-ms-win-crt-locale-l1-1-0.dll",
+            "api-ms-win-core-synch-l1-1-0.dll",
+            "api-ms-win-core-processthreads-l1-1-0.dll",
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "msvcp140.dll",
+            "msvcp140_1.dll",
+            // The networking, crypto, media and window tables.
+            "ws2_32.dll",
+            "winhttp.dll",
+            "bcrypt.dll",
+            "mfplat.dll",
+            "mfreadwrite.dll",
+            "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll",
+            "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll",
+        ] {
+            assert!(builtin(name), "{name} must be answered natively");
+        }
+        assert!(!builtin("libm.so.6"), "real libraries still go to dlopen");
+    }
+
+    /// Each built-in DLL keeps its own handle, so an ordinal lookup can name
+    /// the DLL whose ordinal table to consult.
+    #[test]
+    fn each_builtin_dll_has_its_own_handle() {
+        let kernel = handle_for("kernel32.dll");
+        let ws2 = handle_for("ws2_32.dll");
+        let winhttp = handle_for("WinHttp.dll");
+        assert_ne!(kernel, ws2);
+        assert_ne!(ws2, winhttp);
+        assert_eq!(ws2, handle_for("ws2_32.dll"));
+        assert_eq!(winhttp, handle_for("WINHTTP.DLL"));
+        assert!(is_builtin_module(kernel));
+        assert!(is_builtin_module(ws2));
+        assert!(!is_builtin_module(core::ptr::null_mut()));
     }
 }

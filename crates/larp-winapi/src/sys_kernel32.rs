@@ -2509,6 +2509,91 @@ pub unsafe extern "win64" fn fiopen_wide(
 // Export table
 // =====================================================================
 
+/// The address of `name` in the export table of the built-in DLL `dll`.
+///
+/// Each DLL keeps its own table: `ws2_32.dll!socket` must not answer a
+/// `kernel32.dll!socket` lookup. The kernel32/kernelbase tables (and the
+/// XAudio2 ordinal table) remain the fallback for names that live there.
+pub fn export_for(dll: &str, name: &str) -> Option<usize> {
+    let base = dll
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(dll)
+        .to_ascii_lowercase();
+    if base.starts_with("ws2_32") {
+        return net_export(name);
+    }
+    if base.starts_with("winhttp") {
+        return crate::sys_winhttp::export(name);
+    }
+    if base.starts_with("bcrypt") || base.starts_with("ncrypt") {
+        return bcrypt_export(name);
+    }
+    if base.starts_with("mfplat") || base.starts_with("mfreadwrite") {
+        return mf_export(name);
+    }
+    if base.starts_with("ext-ms-win-rtcore-ntuser") {
+        return crate::sys_ntuser::export(name);
+    }
+    export(name).or_else(|| crate::sys_xaudio2::export(name))
+}
+
+/// The address of `ordinal` in the export table of the built-in DLL `dll`.
+///
+/// Only the DLLs with a public ordinal table have one (Winsock here; XAudio2
+/// is answered directly by [`crate::sys_library`] for its ordinal 1).
+pub fn export_ordinal(dll: &str, ordinal: u32) -> Option<usize> {
+    let base = dll
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(dll)
+        .to_ascii_lowercase();
+    if base.starts_with("ws2_32") {
+        return net_export_ordinal(ordinal);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn net_export(name: &str) -> Option<usize> {
+    crate::sys_net::export(name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn net_export(_name: &str) -> Option<usize> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn net_export_ordinal(ordinal: u32) -> Option<usize> {
+    crate::sys_net::export_ordinal(ordinal)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn net_export_ordinal(_ordinal: u32) -> Option<usize> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn bcrypt_export(name: &str) -> Option<usize> {
+    crate::sys_bcrypt::export(name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bcrypt_export(_name: &str) -> Option<usize> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn mf_export(name: &str) -> Option<usize> {
+    crate::sys_mf::export(name)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mf_export(_name: &str) -> Option<usize> {
+    None
+}
+
 /// The address of the export `name` in this table, if it is one of ours.
 ///
 /// `GetProcAddress` (in [`crate::Win32::library`]) transmutes the result to
@@ -2522,6 +2607,12 @@ pub fn export(name: &str) -> Option<usize> {
                 _ => None,
             }
         };
+    }
+    if let Some(address) = crate::sys_msvcrt::export(name)
+        .or_else(|| crate::sys_vcruntime::export(name))
+        .or_else(|| crate::sys_kernel32_extra::export(name))
+    {
+        return Some(address);
     }
     exports!(name, {
         // kernel32 / kernelbase: files.
