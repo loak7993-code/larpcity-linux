@@ -492,6 +492,100 @@ fn fill_vtable(slots: *mut usize) {
     }
 }
 
+/// Whether the bring-up switch is on: MSVC's iostream objects are
+/// constructed and used, but their full layout and formatting are not
+/// modelled. The constructors leave the object alone, `init`/`clear`/
+/// `setstate` touch only the documented `_Mystrbuf`/`_Mystate` slots, and
+/// the insertion/extraction operators return the stream, so a title that
+/// only logs through them continues (`LARP_APPROX_IOSTREAM=1`).
+fn approx_iostream() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_APPROX_IOSTREAM").is_some_and(|v| v != "0"))
+}
+
+/// A constructor: the object is left as the caller made it, and `this` is
+/// returned in RAX as a destructor/constructor body may.
+unsafe extern "win64" fn ios_constructor(this: *mut u8) -> *mut u8 {
+    this
+}
+
+unsafe extern "win64" fn ios_destructor(_this: *mut u8) {}
+
+/// `basic_ios::init(buf, narrow)`: the one field the documented layout can
+/// place is `_Mystrbuf`, after `ios_base`'s vftable, `_Stdstr`, `_Mystate`,
+/// `_Except` and `_Ploc`.
+unsafe extern "win64" fn ios_init(this: *mut u8, buffer: *mut u8, _narrow: u8) {
+    if !this.is_null() {
+        // SAFETY: an ios_base/basic_ios of the documented x64 layout.
+        unsafe { *(this.add(0x20) as *mut *mut u8) = buffer };
+    }
+}
+
+unsafe extern "win64" fn ios_clear(this: *mut u8, state: u32, _throw: u8) {
+    if !this.is_null() {
+        // SAFETY: `_Mystate` at 0x10 in `ios_base`.
+        unsafe { *(this.add(0x10) as *mut u32) = state };
+    }
+}
+
+unsafe extern "win64" fn ios_setstate(this: *mut u8, state: u32, _throw: u8) {
+    if !this.is_null() {
+        // SAFETY: `_Mystate` at 0x10 in `ios_base`.
+        unsafe {
+            let at = this.add(0x10) as *mut u32;
+            *at |= state;
+        }
+    }
+}
+
+unsafe extern "win64" fn ios_good(_this: *const u8) -> u8 {
+    1
+}
+
+/// `operator<<`, `operator>>` and `flush` return the stream they were given.
+unsafe extern "win64" fn stream_operator(this: *mut u8) -> *mut u8 {
+    this
+}
+
+fn approx_iostream_export(name: &str) -> Option<usize> {
+    if !approx_iostream() {
+        return None;
+    }
+    let address = match name {
+        n if n.starts_with("??0?$basic_ios@")
+            || n.starts_with("??0?$basic_iostream@")
+            || n.starts_with("??0?$basic_istream@")
+            || n.starts_with("??0?$basic_ostream@")
+            || n.starts_with("??0ios_base@") =>
+        {
+            ios_constructor as *const () as usize
+        }
+        n if n.starts_with("??0?$basic_streambuf@") => ios_constructor as *const () as usize,
+        n if n.starts_with("??1?$basic_ios@")
+            || n.starts_with("??1?$basic_iostream@")
+            || n.starts_with("??1?$basic_istream@")
+            || n.starts_with("??1?$basic_ostream@")
+            || n.starts_with("??1ios_base@")
+            || n.starts_with("??1?$basic_streambuf@") =>
+        {
+            ios_destructor as *const () as usize
+        }
+        n if n.starts_with("?_Init@?$basic_streambuf@") => ios_destructor as *const () as usize,
+        n if n.starts_with("?init@?$basic_ios@") => ios_init as *const () as usize,
+        n if n.starts_with("?clear@?$basic_ios@") => ios_clear as *const () as usize,
+        n if n.starts_with("?setstate@?$basic_ios@") => ios_setstate as *const () as usize,
+        n if n.starts_with("?good@ios_base@") => ios_good as *const () as usize,
+        n if n.starts_with("??6?$basic_ostream@")
+            || n.starts_with("??5?$basic_istream@")
+            || n.starts_with("?flush@?$basic_ostream@") =>
+        {
+            stream_operator as *const () as usize
+        }
+        _ => return None,
+    };
+    Some(address)
+}
+
 static mut IOS_BASE_VTABLE: [usize; 32] = [0; 32];
 static IOS_BASE_VTABLE_INIT: Once = Once::new();
 static mut BASIC_IOS_NARROW_VTABLE: [usize; 32] = [0; 32];
@@ -720,6 +814,9 @@ traps! {
 
 /// The address of the msvcp140 export `name`, if this module answers it.
 pub(crate) fn export(name: &str) -> Option<usize> {
+    if let Some(address) = approx_iostream_export(name) {
+        return Some(address);
+    }
     let address = match name {
         // --- implemented -------------------------------------------------
         // Mutexes: the caller's storage holds one pointer to a host mutex.
