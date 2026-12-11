@@ -225,6 +225,245 @@ unsafe extern "win64" fn ctype_widen(_this: *const c_void, value: i8) -> u16 {
 }
 
 // ---------------------------------------------------------------------
+// basic_streambuf accessors.
+//
+// MSVC's `basic_streambuf<_Elem, _Traits>` (x64, `_CRT_PACKING` 8) is
+// derived from nothing but its own vftable and stores *pointers to* the
+// buffer pointers, so a derived class can share them with arrays of its
+// own. The layout (stl/inc/streambuf, private members in declaration
+// order):
+//
+//   0x00 vftable
+//   0x08 _Gfirst   _Elem*   beginning of the read buffer
+//   0x10 _Pfirst   _Elem*   beginning of the write buffer
+//   0x18 _IGfirst  _Elem**  pointer to _Gfirst
+//   0x20 _IPfirst  _Elem**  pointer to _Pfirst
+//   0x28 _Gnext    _Elem*   current position in the read buffer
+//   0x30 _Pnext    _Elem*   current position in the write buffer
+//   0x38 _IGnext   _Elem**  pointer to _Gnext
+//   0x40 _IPnext   _Elem**  pointer to _Pnext
+//   0x48 _Gcount   int      length of the read buffer
+//   0x4c _Pcount   int      length of the write buffer
+//   0x50 _IGcount  int*     pointer to _Gcount
+//   0x58 _IPcount  int*     pointer to _Pcount
+//   0x60 _Plocale  locale*  imbued locale
+//
+// `_Init` points each indirect member at its inline slot. An object whose
+// indirect member is null was not initialized by the STL (a zeroed static,
+// say); the inline slot is then used directly, so the accessors still name
+// the same storage instead of dereferencing null.
+
+const SB_GFIRST: usize = 0x08;
+const SB_PFIRST: usize = 0x10;
+const SB_IGFIRST: usize = 0x18;
+const SB_IPFIRST: usize = 0x20;
+const SB_GNEXT: usize = 0x28;
+const SB_PNEXT: usize = 0x30;
+const SB_IGNEXT: usize = 0x38;
+const SB_IPNEXT: usize = 0x40;
+const SB_GCOUNT: usize = 0x48;
+const SB_PCOUNT: usize = 0x4c;
+const SB_IGCOUNT: usize = 0x50;
+const SB_IPCOUNT: usize = 0x58;
+
+/// The indirect member at `pointer_at`, or the inline slot at `slot_at`
+/// when the object never ran `_Init`.
+unsafe fn sb_pointer(this: *mut u8, pointer_at: usize, slot_at: usize) -> *mut *mut c_char {
+    // SAFETY: the caller passes a streambuf of the layout above.
+    let indirect = unsafe { *(this.add(pointer_at) as *const *mut *mut c_char) };
+    if indirect.is_null() {
+        // SAFETY: the inline slot is storage of the same type.
+        unsafe { this.add(slot_at) as *mut *mut c_char }
+    } else {
+        indirect
+    }
+}
+
+/// The count member behind an indirect one (same fallback).
+unsafe fn sb_count(this: *mut u8, pointer_at: usize, slot_at: usize) -> *mut i32 {
+    // SAFETY: as above.
+    let indirect = unsafe { *(this.add(pointer_at) as *const *mut i32) };
+    if indirect.is_null() {
+        // SAFETY: as above.
+        unsafe { this.add(slot_at) as *mut i32 }
+    } else {
+        indirect
+    }
+}
+
+unsafe extern "win64" fn sb_eback(this: *const u8) -> *mut c_char {
+    // SAFETY: a streambuf of the layout above.
+    unsafe { *sb_pointer(this.cast_mut(), SB_IGFIRST, SB_GFIRST) }
+}
+
+unsafe extern "win64" fn sb_gptr(this: *const u8) -> *mut c_char {
+    // SAFETY: as above.
+    unsafe { *sb_pointer(this.cast_mut(), SB_IGNEXT, SB_GNEXT) }
+}
+
+unsafe extern "win64" fn sb_pptr(this: *const u8) -> *mut c_char {
+    // SAFETY: as above.
+    unsafe { *sb_pointer(this.cast_mut(), SB_IPNEXT, SB_PNEXT) }
+}
+
+unsafe extern "win64" fn sb_egptr(this: *const u8) -> *mut c_char {
+    let this = this.cast_mut();
+    // SAFETY: as above.
+    unsafe {
+        let next = *sb_pointer(this, SB_IGNEXT, SB_GNEXT);
+        let count = *sb_count(this, SB_IGCOUNT, SB_GCOUNT);
+        next.offset(count as isize)
+    }
+}
+
+unsafe extern "win64" fn sb_epptr(this: *const u8) -> *mut c_char {
+    let this = this.cast_mut();
+    // SAFETY: as above.
+    unsafe {
+        let next = *sb_pointer(this, SB_IPNEXT, SB_PNEXT);
+        let count = *sb_count(this, SB_IPCOUNT, SB_PCOUNT);
+        next.offset(count as isize)
+    }
+}
+
+unsafe extern "win64" fn sb_gbump(this: *mut u8, offset: c_int) {
+    // SAFETY: a streambuf of the layout above.
+    unsafe {
+        let count = sb_count(this, SB_IGCOUNT, SB_GCOUNT);
+        *count -= offset;
+        let next = sb_pointer(this, SB_IGNEXT, SB_GNEXT);
+        *next = (*next).offset(offset as isize);
+    }
+}
+
+unsafe extern "win64" fn sb_setg(
+    this: *mut u8,
+    first: *mut c_char,
+    next: *mut c_char,
+    last: *mut c_char,
+) {
+    // SAFETY: a streambuf of the layout above.
+    unsafe {
+        *sb_pointer(this, SB_IGFIRST, SB_GFIRST) = first;
+        *sb_pointer(this, SB_IGNEXT, SB_GNEXT) = next;
+        *sb_count(this, SB_IGCOUNT, SB_GCOUNT) = (last as isize - next as isize) as c_int;
+    }
+}
+
+unsafe extern "win64" fn sb_setp_two(this: *mut u8, first: *mut c_char, last: *mut c_char) {
+    // SAFETY: as above.
+    unsafe {
+        *sb_pointer(this, SB_IPFIRST, SB_PFIRST) = first;
+        *sb_pointer(this, SB_IPNEXT, SB_PNEXT) = first;
+        *sb_count(this, SB_IPCOUNT, SB_PCOUNT) = (last as isize - first as isize) as c_int;
+    }
+}
+
+unsafe extern "win64" fn sb_setp_three(
+    this: *mut u8,
+    first: *mut c_char,
+    next: *mut c_char,
+    last: *mut c_char,
+) {
+    // SAFETY: as above.
+    unsafe {
+        *sb_pointer(this, SB_IPFIRST, SB_PFIRST) = first;
+        *sb_pointer(this, SB_IPNEXT, SB_PNEXT) = next;
+        *sb_count(this, SB_IPCOUNT, SB_PCOUNT) = (last as isize - next as isize) as c_int;
+    }
+}
+
+unsafe extern "win64" fn sb_pbase(this: *const u8) -> *mut c_char {
+    // SAFETY: as above.
+    unsafe { *sb_pointer(this.cast_mut(), SB_IPFIRST, SB_PFIRST) }
+}
+
+unsafe extern "win64" fn sb_pbump(this: *mut u8, offset: c_int) {
+    // SAFETY: as above.
+    unsafe {
+        let count = sb_count(this, SB_IPCOUNT, SB_PCOUNT);
+        *count -= offset;
+        let next = sb_pointer(this, SB_IPNEXT, SB_PNEXT);
+        *next = (*next).offset(offset as isize);
+    }
+}
+
+// ---------------------------------------------------------------------
+// ios_base and _Locinfo.
+// ---------------------------------------------------------------------
+
+/// `_Mystate` in `ios_base` (x64): vftable, `_Stdstr` (size_t), then the
+/// state word. Bad and fail bits are `0x1` and `0x4`.
+const IOSBASE_STATE_AT: usize = 0x10;
+
+unsafe extern "win64" fn ios_base_fail(this: *const u8) -> bool {
+    // SAFETY: an ios_base of the layout above.
+    unsafe { (*(this.add(IOSBASE_STATE_AT) as *const u32) & 0x5) != 0 }
+}
+
+/// `_Cvtvec` (MSVC x64): page, max bytes per character, "is the C locale",
+/// and a 256-bit lead-byte table.
+#[repr(C)]
+struct Cvtvec {
+    page: u32,
+    mbcurmax: u32,
+    isclocale: c_int,
+    isleadbyte: [u8; 32],
+}
+
+/// `_Locinfo::_Getcvt`: the classic "C" locale's conversion state (code
+/// page 0, one byte per character, the C locale, no lead bytes). Returned
+/// in the caller's `_Cvtvec` (44 bytes, so by hidden pointer on x64).
+unsafe extern "win64" fn locinfo_getcvt(out: *mut Cvtvec, _this: *const u8) -> *mut Cvtvec {
+    if out.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: the caller's `_Cvtvec`.
+    unsafe {
+        out.write(Cvtvec {
+            page: 0,
+            mbcurmax: 1,
+            isclocale: 1,
+            isleadbyte: [0; 32],
+        })
+    };
+    out
+}
+
+fn wide_table(text: &str) -> *const u16 {
+    // The tables are built once and live for the process.
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    Box::leak(units.into_boxed_slice()).as_ptr()
+}
+
+/// `_Locinfo::_W_Getdays`: the classic wide day names, as the C locale's
+/// `_W_Getdays` table has them (`:Sun:Sunday:...`).
+unsafe extern "win64" fn locinfo_w_days(_this: *const u8) -> *const u16 {
+    use std::sync::OnceLock;
+    static DAYS: OnceLock<usize> = OnceLock::new();
+    *DAYS.get_or_init(|| {
+        wide_table(":Sun:Sunday:Mon:Monday:Tue:Tuesday:Wed:Wednesday:Thu:Thursday:Fri:Friday:Sat:Saturday")
+            as usize
+    }) as *const u16
+}
+
+/// `_Locinfo::_W_Getmonths`: the classic wide month names, likewise.
+unsafe extern "win64" fn locinfo_w_months(_this: *const u8) -> *const u16 {
+    use std::sync::OnceLock;
+    static MONTHS: OnceLock<usize> = OnceLock::new();
+    *MONTHS.get_or_init(|| {
+        wide_table(
+            ":Jan:January:Feb:February:Mar:March:Apr:April:May:May:Jun:June:Jul:July:Aug:August:Sep:September:Oct:October:Nov:November:Dec:December",
+        ) as usize
+    }) as *const u16
+}
+
+/// `void _Thrd_yield(void)`.
+unsafe extern "win64" fn thrd_yield() {
+    std::thread::yield_now();
+}
+
+// ---------------------------------------------------------------------
 // Data objects.
 // ---------------------------------------------------------------------
 
@@ -503,6 +742,26 @@ pub(crate) fn export(name: &str) -> Option<usize> {
         // Character traits with no layout dependency.
         "?always_noconv@codecvt_base@std@@QEBA_NXZ" => always_noconv as *const () as usize,
         "?widen@?$ctype@_W@std@@QEBA_WD@Z" => ctype_widen as *const () as usize,
+
+        // basic_streambuf<char> accessors (the x64 layout documented above).
+        "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ" => sb_eback as *const () as usize,
+        "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ" => sb_gptr as *const () as usize,
+        "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ" => sb_pptr as *const () as usize,
+        "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ" => sb_egptr as *const () as usize,
+        "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ" => sb_epptr as *const () as usize,
+        "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ" => sb_pbase as *const () as usize,
+        "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z" => sb_gbump as *const () as usize,
+        "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z" => sb_pbump as *const () as usize,
+        "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z" => sb_setg as *const () as usize,
+        "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z" => sb_setp_two as *const () as usize,
+        "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z" => sb_setp_three as *const () as usize,
+
+        // ios_base and _Locinfo.
+        "?fail@ios_base@std@@QEBA_NXZ" => ios_base_fail as *const () as usize,
+        "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ" => locinfo_getcvt as *const () as usize,
+        "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ" => locinfo_w_days as *const () as usize,
+        "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ" => locinfo_w_months as *const () as usize,
+        "_Thrd_yield" => thrd_yield as *const () as usize,
 
         // Data objects: locale ids and the stream vtables (trap slots).
         "?_Id_cnt@id@locale@std@@0HA" => &raw mut LOCALE_ID_COUNT as usize,

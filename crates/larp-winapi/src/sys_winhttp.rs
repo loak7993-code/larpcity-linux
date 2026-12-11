@@ -52,6 +52,14 @@ const WINHTTP_QUERY_RAW_HEADERS_CRLF: u32 = 22;
 const WINHTTP_QUERY_CUSTOM: u32 = 0x0000_8000;
 const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
+// WINHTTP_OPTION_* values `WinHttpQueryOption` answers.
+const WINHTTP_OPTION_CONNECT_TIMEOUT: u32 = 2;
+const WINHTTP_OPTION_SEND_TIMEOUT: u32 = 5;
+const WINHTTP_OPTION_RECEIVE_TIMEOUT: u32 = 6;
+const WINHTTP_OPTION_SECURITY_FLAGS: u32 = 31;
+const WINHTTP_OPTION_HTTP_PROTOCOL_USED: u32 = 33;
+const WINHTTP_OPTION_URL: u32 = 34;
+
 // INTERNET_SCHEME_*.
 const INTERNET_SCHEME_HTTP: i32 = 1;
 const INTERNET_SCHEME_HTTPS: i32 = 2;
@@ -341,6 +349,112 @@ pub unsafe extern "win64" fn WinHttpSetOption(
     _length: u32,
 ) -> i32 {
     TRUE
+}
+
+/// Copies a queried option into the caller's buffer with WinHTTP's size
+/// contract: the needed size is always written; a null or too-small buffer
+/// fails with `ERROR_INSUFFICIENT_BUFFER`.
+unsafe fn query_value(buffer: *mut c_void, length: *mut u32, value: &[u8]) -> i32 {
+    if length.is_null() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    // SAFETY: the caller's size word.
+    let available = unsafe { *length } as usize;
+    // SAFETY: as above.
+    unsafe { *length = value.len() as u32 };
+    if buffer.is_null() || available < value.len() {
+        return fail(ERROR_INSUFFICIENT_BUFFER);
+    }
+    // SAFETY: the caller promised `available` bytes, and value fits.
+    unsafe { core::ptr::copy_nonoverlapping(value.as_ptr(), buffer.cast::<u8>(), value.len()) };
+    TRUE
+}
+
+/// `BOOL WinHttpQueryOption(HINTERNET hInternet, DWORD dwOption, LPVOID
+/// lpBuffer, LPDWORD lpdwBufferLength)`.
+///
+/// Answers the timeout, security and URL queries the title makes. The rest
+/// fails with `ERROR_INVALID_PARAMETER`, as an option this
+/// implementation does not know.
+///
+/// # Safety
+/// `buffer` must be writable for `*length` bytes; `length` must be writable.
+pub unsafe extern "win64" fn WinHttpQueryOption(
+    handle: *mut c_void,
+    option: u32,
+    buffer: *mut c_void,
+    length: *mut u32,
+) -> i32 {
+    if handle.is_null() || length.is_null() {
+        return fail(ERROR_INVALID_PARAMETER);
+    }
+    let session = session_of(handle);
+    let mut number = |value: u32| -> i32 {
+        // SAFETY: a local 4-byte value and the caller's pointers.
+        unsafe { query_value(buffer, length, &value.to_le_bytes()) }
+    };
+    match option {
+        WINHTTP_OPTION_CONNECT_TIMEOUT => {
+            let Some(session) = session else {
+                return fail(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+            };
+            let table = objects_locked();
+            let Some(Object::Session(session)) = table.get(&session) else {
+                return fail(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+            };
+            let value = if session.connect_timeout == 0 { 60_000 } else { session.connect_timeout };
+            number(value)
+        }
+        WINHTTP_OPTION_SEND_TIMEOUT | WINHTTP_OPTION_RECEIVE_TIMEOUT => {
+            let Some(session) = session else {
+                return fail(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+            };
+            let table = objects_locked();
+            let Some(Object::Session(session)) = table.get(&session) else {
+                return fail(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+            };
+            let stored = if option == WINHTTP_OPTION_SEND_TIMEOUT {
+                session.send_timeout
+            } else {
+                session.receive_timeout
+            };
+            number(if stored == 0 { 30_000 } else { stored })
+        }
+        WINHTTP_OPTION_SECURITY_FLAGS => number(0),
+        // HTTP/1.1 over plain TCP (no TLS, no HTTP/2 here).
+        WINHTTP_OPTION_HTTP_PROTOCOL_USED => number(0),
+        WINHTTP_OPTION_URL => {
+            let url = {
+                let table = objects_locked();
+                match table.get(&(handle as usize)) {
+                    Some(Object::Request(request)) => match table.get(&request.connect) {
+                        Some(Object::Connection(connection)) => {
+                            let port = if connection.port == 80 {
+                                String::new()
+                            } else {
+                                format!(":{}", connection.port)
+                            };
+                            Some(format!("http://{}{}{}", connection.host, port, request.path))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let Some(url) = url else {
+                return fail(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+            };
+            let mut units: Vec<u16> = url.encode_utf16().collect();
+            units.push(0);
+            // SAFETY: the wide units are alive for the copy.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2)
+            };
+            // SAFETY: as above.
+            unsafe { query_value(buffer, length, bytes) }
+        }
+        _ => fail(ERROR_INVALID_PARAMETER),
+    }
 }
 
 /// `WinHttpSendRequest`: connects, sends the request, reads the response.
@@ -974,6 +1088,7 @@ pub fn export(name: &str) -> Option<usize> {
         "WinHttpSetStatusCallback" => Some(WinHttpSetStatusCallback as *const () as usize),
         "WinHttpSetTimeouts" => Some(WinHttpSetTimeouts as *const () as usize),
         "WinHttpSetOption" => Some(WinHttpSetOption as *const () as usize),
+        "WinHttpQueryOption" => Some(WinHttpQueryOption as *const () as usize),
         "WinHttpCrackUrl" => Some(WinHttpCrackUrl as *const () as usize),
         "WinHttpCloseHandle" => Some(WinHttpCloseHandle as *const () as usize),
         _ => None,

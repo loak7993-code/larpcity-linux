@@ -10,7 +10,7 @@
 #![cfg(all(not(windows), target_os = "linux", target_arch = "x86_64"))]
 #![allow(non_snake_case)]
 
-use std::ffi::{CString, c_void};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,6 +160,23 @@ const MSVCP_EXPORTS: &[&str] = &[
     "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z",
     "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z",
     "_Xtime_get_ticks",
+    // The streambuf/ios_base/_Locinfo batch (the second census).
+    "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+    "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+    "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+    "?fail@ios_base@std@@QEBA_NXZ",
+    "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+    "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ",
+    "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+    "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+    "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z",
+    "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ",
+    "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",
+    "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z",
+    "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z",
+    "_Thrd_yield",
+    "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ",
+    "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ",
 ];
 
 /// The built-in module handle (the native export tables).
@@ -215,7 +232,7 @@ fn every_msvcp_export_resolves_to_an_implementation_or_a_trap() {
     // SAFETY: a NUL-terminated module name; msvcp140.dll is built in.
     let module = msvcp();
     assert!(!module.is_null(), "msvcp140.dll must be a built-in module");
-    assert_eq!(MSVCP_EXPORTS.len(), 111);
+    assert_eq!(MSVCP_EXPORTS.len(), 127);
 
     let mut addresses = Vec::with_capacity(MSVCP_EXPORTS.len());
     for name in MSVCP_EXPORTS {
@@ -806,4 +823,203 @@ fn msvcp_trap_names_its_symbol_and_stops_in_a_child() {
         stderr.contains(TRAP_PROBE_SYMBOL),
         "the trap log must name the symbol; got: {stderr}"
     );
+}
+
+// ---------------------------------------------------------------------
+// The MSVC object layouts the streambuf/ios_base/_Locinfo exports name.
+// Every offset here is the documented x64 layout; the test fails if the
+// accessors and this description disagree.
+// ---------------------------------------------------------------------
+
+/// `basic_streambuf<char, char_traits<char>>` (x64).
+#[repr(C)]
+struct Streambuf {
+    vtable: usize,
+    gfirst: *mut c_char,
+    pfirst: *mut c_char,
+    igfirst: *mut *mut c_char,
+    ipfirst: *mut *mut c_char,
+    gnext: *mut c_char,
+    pnext: *mut c_char,
+    ignext: *mut *mut c_char,
+    ipnext: *mut *mut c_char,
+    gcount: c_int,
+    pcount: c_int,
+    igcount: *mut c_int,
+    ipcount: *mut c_int,
+    plocale: usize,
+}
+
+/// `_Cvtvec`, 44 bytes.
+#[repr(C)]
+struct Cvtvec {
+    page: u32,
+    mbcurmax: u32,
+    isclocale: c_int,
+    isleadbyte: [u8; 32],
+}
+
+type Eback = unsafe extern "win64" fn(*const u8) -> *mut c_char;
+type Gptr = unsafe extern "win64" fn(*const u8) -> *mut c_char;
+type Pptr = unsafe extern "win64" fn(*const u8) -> *mut c_char;
+type Egptr = unsafe extern "win64" fn(*const u8) -> *mut c_char;
+type Epptr = unsafe extern "win64" fn(*const u8) -> *mut c_char;
+type Pbase = unsafe extern "win64" fn(*const u8) -> *mut c_char;
+type Bump = unsafe extern "win64" fn(*mut u8, c_int);
+type Setg = unsafe extern "win64" fn(*mut u8, *mut c_char, *mut c_char, *mut c_char);
+type Setp2 = unsafe extern "win64" fn(*mut u8, *mut c_char, *mut c_char);
+type Setp3 = unsafe extern "win64" fn(*mut u8, *mut c_char, *mut c_char, *mut c_char);
+type Fail = unsafe extern "win64" fn(*const u8) -> bool;
+type Getcvt = unsafe extern "win64" fn(*mut Cvtvec, *const u8) -> *mut Cvtvec;
+type WideTable = unsafe extern "win64" fn(*const u8) -> *const u16;
+type Yield = unsafe extern "win64" fn();
+
+fn msvcp_fn<T: Copy>(name: &str) -> T {
+    let address = lookup(msvcp(), name);
+    assert!(address > 0x1_0000, "msvcp140.dll!{name} did not resolve");
+    unsafe { std::mem::transmute_copy(&address) }
+}
+
+#[test]
+fn the_streambuf_field_offsets_are_the_documented_x64_layout() {
+    assert_eq!(core::mem::size_of::<Streambuf>(), 0x68);
+    assert_eq!(core::mem::offset_of!(Streambuf, gfirst), 0x08);
+    assert_eq!(core::mem::offset_of!(Streambuf, pfirst), 0x10);
+    assert_eq!(core::mem::offset_of!(Streambuf, igfirst), 0x18);
+    assert_eq!(core::mem::offset_of!(Streambuf, ipfirst), 0x20);
+    assert_eq!(core::mem::offset_of!(Streambuf, gnext), 0x28);
+    assert_eq!(core::mem::offset_of!(Streambuf, pnext), 0x30);
+    assert_eq!(core::mem::offset_of!(Streambuf, ignext), 0x38);
+    assert_eq!(core::mem::offset_of!(Streambuf, ipnext), 0x40);
+    assert_eq!(core::mem::offset_of!(Streambuf, gcount), 0x48);
+    assert_eq!(core::mem::offset_of!(Streambuf, pcount), 0x4c);
+    assert_eq!(core::mem::offset_of!(Streambuf, igcount), 0x50);
+    assert_eq!(core::mem::offset_of!(Streambuf, ipcount), 0x58);
+    assert_eq!(core::mem::size_of::<Cvtvec>(), 44);
+}
+
+#[test]
+fn the_read_buffer_accessors_walk_the_documented_fields() {
+    let eback: Eback = msvcp_fn("?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ");
+    let gptr: Gptr = msvcp_fn("?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ");
+    let egptr: Egptr = msvcp_fn("?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ");
+    let gbump: Bump = msvcp_fn("?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z");
+    let setg: Setg = msvcp_fn("?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z");
+
+    let mut characters = [0u8; 16];
+    let base = characters.as_mut_ptr().cast::<c_char>();
+    let mut buf: Streambuf = unsafe { core::mem::zeroed() };
+    // `_Init` points the indirect members at their inline slots.
+    buf.igfirst = core::ptr::addr_of_mut!(buf.gfirst);
+    buf.ipfirst = core::ptr::addr_of_mut!(buf.pfirst);
+    buf.ignext = core::ptr::addr_of_mut!(buf.gnext);
+    buf.ipnext = core::ptr::addr_of_mut!(buf.pnext);
+    buf.igcount = core::ptr::addr_of_mut!(buf.gcount);
+    buf.ipcount = core::ptr::addr_of_mut!(buf.pcount);
+    let this = core::ptr::addr_of_mut!(buf).cast::<u8>();
+
+    unsafe { setg(this, base, base.add(2), base.add(6)) };
+    assert_eq!(unsafe { eback(this.cast_const()) }, base);
+    assert_eq!(unsafe { gptr(this.cast_const()) }, unsafe { base.add(2) });
+    assert_eq!(unsafe { egptr(this.cast_const()) }, unsafe { base.add(6) });
+    assert_eq!(buf.gcount, 4);
+    unsafe { gbump(this, 3) };
+    assert_eq!(buf.gnext, unsafe { base.add(5) });
+    assert_eq!(buf.gcount, 1);
+    // egptr is gnext + gcount, so it is unchanged by the bump.
+    assert_eq!(unsafe { egptr(this.cast_const()) }, unsafe { base.add(6) });
+}
+
+#[test]
+fn the_write_buffer_accessors_walk_the_documented_fields() {
+    let pptr: Pptr = msvcp_fn("?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ");
+    let epptr: Epptr = msvcp_fn("?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ");
+    let pbase: Pbase = msvcp_fn("?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ");
+    let pbump: Bump = msvcp_fn("?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z");
+    let setp2: Setp2 = msvcp_fn("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z");
+    let setp3: Setp3 = msvcp_fn("?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z");
+
+    let mut characters = [0u8; 16];
+    let base = characters.as_mut_ptr().cast::<c_char>();
+    let mut buf: Streambuf = unsafe { core::mem::zeroed() };
+    buf.igfirst = core::ptr::addr_of_mut!(buf.gfirst);
+    buf.ipfirst = core::ptr::addr_of_mut!(buf.pfirst);
+    buf.ignext = core::ptr::addr_of_mut!(buf.gnext);
+    buf.ipnext = core::ptr::addr_of_mut!(buf.pnext);
+    buf.igcount = core::ptr::addr_of_mut!(buf.gcount);
+    buf.ipcount = core::ptr::addr_of_mut!(buf.pcount);
+    let this = core::ptr::addr_of_mut!(buf).cast::<u8>();
+
+    unsafe { setp2(this, base, base.add(8)) };
+    assert_eq!(unsafe { pptr(this.cast_const()) }, base);
+    assert_eq!(unsafe { pbase(this.cast_const()) }, base);
+    assert_eq!(unsafe { epptr(this.cast_const()) }, unsafe { base.add(8) });
+    assert_eq!(buf.pcount, 8);
+    unsafe { pbump(this, 2) };
+    assert_eq!(buf.pnext, unsafe { base.add(2) });
+    assert_eq!(buf.pcount, 6);
+    assert_eq!(unsafe { epptr(this.cast_const()) }, unsafe { base.add(8) });
+
+    unsafe { setp3(this, base, base.add(4), base.add(10)) };
+    assert_eq!(buf.pnext, unsafe { base.add(4) });
+    assert_eq!(buf.pcount, 6);
+    assert_eq!(unsafe { epptr(this.cast_const()) }, unsafe { base.add(10) });
+}
+
+#[test]
+fn ios_base_fail_reads_the_state_word_and_locinfo_answers_the_c_locale() {
+    let fail: Fail = msvcp_fn("?fail@ios_base@std@@QEBA_NXZ");
+    let mut ios = [0u8; 0x50];
+    // `_Mystate` sits after the vftable and `_Stdstr`.
+    assert!(!unsafe { fail(ios.as_ptr()) });
+    ios[0x10..0x14].copy_from_slice(&4u32.to_le_bytes());
+    assert!(unsafe { fail(ios.as_ptr()) });
+    ios[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+    assert!(!unsafe { fail(ios.as_ptr()) });
+    ios[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+    assert!(unsafe { fail(ios.as_ptr()) });
+
+    let getcvt: Getcvt = msvcp_fn("?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ");
+    let mut cvt = Cvtvec {
+        page: 0xFFFF_FFFF,
+        mbcurmax: 0xFFFF_FFFF,
+        isclocale: -1,
+        isleadbyte: [0xFF; 32],
+    };
+    let returned = unsafe { getcvt(&mut cvt, core::ptr::null()) };
+    assert_eq!(returned as usize, core::ptr::addr_of_mut!(cvt) as usize);
+    assert_eq!(cvt.page, 0, "the C locale's code page");
+    assert_eq!(cvt.mbcurmax, 1);
+    assert_eq!(cvt.isclocale, 1);
+    assert!(cvt.isleadbyte.iter().all(|byte| *byte == 0));
+
+    let days: WideTable = msvcp_fn("?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ");
+    let table = unsafe { days(core::ptr::null()) };
+    assert!(!table.is_null());
+    let mut text = Vec::new();
+    for index in 0..256 {
+        let unit = unsafe { *table.add(index) };
+        if unit == 0 {
+            break;
+        }
+        text.push(unit);
+    }
+    let text = String::from_utf16(&text).expect("the day table is UTF-16");
+    assert!(text.starts_with(":Sun:Sunday:Mon:Monday"), "got {text}");
+
+    let months: WideTable = msvcp_fn("?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ");
+    let table = unsafe { months(core::ptr::null()) };
+    let mut text = Vec::new();
+    for index in 0..256 {
+        let unit = unsafe { *table.add(index) };
+        if unit == 0 {
+            break;
+        }
+        text.push(unit);
+    }
+    let text = String::from_utf16(&text).expect("the month table is UTF-16");
+    assert!(text.starts_with(":Jan:January:Feb:February"), "got {text}");
+
+    let yield_to_others: Yield = msvcp_fn("_Thrd_yield");
+    unsafe { yield_to_others() };
 }

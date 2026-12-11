@@ -580,3 +580,197 @@ pub unsafe extern "win64" fn _itoa(value: c_int, buffer: *mut c_char, radix: c_i
     unsafe { *buffer.add(at) = 0 };
     buffer
 }
+
+// =====================================================================
+// The wide conversions
+// =====================================================================
+
+/// The widest source `wcstombs` reads (a NUL-terminated string).
+const MAX_WIDE: usize = 1 << 20;
+
+unsafe fn store_end_wide(endptr: *mut *mut u16, at: *const u16) {
+    if !endptr.is_null() {
+        unsafe { *endptr = at as *mut u16 };
+    }
+}
+
+fn wide_digit(unit: u16, base: u32) -> Option<u32> {
+    let byte = u8::try_from(unit).ok()?;
+    digit_value(byte, base)
+}
+
+/// The wide form of [`parse_integer`]: the same syntax over UTF-16 units
+/// (ASCII digits, whitespace and sign).
+unsafe fn parse_integer_wide(cursor: &mut *const u16, base: c_int) -> Option<Integer> {
+    if (*cursor).is_null() {
+        return None;
+    }
+    let mut at = *cursor;
+    // Leading C whitespace.
+    while unsafe { *at } != 0 && unsafe { *at } <= 0x20 {
+        at = unsafe { at.add(1) };
+    }
+    let mut negative = false;
+    match unsafe { *at } {
+        0x2b | 0x2d => {
+            negative = unsafe { *at } == 0x2d;
+            at = unsafe { at.add(1) };
+        }
+        _ => {}
+    }
+    let mut radix = base as u32;
+    let mut saw_leading_zero = false;
+    if radix == 0 {
+        if unsafe { *at } == 0x30 {
+            at = unsafe { at.add(1) };
+            saw_leading_zero = true;
+            if matches!(unsafe { *at }, 0x78 | 0x58) && wide_digit(unsafe { *at.add(1) }, 16).is_some() {
+                at = unsafe { at.add(1) };
+                radix = 16;
+            } else {
+                radix = 8;
+            }
+        } else {
+            radix = 10;
+        }
+    } else if radix == 16
+        && unsafe { *at } == 0x30
+        && matches!(unsafe { *at.add(1) }, 0x78 | 0x58)
+        && wide_digit(unsafe { *at.add(2) }, 16).is_some()
+    {
+        at = unsafe { at.add(2) };
+    }
+    if !(2..=36).contains(&radix) {
+        set_errno_value(22);
+        return None;
+    }
+    let digits_start = at;
+    let mut value: u128 = 0;
+    let mut overflow = false;
+    loop {
+        let Some(digit) = wide_digit(unsafe { *at }, radix) else {
+            break;
+        };
+        at = unsafe { at.add(1) };
+        if !overflow {
+            match value
+                .checked_mul(u128::from(radix))
+                .and_then(|value| value.checked_add(u128::from(digit)))
+            {
+                Some(next) => value = next,
+                None => overflow = true,
+            }
+        }
+    }
+    if at == digits_start && !saw_leading_zero {
+        return None;
+    }
+    *cursor = at;
+    Some(Integer {
+        value,
+        negative,
+        overflow,
+    })
+}
+
+/// `unsigned long long wcstoull(const wchar_t *text, wchar_t **endptr,
+/// int base)`.
+///
+/// # Safety
+/// `text` must be NUL-terminated; `endptr` may be null or writable.
+pub unsafe extern "win64" fn wcstoull(
+    text: *const u16,
+    endptr: *mut *mut u16,
+    base: c_int,
+) -> u64 {
+    let mut cursor = text;
+    let parsed = unsafe { parse_integer_wide(&mut cursor, base) };
+    match parsed {
+        Some(integer) => {
+            unsafe { store_end_wide(endptr, cursor) };
+            if integer.overflow || integer.value > u128::from(u64::MAX) {
+                set_errno_value(ERANGE);
+                return u64::MAX;
+            }
+            let magnitude = integer.value as u64;
+            if integer.negative {
+                magnitude.wrapping_neg()
+            } else {
+                magnitude
+            }
+        }
+        None => {
+            unsafe { store_end_wide(endptr, text) };
+            0
+        }
+    }
+}
+
+/// `int _wtoi(const wchar_t *text)`: `(int)wcstol(text, NULL, 10)`,
+/// clamped to `int` on overflow.
+///
+/// # Safety
+/// `text` must be NUL-terminated.
+pub unsafe extern "win64" fn _wtoi(text: *const u16) -> c_int {
+    let mut cursor = text;
+    match unsafe { parse_integer_wide(&mut cursor, 10) } {
+        Some(integer) => {
+            let signed = if integer.negative {
+                -(integer.value as i128)
+            } else {
+                integer.value as i128
+            };
+            if integer.overflow {
+                set_errno_value(ERANGE);
+            }
+            signed.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as c_int
+        }
+        None => 0,
+    }
+}
+
+/// `size_t wcstombs(char *destination, const wchar_t *source, size_t
+/// count)`: converts the wide string to the C locale's multibyte encoding
+/// (UTF-8 here). A null destination asks for the length; a buffer too small
+/// for the converted characters fails with `EILSEQ` and `(size_t)-1`.
+///
+/// # Safety
+/// `destination` must hold `count` bytes when `count` is not zero.
+pub unsafe extern "win64" fn wcstombs(
+    destination: *mut c_char,
+    source: *const u16,
+    count: usize,
+) -> usize {
+    if source.is_null() {
+        set_errno_value(22);
+        return usize::MAX;
+    }
+    let mut units = Vec::new();
+    let mut at = 0usize;
+    while at < MAX_WIDE {
+        let unit = unsafe { *source.add(at) };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        at += 1;
+    }
+    let Ok(text) = String::from_utf16(&units) else {
+        // An unpaired surrogate is not a character in the C locale.
+        set_errno_value(42);
+        return usize::MAX;
+    };
+    let bytes = text.as_bytes();
+    if destination.is_null() {
+        return bytes.len();
+    }
+    if bytes.len() > count {
+        set_errno_value(42);
+        return usize::MAX;
+    }
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), destination.cast::<u8>(), bytes.len()) };
+    if bytes.len() < count {
+        unsafe { *destination.add(bytes.len()) = 0 };
+    }
+    bytes.len()
+}

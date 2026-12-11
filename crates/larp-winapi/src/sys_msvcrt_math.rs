@@ -790,6 +790,12 @@ fn classify_float(x: f32) -> c_int {
     }
 }
 
+/// `int _isnan(double value)`: non-zero when `value` is a NaN (MSVC's
+/// `_isnan` is the quiet-NaN predicate; `_finite`/`_fpclass` are separate).
+pub unsafe extern "win64" fn _isnan(value: f64) -> c_int {
+    c_int::from(value.is_nan())
+}
+
 /// `short _dtest(double *value)`: the `_FPCLASS_*` bit for `value`.
 ///
 /// # Safety

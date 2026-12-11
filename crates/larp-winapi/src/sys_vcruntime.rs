@@ -886,6 +886,35 @@ unsafe extern "win64" fn std_exception_destroy(data: *mut StdExceptionData) {
 
 /// `__std_type_info_compare`: compare the decorated names of two
 /// `__std_type_info_data` objects (the leading `.` is not compared).
+/// One node of the CRT's type-info name list: `{ _Next, _MemPtr }` as
+/// `__type_info_node` is laid out on x64 (the name string is `_MemPtr`).
+#[repr(C)]
+struct TypeInfoNode {
+    next: *mut TypeInfoNode,
+    name: *mut c_void,
+}
+
+/// `void __std_type_info_destroy_list(__type_info_node *list)`: releases
+/// each `type_info` name and its node at process exit, as the CRT does.
+///
+/// # Safety
+/// `list` must be the CRT's linked list (or null).
+unsafe extern "win64" fn std_type_info_destroy_list(list: *mut TypeInfoNode) {
+    let mut node = list;
+    while !node.is_null() {
+        // SAFETY: a node the CRT allocated; its `next` is read before free.
+        let next = unsafe { (*node).next };
+        let name = unsafe { (*node).name };
+        if !name.is_null() {
+            // SAFETY: the name came from this heap and is not used after.
+            unsafe { libc::free(name) };
+        }
+        // SAFETY: the node itself came from this heap.
+        unsafe { libc::free(node.cast()) };
+        node = next;
+    }
+}
+
 unsafe extern "win64" fn std_type_info_compare(left: *const c_void, right: *const c_void) -> c_int {
     if left == right {
         return 0;
@@ -1403,6 +1432,7 @@ pub fn export(name: &str) -> Option<usize> {
         "__std_exception_copy" => std_exception_copy as *const () as usize,
         "__std_exception_destroy" => std_exception_destroy as *const () as usize,
         "__std_type_info_compare" => std_type_info_compare as *const () as usize,
+        "__std_type_info_destroy_list" => std_type_info_destroy_list as *const () as usize,
         "__RTDynamicCast" => rt_dynamic_cast as *const () as usize,
 
         // Security and CFG.

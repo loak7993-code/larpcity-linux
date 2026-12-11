@@ -28,7 +28,8 @@ pub(crate) mod sys_sync;
 
 /// The address of the export `name`, if this module implements it.
 pub fn export(name: &str) -> Option<usize> {
-    sys_sync::export(name)
+    crate::sys_threadpool::export(name)
+        .or_else(|| sys_sync::export(name))
         .or_else(|| sys_proc::export(name))
         .or_else(|| sys_com::export(name))
         .or_else(|| sys_locale::export(name))

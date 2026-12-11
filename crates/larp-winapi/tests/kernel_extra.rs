@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use larp_winapi::Win32::Foundation::GetLastError;
 use larp_winapi::Win32::library::sys::{GetProcAddress, LoadLibraryA};
 
 /// `WAIT_OBJECT_0`.
@@ -165,6 +166,18 @@ const EXTRA: &[&str] = &[
     "FormatMessageW",
     "lstrcmpiW",
     "CompareFileTime",
+    // The threadpool and global-heap batch.
+    "CreateThreadpoolWork",
+    "SubmitThreadpoolWork",
+    "WaitForThreadpoolWorkCallbacks",
+    "CloseThreadpoolWork",
+    "CreateThreadpoolTimer",
+    "SetThreadpoolTimer",
+    "WaitForThreadpoolTimerCallbacks",
+    "CloseThreadpoolTimer",
+    "CallbackMayRunLong",
+    "DisassociateCurrentThreadFromCallback",
+    "GlobalFree",
 ];
 
 /// The built-in `kernel32.dll` module handle.
@@ -1054,4 +1067,190 @@ fn code_page_conversions_carry_the_terminator_for_minus_one() {
     assert_eq!(written, 14);
     assert_eq!(&narrow[..written as usize], input);
     assert_eq!(narrow[13], 0, "the terminator is written");
+}
+
+// =====================================================================
+// The advapi32 / crypt32 / winhttp tables, and GlobalFree.
+// =====================================================================
+
+/// The pseudo module handle for a built-in DLL.
+fn builtin_dll(dll: &str) -> usize {
+    let name = std::ffi::CString::new(dll).expect("no NUL");
+    let module = unsafe { LoadLibraryA(name.as_ptr().cast()) };
+    assert!(!module.is_null(), "{dll} must be a built-in module");
+    module as usize
+}
+
+/// `name` in `module`'s table.
+fn dll_address(module: usize, name: &str) -> Option<usize> {
+    let name = std::ffi::CString::new(name).expect("no NUL");
+    let found = unsafe { GetProcAddress(module as *mut c_void, name.as_ptr().cast()) };
+    found.map(|pointer| pointer as *const () as usize)
+}
+
+/// A Win64 function pointer for `name` in `module`.
+fn dll_fn<T: Copy>(module: usize, name: &str) -> T {
+    let address = dll_address(module, name).unwrap_or_else(|| panic!("{name} is not exported"));
+    unsafe { std::mem::transmute_copy(&address) }
+}
+
+fn wide_text(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+#[test]
+fn the_second_dll_families_bind_their_names() {
+    let advapi32 = builtin_dll("advapi32.dll");
+    for name in [
+        "EventRegister",
+        "EventSetInformation",
+        "EventWriteTransfer",
+        "EventUnregister",
+    ] {
+        assert!(dll_address(advapi32, name).is_some(), "advapi32!{name}");
+    }
+    let crypt32 = builtin_dll("crypt32.dll");
+    for name in [
+        "CertOpenSystemStoreW",
+        "CertCloseStore",
+        "CertFindChainInStore",
+        "CertFreeCertificateChain",
+    ] {
+        assert!(dll_address(crypt32, name).is_some(), "crypt32!{name}");
+    }
+    let winhttp = builtin_dll("winhttp.dll");
+    assert!(dll_address(winhttp, "WinHttpQueryOption").is_some());
+}
+
+type EventRegister = unsafe extern "win64" fn(*const c_void, *mut c_void, *mut c_void, *mut u64) -> u32;
+type EventWriteTransfer =
+    unsafe extern "win64" fn(u64, *const c_void, *const c_void, *const c_void, u32, *const c_void) -> u32;
+type EventUnregister = unsafe extern "win64" fn(u64) -> u32;
+
+#[test]
+fn an_etw_registration_round_trips_through_the_loader() {
+    let module = builtin_dll("advapi32.dll");
+    let register: EventRegister = dll_fn(module, "EventRegister");
+    let write: EventWriteTransfer = dll_fn(module, "EventWriteTransfer");
+    let unregister: EventUnregister = dll_fn(module, "EventUnregister");
+
+    let provider = [0x11u8; 16];
+    let mut handle: u64 = 0;
+    let code = unsafe {
+        register(
+            provider.as_ptr().cast(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            &mut handle,
+        )
+    };
+    assert_eq!(code, 0, "a registration succeeds");
+    assert_ne!(handle, 0);
+
+    let descriptor = [0u8; 16];
+    let code = unsafe {
+        write(
+            handle,
+            descriptor.as_ptr().cast(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+        )
+    };
+    assert_eq!(code, 0, "a write is accepted by the no-consumer sink");
+    assert_eq!(unsafe { unregister(handle) }, 0);
+    assert_eq!(unsafe { unregister(handle) }, 6, "ERROR_INVALID_HANDLE");
+}
+
+type CertOpenSystemStoreW = unsafe extern "win64" fn(usize, *const u16) -> *mut c_void;
+type CertFindChainInStore =
+    unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *const c_void, *mut c_void) -> *mut c_void;
+type CertCloseStore = unsafe extern "win64" fn(*mut c_void, u32) -> i32;
+
+#[test]
+fn a_system_certificate_store_is_real_but_empty() {
+    let module = builtin_dll("crypt32.dll");
+    let open: CertOpenSystemStoreW = dll_fn(module, "CertOpenSystemStoreW");
+    let find: CertFindChainInStore = dll_fn(module, "CertFindChainInStore");
+    let close: CertCloseStore = dll_fn(module, "CertCloseStore");
+
+    let root = wide_text("ROOT");
+    let store = unsafe { open(0, root.as_ptr()) };
+    assert!(!store.is_null(), "the store object is real");
+    let chain = unsafe { find(store, 0, 0, 0, core::ptr::null(), core::ptr::null_mut()) };
+    assert!(chain.is_null(), "there are no certificates on this host");
+    assert_eq!(unsafe { GetLastError() }, 1168, "ERROR_NOT_FOUND");
+    assert_eq!(unsafe { close(store, 0) }, 1);
+    assert_eq!(unsafe { close(store, 0) }, 0, "a closed store is invalid");
+    assert_eq!(unsafe { GetLastError() }, 6, "ERROR_INVALID_HANDLE");
+}
+
+type WinHttpOpen = unsafe extern "win64" fn(*const u16, u32, *const u16, *const u16, u32) -> *mut c_void;
+type WinHttpQueryOption = unsafe extern "win64" fn(*mut c_void, u32, *mut c_void, *mut u32) -> i32;
+type WinHttpCloseHandle = unsafe extern "win64" fn(*mut c_void) -> i32;
+
+#[test]
+fn winhttp_query_option_answers_timeouts_and_respects_the_size_contract() {
+    let module = builtin_dll("winhttp.dll");
+    let open: WinHttpOpen = dll_fn(module, "WinHttpOpen");
+    let query: WinHttpQueryOption = dll_fn(module, "WinHttpQueryOption");
+    let close: WinHttpCloseHandle = dll_fn(module, "WinHttpCloseHandle");
+
+    let agent = wide_text("larp-test");
+    let session = unsafe { open(agent.as_ptr(), 0, core::ptr::null(), core::ptr::null(), 0) };
+    assert!(!session.is_null());
+
+    // WINHTTP_OPTION_CONNECT_TIMEOUT (2): the documented default.
+    let mut value: u32 = 0;
+    let mut length = 4u32;
+    assert_eq!(
+        unsafe { query(session, 2, (&raw mut value).cast(), &mut length) },
+        1
+    );
+    assert_eq!(value, 60_000);
+
+    // WINHTTP_OPTION_SEND_TIMEOUT (5): 30 seconds by default.
+    let mut length = 4u32;
+    assert_eq!(
+        unsafe { query(session, 5, (&raw mut value).cast(), &mut length) },
+        1
+    );
+    assert_eq!(value, 30_000);
+
+    // A too-small buffer reports the needed size and ERROR_INSUFFICIENT_BUFFER.
+    let mut short = [0u8; 2];
+    let mut length = short.len() as u32;
+    assert_eq!(
+        unsafe { query(session, 2, short.as_mut_ptr().cast(), &mut length) },
+        0
+    );
+    assert_eq!(length, 4);
+    assert_eq!(unsafe { GetLastError() }, 122);
+
+    // An option this layer does not model is refused, not invented.
+    let mut length = 4u32;
+    assert_eq!(
+        unsafe { query(session, 0xDEAD, (&raw mut value).cast(), &mut length) },
+        0
+    );
+    assert_eq!(unsafe { GetLastError() }, 87, "ERROR_INVALID_PARAMETER");
+
+    assert_eq!(unsafe { close(session) }, 1);
+}
+
+type GlobalFree = unsafe extern "win64" fn(*mut c_void) -> *mut c_void;
+type LocalAlloc = unsafe extern "win64" fn(u32, usize) -> *mut c_void;
+
+#[test]
+fn global_free_releases_a_global_block_and_refuses_a_second_free() {
+    let global_free: GlobalFree = load("GlobalFree");
+    let local_alloc: LocalAlloc = load("LocalAlloc");
+    let block = unsafe { local_alloc(0, 64) };
+    assert!(!block.is_null());
+    assert!(unsafe { global_free(block) }.is_null(), "the first free succeeds");
+    assert!(
+        !unsafe { global_free(block) }.is_null(),
+        "a block already freed is reported, not freed again"
+    );
 }

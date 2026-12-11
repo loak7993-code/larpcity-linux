@@ -60,6 +60,12 @@ mod sys_kernel32;
 #[cfg(not(windows))]
 mod sys_kernel32_extra;
 #[cfg(not(windows))]
+mod sys_advapi;
+#[cfg(not(windows))]
+mod sys_crypt;
+#[cfg(not(windows))]
+mod sys_threadpool;
+#[cfg(not(windows))]
 mod sys_msvcrt;
 #[cfg(not(windows))]
 mod sys_vcruntime;

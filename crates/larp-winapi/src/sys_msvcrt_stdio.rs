@@ -254,6 +254,19 @@ pub unsafe extern "win64" fn fopen(pathname: *const c_char, mode: *const c_char)
     open_narrow(pathname, mode)
 }
 
+/// `int ferror(FILE *stream)`: non-zero when the stream's error flag is
+/// set (a failed read/write/seek since the last `clearerr`).
+///
+/// # Safety
+/// `stream` must be a `FILE *` from this module (or null).
+pub unsafe extern "win64" fn ferror(stream: *mut c_void) -> c_int {
+    match unsafe { stream_ref(stream) } {
+        // SAFETY: a live stream.
+        Some(file) => c_int::from(file.lock().error),
+        None => 0,
+    }
+}
+
 /// `errno_t fopen_s(FILE **stream, const char *path, const char *mode)`.
 ///
 /// # Safety

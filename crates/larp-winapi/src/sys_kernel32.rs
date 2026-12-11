@@ -2612,6 +2612,12 @@ pub fn export_for(dll: &str, name: &str) -> Option<usize> {
     if base.starts_with("ext-ms-win-rtcore-ntuser") {
         return crate::sys_ntuser::export(name);
     }
+    if base.starts_with("advapi32") {
+        return crate::sys_advapi::export(name).or_else(|| export(name));
+    }
+    if base.starts_with("crypt32") {
+        return crate::sys_crypt::export(name).or_else(|| export(name));
+    }
     export(name).or_else(|| crate::sys_xaudio2::export(name))
 }
 

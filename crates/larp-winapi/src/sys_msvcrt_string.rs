@@ -1179,3 +1179,61 @@ pub unsafe extern "win64" fn wcsncpy_s(
     unsafe { *destination.add(source_len) = 0 };
     0
 }
+
+/// Whether `unit` is one of the wide delimiters.
+unsafe fn is_delimiter_wide(unit: u16, delimiters: *const u16) -> bool {
+    if delimiters.is_null() {
+        return false;
+    }
+    let mut index = 0usize;
+    while index < MAX_LEN {
+        let candidate = unsafe { *delimiters.add(index) };
+        if candidate == 0 {
+            return false;
+        }
+        if candidate == unit {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// `wchar_t *wcstok_s(wchar_t *string, const wchar_t *delimiters,
+/// wchar_t **context)`: the wide form of [`strtok_s`].
+///
+/// # Safety
+/// The strings must be NUL-terminated and `context` writable.
+pub unsafe extern "win64" fn wcstok_s(
+    string: *mut u16,
+    delimiters: *const u16,
+    context: *mut *mut u16,
+) -> *mut u16 {
+    if context.is_null() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let mut cursor = if string.is_null() { *context } else { string };
+        if cursor.is_null() {
+            return core::ptr::null_mut();
+        }
+        while *cursor != 0 && is_delimiter_wide(*cursor, delimiters) {
+            cursor = cursor.add(1);
+        }
+        if *cursor == 0 {
+            *context = core::ptr::null_mut();
+            return core::ptr::null_mut();
+        }
+        let token = cursor;
+        while *cursor != 0 && !is_delimiter_wide(*cursor, delimiters) {
+            cursor = cursor.add(1);
+        }
+        if *cursor == 0 {
+            *context = core::ptr::null_mut();
+        } else {
+            *cursor = 0;
+            *context = cursor.add(1);
+        }
+        token
+    }
+}

@@ -300,6 +300,112 @@ pub unsafe extern "win64" fn abort() -> ! {
     std::process::abort()
 }
 
+/// The text of a NUL-terminated wide string (empty for null).
+unsafe fn wide_text(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while len < 65_536 && unsafe { *text.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, len) })
+}
+
+/// `char *strerror(int errnum)`: the C locale's message for `errnum`, in a
+/// thread-local buffer as UCRT's is (the next call on the thread overwrites
+/// it).
+pub unsafe extern "win64" fn strerror(errnum: c_int) -> *mut c_char {
+    thread_local! {
+        static MESSAGE: core::cell::RefCell<[u8; 96]> = const { core::cell::RefCell::new([0u8; 96]) };
+    }
+    let mut unknown = String::new();
+    let text: &str = match errnum {
+        0 => "Success",
+        1 => "Operation not permitted",
+        2 => "No such file or directory",
+        4 => "Interrupted function call",
+        5 => "Input/output error",
+        6 => "No such device or address",
+        8 => "Exec format error",
+        9 => "Bad file descriptor",
+        10 => "No child processes",
+        11 => "Resource temporarily unavailable",
+        12 => "Not enough memory",
+        13 => "Permission denied",
+        14 => "Bad address",
+        16 => "Resource device",
+        17 => "File exists",
+        18 => "Improper link",
+        19 => "No such device",
+        20 => "Not a directory",
+        21 => "Is a directory",
+        22 => "Invalid argument",
+        23 => "Too many open files in system",
+        24 => "Too many open files",
+        25 => "Inappropriate I/O control operation",
+        27 => "File too large",
+        28 => "No space left on device",
+        29 => "Invalid seek",
+        30 => "Read-only file system",
+        31 => "Too many links",
+        32 => "Broken pipe",
+        33 => "Domain error",
+        34 => "Result too large",
+        36 => "Resource deadlock avoided",
+        38 => "Filename too long",
+        39 => "No locks available",
+        40 => "Function not implemented",
+        41 => "Directory not empty",
+        42 => "Illegal byte sequence",
+        _ => {
+            unknown = format!("Unknown error {errnum}");
+            &unknown
+        }
+    };
+    MESSAGE.with(|cell| {
+        let mut buffer = cell.borrow_mut();
+        let bytes = text.as_bytes();
+        let len = bytes.len().min(buffer.len() - 1);
+        buffer[..len].copy_from_slice(&bytes[..len]);
+        buffer[len] = 0;
+        buffer.as_mut_ptr().cast::<c_char>()
+    })
+}
+
+/// `void _wassert(const wchar_t *expression, const wchar_t *file, unsigned
+/// line)`: the MSVC assertion report, then an abort.
+///
+/// # Safety
+/// Both strings must be NUL-terminated (or null).
+pub unsafe extern "win64" fn _wassert(expression: *const u16, file: *const u16, line: u32) {
+    let expression = unsafe { wide_text(expression) };
+    let file = unsafe { wide_text(file) };
+    eprintln!("Assertion failed: {expression}, file {file}, line {line}");
+    std::process::abort();
+}
+
+/// The functions registered for a quick exit, last registered first.
+static QUICK_EXIT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// `int _crt_at_quick_exit(void (__cdecl *function)(void))`: registers a
+/// function for `quick_exit`. The title never calls `quick_exit` (nor
+/// imports it); the table is here so a registration is real, and a future
+/// `_crt_quick_exit` can run it last-in-first-out.
+///
+/// # Safety
+/// `function` must be a Win64 function of no arguments.
+pub unsafe extern "win64" fn _crt_at_quick_exit(function: usize) -> c_int {
+    if function == 0 {
+        return 22; // EINVAL
+    }
+    QUICK_EXIT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(function);
+    0
+}
+
 static ABORT_BEHAVIOR: AtomicU32 = AtomicU32::new(0);
 
 /// `unsigned int _set_abort_behavior(unsigned int flags, unsigned int mask)`.
@@ -915,6 +1021,7 @@ pub fn export(name: &str) -> Option<usize> {
         "_wcsicmp" => string::_wcsicmp,
         "_wcsnicmp" => string::_wcsnicmp,
         "_wcsicoll" => string::_wcsicoll,
+        "wcstok_s" => string::wcstok_s,
         "wcscat_s" => string::wcscat_s,
         "wcscpy_s" => string::wcscpy_s,
         "wcsncpy_s" => string::wcsncpy_s,
@@ -998,11 +1105,13 @@ pub fn export(name: &str) -> Option<usize> {
         "modf" => math::modf,
         "modff" => math::modff,
         "erff" => math::erff,
+        "_isnan" => math::_isnan,
         "_dtest" => math::_dtest,
         "_fdtest" => math::_fdtest,
         "_fdsign" => math::_fdsign,
         "__setusermatherr" => math::__setusermatherr,
         // stdio: streams
+        "ferror" => stdio::ferror,
         "fopen" => stdio::fopen,
         "fopen_s" => stdio::fopen_s,
         "_wfopen" => stdio::_wfopen,
@@ -1058,6 +1167,9 @@ pub fn export(name: &str) -> Option<usize> {
         "_strtoi64" => convert::_strtoi64,
         "_strtoui64" => convert::_strtoui64,
         "_itoa" => convert::_itoa,
+        "_wtoi" => convert::_wtoi,
+        "wcstoull" => convert::wcstoull,
+        "wcstombs" => convert::wcstombs,
         // time
         "_time64" => time::_time64,
         "_difftime64" => time::_difftime64,
@@ -1088,6 +1200,9 @@ pub fn export(name: &str) -> Option<usize> {
         "_cexit" => _cexit,
         "_c_exit" => _c_exit,
         "abort" => abort,
+        "strerror" => strerror,
+        "_wassert" => _wassert,
+        "_crt_at_quick_exit" => _crt_at_quick_exit,
         "_set_abort_behavior" => _set_abort_behavior,
         "_callnewh" => _callnewh,
         "_set_invalid_parameter_handler" => _set_invalid_parameter_handler,

@@ -421,3 +421,198 @@ fn localtime_and_strftime_on_a_fixed_time() {
     assert_eq!(unsafe { mktime(&mut tm) }, seconds);
     let _ = FreeLibrary(module);
 }
+
+// ---------------------------------------------------------------------
+// The second CRT batch (convert/string/stdio/runtime/math), reached the
+// same way.
+// ---------------------------------------------------------------------
+
+/// The names added for the title's second census. `_wassert` aborts when
+/// it is called, so only its binding is asserted.
+const SECOND_BATCH: &[&str] = &[
+    "ferror",
+    "wcstok_s",
+    "_wtoi",
+    "wcstoull",
+    "wcstombs",
+    "strerror",
+    "_crt_at_quick_exit",
+    "_wassert",
+    "_isnan",
+];
+
+#[test]
+fn the_second_crt_batch_resolves() {
+    let module = ucrt();
+    let mut absent: Vec<&str> = Vec::new();
+    for name in SECOND_BATCH {
+        if lookup(module, name).is_none() {
+            absent.push(name);
+        }
+    }
+    assert!(absent.is_empty(), "not resolvable: {absent:?}");
+    let _ = FreeLibrary(module);
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn read_wide(pointer: *const u16) -> String {
+    let mut units = Vec::new();
+    for index in 0..4096 {
+        let unit = unsafe { *pointer.add(index) };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16(&units).expect("the result is UTF-16")
+}
+
+type WcstokS = unsafe extern "win64" fn(*mut u16, *const u16, *mut *mut u16) -> *mut u16;
+type Wtoi = unsafe extern "win64" fn(*const u16) -> c_int;
+type Wcstoull = unsafe extern "win64" fn(*const u16, *mut *mut u16, c_int) -> u64;
+type Wcstombs = unsafe extern "win64" fn(*mut c_char, *const u16, usize) -> usize;
+type Strerror = unsafe extern "win64" fn(c_int) -> *mut c_char;
+type Isnan = unsafe extern "win64" fn(f64) -> c_int;
+type AtQuickExit = unsafe extern "win64" fn(usize) -> c_int;
+type Fopen = unsafe extern "win64" fn(*const c_char, *const c_char) -> *mut c_void;
+type Fread = unsafe extern "win64" fn(*mut c_void, usize, usize, *mut c_void) -> usize;
+type Fseek = unsafe extern "win64" fn(*mut c_void, i32, c_int) -> c_int;
+type Ferror = unsafe extern "win64" fn(*mut c_void) -> c_int;
+type Fclose = unsafe extern "win64" fn(*mut c_void) -> c_int;
+
+#[test]
+fn wcstok_s_splits_and_skips_empty_tokens() {
+    let module = ucrt();
+    let tokenize: WcstokS = unsafe { function(module, "wcstok_s") };
+    let delimiters = wide(",");
+    let mut text = wide("a,b,,c");
+    let mut context: *mut u16 = core::ptr::null_mut();
+    // The first call names the string; the rest continue from `context`
+    // by passing NULL, as `wcstok_s` documents.
+    let mut string = text.as_mut_ptr();
+    let mut tokens = Vec::new();
+    loop {
+        let token = unsafe { tokenize(string, delimiters.as_ptr(), &mut context) };
+        string = core::ptr::null_mut();
+        if token.is_null() {
+            break;
+        }
+        tokens.push(read_wide(token));
+    }
+    assert_eq!(tokens, ["a", "b", "c"]);
+    let _ = FreeLibrary(module);
+}
+
+#[test]
+fn the_wide_conversions_parse_and_clamp() {
+    let module = ucrt();
+    let to_int: Wtoi = unsafe { function(module, "_wtoi") };
+    let to_ull: Wcstoull = unsafe { function(module, "wcstoull") };
+    let to_narrow: Wcstombs = unsafe { function(module, "wcstombs") };
+
+    let spaced = wide("  -42xyz");
+    assert_eq!(unsafe { to_int(spaced.as_ptr()) }, -42);
+    let overflow = wide("99999999999999999999999");
+    assert_eq!(unsafe { to_int(overflow.as_ptr()) }, c_int::MAX, "clamped");
+
+    let max = wide("18446744073709551615");
+    let mut end: *mut u16 = core::ptr::null_mut();
+    assert_eq!(unsafe { to_ull(max.as_ptr(), &mut end, 10) }, u64::MAX);
+    assert_eq!(unsafe { *end }, 0, "the whole string was consumed");
+    let hex = wide("0x1f");
+    assert_eq!(unsafe { to_ull(hex.as_ptr(), core::ptr::null_mut(), 0) }, 31);
+    let negative = wide("-1");
+    assert_eq!(unsafe { to_ull(negative.as_ptr(), core::ptr::null_mut(), 10) }, u64::MAX);
+
+    let text = wide("héllo");
+    let needed = unsafe { to_narrow(core::ptr::null_mut(), text.as_ptr(), 0) };
+    assert_eq!(needed, 6, "h + two bytes for é + l + l + o");
+    let mut buffer = [0u8; 16];
+    let written = unsafe { to_narrow(buffer.as_mut_ptr().cast(), text.as_ptr(), buffer.len()) };
+    assert_eq!(written, 6);
+    assert_eq!(&buffer[..6], b"h\xc3\xa9llo");
+    assert_eq!(buffer[6], 0);
+    let _ = FreeLibrary(module);
+}
+
+#[test]
+fn strerror_names_the_error_and_isnan_sees_nan() {
+    let module = ucrt();
+    let describe: Strerror = unsafe { function(module, "strerror") };
+    let message = unsafe { describe(22) };
+    assert!(!message.is_null());
+    let mut bytes = Vec::new();
+    for index in 0..128 {
+        let byte = unsafe { *message.add(index) };
+        if byte == 0 {
+            break;
+        }
+        bytes.push(byte as u8);
+    }
+    assert_eq!(String::from_utf8(bytes).unwrap(), "Invalid argument");
+
+    let isnan: Isnan = unsafe { function(module, "_isnan") };
+    assert_ne!(unsafe { isnan(f64::NAN) }, 0);
+    // `_isnan` is the NaN predicate alone: an infinity is not a NaN.
+    assert_eq!(unsafe { isnan(f64::INFINITY) }, 0);
+    assert_eq!(unsafe { isnan(1.0) }, 0);
+    let _ = FreeLibrary(module);
+}
+
+unsafe extern "win64" fn quick_exit_stub() {}
+
+#[test]
+fn a_quick_exit_registration_is_accepted_and_a_null_one_refused() {
+    let module = ucrt();
+    let register: AtQuickExit = unsafe { function(module, "_crt_at_quick_exit") };
+    assert_eq!(unsafe { register(0) }, 22, "EINVAL");
+    assert_eq!(
+        unsafe { register(quick_exit_stub as *const () as usize) },
+        0
+    );
+    let _ = FreeLibrary(module);
+}
+
+#[test]
+fn ferror_reports_the_error_flag_and_seek_clears_it() {
+    let module = ucrt();
+    let open: Fopen = unsafe { function(module, "fopen") };
+    let read: Fread = unsafe { function(module, "fread") };
+    let seek: Fseek = unsafe { function(module, "fseek") };
+    let error: Ferror = unsafe { function(module, "ferror") };
+    let close: Fclose = unsafe { function(module, "fclose") };
+
+    let directory = std::env::temp_dir();
+    let name = format!(
+        "larp-ferror-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let path = directory.join(name);
+    let path_text = CString::new(path.to_str().unwrap()).unwrap();
+    let mode = CString::new("w").unwrap();
+    let stream = unsafe { open(path_text.as_ptr(), mode.as_ptr()) };
+    assert!(!stream.is_null(), "the temporary file opens for writing");
+    assert_eq!(unsafe { error(stream) }, 0, "a fresh stream has no error");
+
+    let mut buffer = [0u8; 8];
+    assert_eq!(
+        unsafe { read(buffer.as_mut_ptr().cast(), 1, buffer.len(), stream) },
+        0,
+        "reading a write-only stream returns nothing"
+    );
+    assert_ne!(unsafe { error(stream) }, 0, "and sets the error flag");
+
+    assert_eq!(unsafe { seek(stream, 0, 0) }, 0);
+    assert_eq!(unsafe { error(stream) }, 0, "a successful seek clears it");
+
+    assert_eq!(unsafe { close(stream) }, 0);
+    let _ = std::fs::remove_file(&path);
+    let _ = FreeLibrary(module);
+}
