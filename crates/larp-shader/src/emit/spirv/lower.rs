@@ -210,6 +210,22 @@ const GLSL_FMIN: u32 = 37;
 const GLSL_FMAX: u32 = 40;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
+const GLSL_SIN: u32 = 13;
+const GLSL_COS: u32 = 14;
+
+/// Whether hardware SGPRs the entry map does not name read as zero and the
+/// console's vertex-fetch call (`s_swappc_b64`) is treated as the no-op its
+/// results arrive from the program's inputs as (`LARP_APPROX_FETCH=1`).
+///
+/// This is a bring-up switch, not the console's semantics: it lets a title
+/// whose fetch model is not lowered yet produce pipelines and frames, at the
+/// cost of the values those registers would have carried.
+fn approx_fetch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_APPROX_FETCH").is_some_and(|value| value != "0")
+    })
+}
 
 /// The stage inputs and outputs, the structure and the program.
 pub struct Parts<'a> {
@@ -1584,6 +1600,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 Reg::Scc => Val::Missing("SCC on entry"),
                 Reg::S(_) => match self.x.io.inputs.iter().find(|i| i.0 == value).map(|i| i.1) {
                     Some(input) => self.input_value(input)?,
+                    None if approx_fetch() => Val::I32(self.const_i32(0)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::V(_) => match self.x.io.inputs.iter().find(|i| i.0 == value).map(|i| i.1) {
@@ -5145,7 +5162,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 self.write_float(inst, x, guard)
             }
             "v_sqrt_f32" | "v_rsq_f32" | "v_rndne_f32" | "v_floor_f32" | "v_ceil_f32"
-            | "v_trunc_f32" | "v_fract_f32" => {
+            | "v_trunc_f32" | "v_fract_f32" | "v_sin_f32" | "v_cos_f32" => {
                 let a = self.fsrc(inst, 0)?;
                 let set = self.glsl()?;
                 let op = match name {
@@ -5155,13 +5172,16 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                     "v_floor_f32" => GLSL_FLOOR,
                     "v_ceil_f32" => GLSL_CEIL,
                     "v_trunc_f32" => GLSL_TRUNC,
+                    "v_sin_f32" => GLSL_SIN,
+                    "v_cos_f32" => GLSL_COS,
                     _ => GLSL_FRACT,
                 };
                 let x = self.f.ext_inst(self.f32_ty, set, op, &[a]);
                 self.write_float(inst, x, guard)
             }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_i32_f32" | "v_cvt_u32_f32"
-            | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
+            | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" | "v_cvt_f32_ubyte0"
+            | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
                 let mut a = self.fsrc(inst, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
                     let h = self.f.constant_f32(0.5);
@@ -5179,6 +5199,27 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                     "v_cvt_f32_u32" => {
                         let bits = self.value_of(inst, v.src[0])?;
                         self.f.convert_u_to_f(self.f32_ty, bits)
+                    }
+                    "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
+                    | "v_cvt_f32_ubyte3" => {
+                        // D = (float)((S0 >> (8 * n)) & 0xff)
+                        let bits = self.value_of(inst, v.src[0])?;
+                        let shift = match name {
+                            "v_cvt_f32_ubyte1" => 8,
+                            "v_cvt_f32_ubyte2" => 16,
+                            "v_cvt_f32_ubyte3" => 24,
+                            _ => 0,
+                        };
+                        let byte = if shift == 0 {
+                            let mask = self.const_i32(0xff);
+                            self.f.and(self.i32_ty, bits, mask)
+                        } else {
+                            let k = self.const_i32(shift);
+                            let shifted = self.f.shr_u(self.i32_ty, bits, k);
+                            let mask = self.const_i32(0xff);
+                            self.f.and(self.i32_ty, shifted, mask)
+                        };
+                        self.f.convert_u_to_f(self.f32_ty, byte)
                     }
                     "v_cvt_u32_f32" => self.f.convert_f_to_u(self.i32_ty, a),
                     _ => self.f.convert_f_to_s(self.i32_ty, a),
@@ -5607,6 +5648,12 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             // of 16-bit results either), so the write is accepted as the
             // mode the emitter already assumes rather than failing the
             // whole shader.
+            return Ok(());
+        }
+        if name == "s_swappc_b64" && approx_fetch() {
+            // The console's vertex-fetch call: its results are supplied as
+            // the program's inputs, so with the bring-up switch the call
+            // itself emits nothing.
             return Ok(());
         }
         if matches!(
