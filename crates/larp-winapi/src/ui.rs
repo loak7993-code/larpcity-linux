@@ -867,11 +867,15 @@ pub fn instance_extensions(hwnd: HWND) -> Vec<&'static std::ffi::CStr> {
 /// The X11 window behind an `HWND`, shared so a swap chain can keep the
 /// display connection alive while its Vulkan surface exists.
 pub fn native_window(hwnd: HWND) -> Option<Arc<NativeWindow>> {
-    windows()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let windows = windows().lock().unwrap_or_else(|e| e.into_inner());
+    windows
         .get(&id(hwnd))
         .and_then(|window| window.native.clone())
+        // A console title presents on its one window; the handle it passes
+        // there (the console's core-window handle, often 0) may name no
+        // window this facade created, and that window is still the one to
+        // present on.
+        .or_else(|| windows.values().find_map(|window| window.native.clone()))
 }
 
 /// Makes a Vulkan surface for an `HWND`'s X11 window on `instance`.
