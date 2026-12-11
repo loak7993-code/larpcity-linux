@@ -49,13 +49,35 @@ impl crate::core::CanInto<ID3DInclude> for ID3DInclude {}
 
 /// The shader compiler (`d3dcompiler`), `Win32::Graphics::Direct3D::Fxc`.
 pub mod Fxc {
-    //! HLSL compilation.
+    //! HLSL compilation, natively, through the host's `dxc`.
     //!
-    //! Not implemented natively yet: the facade answers `E_NOTIMPL` with no
-    //! code or error blob, which the callers treat as "this shader could
-    //! not be compiled" and disable the pass it was for.
+    //! The Windows callers expect a `d3dcompiler` blob; this facade runs the
+    //! host's DirectXShaderCompiler (`dxc`) with `-spirv` and returns the
+    //! SPIR-V words as the blob. Pipeline creation sniffs the SPIR-V magic
+    //! and hands the module straight to Vulkan (no DXBC container, no DXIL).
+    //!
+    //! Only sources written for the native path compile: a source opts in
+    //! with a `LARP_VULKAN` conditional (the renderer's own shaders do), in
+    //! which it declares the layout the Linux facade can bind — `b0` as a
+    //! push-constant block (`[[vk::push_constant]] ConstantBuffer<T>`) and a
+    //! texture/sampler pair as one `[[vk::combinedImageSampler]]` binding.
+    //! A source without the conditional compiled into a DXBC blob by the
+    //! Windows compiler would put its `b0` in a descriptor this facade never
+    //! binds, so it is refused with an error blob naming the reason instead
+    //! of running with the wrong constants.
+    //!
+    //! The compiler is `DXC` (or `LARP_DXC`) when set, else `dxc` on the
+    //! path, else `larp-tools/bin/dxc` beside the executable or the working
+    //! directory. Include handlers are not supported (the renderer's
+    //! shaders pass none); defines are passed with `-D`.
+
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::ffi::{CStr, OsString};
+    use std::path::PathBuf;
+    use std::process::Command;
 
     use super::{D3D_SHADER_MACRO, ID3DBlob, ID3DInclude};
+    use crate::core::Param;
 
     pub const D3DCOMPILE_DEBUG: u32 = 1;
     pub const D3DCOMPILE_SKIP_VALIDATION: u32 = 2;
@@ -64,7 +86,100 @@ pub mod Fxc {
     pub const D3DCOMPILE_OPTIMIZATION_LEVEL1: u32 = 0;
     pub const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 
-    /// Compiles HLSL `source` for `target` (e.g. `cs_5_1`).
+    /// The host's profiled target for a `d3dcompiler` one. SPIR-V needs
+    /// Shader Model 6, so the 5.x profiles the renderer asks for become 6.6.
+    fn native_target(target: &str) -> Option<String> {
+        let (stage, version) = target.split_once('_')?;
+        if stage.is_empty() || version.is_empty() {
+            return None;
+        }
+        if version.starts_with('6') {
+            return Some(target.to_owned());
+        }
+        Some(format!("{stage}_6_6"))
+    }
+
+    /// The text of a `PCSTR` argument.
+    fn text(pointer: *const u8) -> Option<String> {
+        if pointer.is_null() {
+            return None;
+        }
+        // SAFETY: the caller passes a NUL-terminated string.
+        Some(unsafe { CStr::from_ptr(pointer.cast()) }.to_string_lossy().into_owned())
+    }
+
+    /// The error blob the callers log, when it can be made.
+    fn error_blob(message: &str) -> Option<ID3DBlob> {
+        crate::d3d12::d3d12_root::make_blob(message.as_bytes().to_vec()).ok()
+    }
+
+    /// Where `dxc` may be, in the order tried.
+    fn dxc_candidates() -> Vec<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for name in ["LARP_DXC", "DXC"] {
+            if let Some(named) = std::env::var_os(name).filter(|value| !value.is_empty()) {
+                candidates.push(named.into());
+            }
+        }
+        candidates.push("dxc".into());
+        if let Some(tools) = std::env::var_os("LARP_TOOLS_DIR").filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(tools).join("bin").join("dxc"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for up in 1..=4 {
+                if let Some(root) = exe.ancestors().nth(up) {
+                    candidates.push(root.join("larp-tools").join("bin").join("dxc"));
+                }
+            }
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("..").join("larp-tools").join("bin").join("dxc"));
+            candidates.push(cwd.join("larp-tools").join("bin").join("dxc"));
+        }
+        candidates
+    }
+
+    /// The `-fvk-bind-register` arguments the native path fixes: `tN` and
+    /// `sN` share binding `N` (a `[[vk::combinedImageSampler]]` pair is one
+    /// binding), `uN` sits at `500 + N` and `bN` at `1000 + N`.
+    fn binding_arguments() -> Vec<OsString> {
+        let mut args: Vec<OsString> = Vec::new();
+        const MAX_REGISTER: u32 = 16;
+        for register in 0..MAX_REGISTER {
+            args.push("-fvk-bind-register".into());
+            args.push(format!("t{register}").into());
+            for value in ["0", &register.to_string(), "0"] {
+                args.push(value.into());
+            }
+        }
+        for register in 0..MAX_REGISTER {
+            args.push("-fvk-bind-register".into());
+            args.push(format!("s{register}").into());
+            for value in ["0", &register.to_string(), "0"] {
+                args.push(value.into());
+            }
+        }
+        // dxc refuses a class shift together with per-register bindings,
+        // and the adapted sources use only textures/samplers (an unadapted
+        // source with UAVs or CBVs is refused before this point).
+        args
+    }
+
+    fn temporary(extension: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "larp-d3dcompile-{}-{}-{sequence}.{extension}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|since| since.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    /// Compiles HLSL `source` for `target` (e.g. `cs_5_1`) to SPIR-V words
+    /// with the host's `dxc`, or fills the error blob with what went wrong.
     ///
     /// # Safety
     /// The pointers, when not null, must be valid for the call.
@@ -88,30 +203,175 @@ pub mod Fxc {
         P5: crate::core::Param<crate::core::PCSTR>,
         P6: crate::core::Param<crate::core::PCSTR>,
     {
-        let _ = (
-            psrcdata,
-            srcdatasize,
-            psourcename,
-            pdefines,
-            pinclude,
-            pentrypoint,
-            ptarget,
-            flags1,
-            flags2,
-        );
-        if !ppcode.is_null() {
-            // SAFETY: the caller's out pointer (checked above).
-            unsafe { *ppcode = None };
+        let _ = (psourcename, flags2);
+        let fail = |message: &str| {
+            if let Some(errors) = pperrormsgs
+                && !errors.is_null()
+            {
+                // SAFETY: the caller's out pointer (checked above).
+                unsafe { *errors = error_blob(message) };
+            }
+            crate::core::Error::new(crate::Win32::Foundation::E_FAIL, message.to_owned())
+        };
+        if ppcode.is_null() {
+            return Err(crate::core::Error::from_hresult(
+                crate::Win32::Foundation::E_INVALIDARG,
+            ));
         }
-        if let Some(pperrormsgs) = pperrormsgs
-            && !pperrormsgs.is_null()
+        // SAFETY: the caller's out pointer (checked above).
+        unsafe { *ppcode = None };
+        if let Some(errors) = pperrormsgs
+            && !errors.is_null()
         {
             // SAFETY: the caller's out pointer (checked above).
-            unsafe { *pperrormsgs = None };
+            unsafe { *errors = None };
         }
-        // TODO: compile HLSL natively (the DXBC container and the shader
-        // compiler live in larp-shader for the console's own programs).
-        Err(crate::core::Error::from_hresult(crate::Win32::Foundation::E_NOTIMPL))
+        if psrcdata.is_null() || srcdatasize == 0 {
+            return Err(fail("the shader source is empty"));
+        }
+        // SAFETY: the caller passes `srcdatasize` readable bytes.
+        let source = unsafe { core::slice::from_raw_parts(psrcdata.cast::<u8>(), srcdatasize) };
+        let source = String::from_utf8_lossy(source);
+        if let Some(include) = pinclude.param()
+            && !include.0.is_null()
+        {
+            return Err(fail(
+                "the native compiler does not call ID3DInclude handlers; pass the include text in the source",
+            ));
+        }
+        if !source.contains("LARP_VULKAN") {
+            return Err(fail(
+                "the shader is not written for the native path: wrap its layout in `#ifdef LARP_VULKAN` (push-constant b0, combined image sampler) so the Linux facade can bind it",
+            ));
+        }
+        let Some(entry) = pentrypoint.param().and_then(|name| text(name.as_ptr())) else {
+            return Err(fail("no entry point was named"));
+        };
+        let Some(target) = ptarget.param().and_then(|name| text(name.as_ptr())) else {
+            return Err(fail("no target profile was named"));
+        };
+        let Some(target) = native_target(&target) else {
+            return Err(fail("the target profile is not a shader model/profile pair"));
+        };
+
+        let source_path = temporary("hlsl");
+        let output_path = temporary("spv");
+        if let Err(error) = std::fs::write(&source_path, source.as_bytes()) {
+            return Err(fail(&format!(
+                "the shader source could not be written to {}: {error}",
+                source_path.display()
+            )));
+        }
+
+        let mut define_arguments: Vec<OsString> = Vec::new();
+        if let Some(defines) = pdefines
+            && !defines.is_null()
+        {
+            let mut at = defines;
+            // SAFETY: the caller passes a NUL-name-terminated macro array.
+            while unsafe { !(*at).Name.0.is_null() } {
+                let name = text(unsafe { (*at).Name.0 });
+                let definition = text(unsafe { (*at).Definition.0 });
+                if let Some(name) = name {
+                    match definition {
+                        Some(definition) => {
+                            define_arguments.push(format!("-D{name}={definition}").into());
+                        }
+                        None => define_arguments.push(format!("-D{name}").into()),
+                    }
+                }
+                at = unsafe { at.add(1) };
+            }
+        }
+
+        let mut last_error = String::from("no dxc was found (name one in DXC)");
+        let mut ran = false;
+        for candidate in dxc_candidates() {
+            let mut command = Command::new(&candidate);
+            command
+                .arg("-nologo")
+                .arg("-spirv")
+                .arg("-HV")
+                .arg("2021")
+                .arg("-T")
+                .arg(&target)
+                .arg("-E")
+                .arg(&entry)
+                .arg("-fvk-use-dx-layout")
+                .arg("-fspv-target-env=vulkan1.2")
+                .arg("-DLARP_VULKAN=1");
+            if flags1 & D3DCOMPILE_SKIP_OPTIMIZATION != 0 {
+                command.arg("-Od");
+            }
+            command.args(&define_arguments);
+            command.args(binding_arguments());
+            command.arg("-Fo").arg(&output_path).arg(&source_path);
+            let output = match command.output() {
+                Ok(output) => output,
+                Err(error) => {
+                    last_error = format!(
+                        "dxc ({}) did not start: {error}",
+                        candidate.display()
+                    );
+                    continue;
+                }
+            };
+            ran = true;
+            if !output.status.success() {
+                let mut message = String::from_utf8_lossy(&output.stderr).into_owned();
+                message.push_str(&String::from_utf8_lossy(&output.stdout));
+                last_error = format!(
+                    "dxc ({}) refused {entry} ({target}):\n{message}",
+                    candidate.display()
+                );
+                break;
+            }
+            // SAFETY: dxc wrote the named file and the process is done.
+            match std::fs::read(&output_path) {
+                Ok(bytes) if bytes.len() >= 4 => {
+                    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    // The same magic `d3d12_shader::sniff` reads.
+                    if magic != 0x0723_0203 {
+                        last_error = format!(
+                            "dxc ({}) wrote {} bytes without the SPIR-V magic",
+                            candidate.display(),
+                            bytes.len()
+                        );
+                        break;
+                    }
+                    let _ = std::fs::remove_file(&source_path);
+                    let _ = std::fs::remove_file(&output_path);
+                    let blob = crate::d3d12::d3d12_root::make_blob(bytes).map_err(|error| {
+                        crate::core::Error::new(
+                            crate::Win32::Foundation::E_FAIL,
+                            format!("the SPIR-V blob could not be made: {:#x}", error.code().0),
+                        )
+                    })?;
+                    // SAFETY: the caller's out pointer (checked above).
+                    unsafe { *ppcode = Some(blob) };
+                    return Ok(());
+                }
+                Ok(bytes) => {
+                    last_error = format!(
+                        "dxc ({}) wrote no SPIR-V ({} bytes)",
+                        candidate.display(),
+                        bytes.len()
+                    );
+                    break;
+                }
+                Err(error) => {
+                    last_error = format!(
+                        "dxc ({}) wrote no output to read: {error}",
+                        candidate.display()
+                    );
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&output_path);
+        let prefix = if ran { "" } else { "" };
+        Err(fail(&format!("{prefix}{last_error}")))
     }
 }
 

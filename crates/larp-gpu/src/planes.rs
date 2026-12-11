@@ -33,6 +33,24 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
+// The Linux facade compiles this with dxc -spirv and binds it against the
+// pass's Vulkan layout: b0 is the push-constant block the root signature's
+// 32-bit constants are pushed into, and the texture and its sampler are one
+// combined image sampler whose sampler comes from the static sampler. The
+// Windows compiler sees the D3D12 declaration below, unchanged.
+#ifdef LARP_VULKAN
+struct Params_t {
+    float exposure_mul;
+    float paper_white_nits;
+    uint flags;
+};
+[[vk::push_constant]] ConstantBuffer<Params_t> params_cb;
+[[vk::combinedImageSampler]] Texture2D<float4> plane : register(t0);
+[[vk::combinedImageSampler]] SamplerState stretch : register(s0);
+#define exposure_mul params_cb.exposure_mul
+#define paper_white_nits params_cb.paper_white_nits
+#define flags params_cb.flags
+#else
 Texture2D<float4> plane : register(t0);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
@@ -40,6 +58,7 @@ cbuffer Params : register(b0) {
     float paper_white_nits;
     uint flags;
 };
+#endif
 struct Corner {
     float4 at : SV_Position;
     float2 uv : TEXCOORD0;
@@ -351,6 +370,18 @@ pub(crate) fn record(
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+    // Said once: the first plane this run actually draws is proof the pass
+    // made its pipeline and the window has a frame to show.
+    static DRAWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if DRAWN.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::info!(
+            width = size[0],
+            height = size[1],
+            format = format.0,
+            blend,
+            "present planes: drawing a plane into the window's back buffer"
+        );
+    }
     let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,

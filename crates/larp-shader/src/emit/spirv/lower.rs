@@ -5008,6 +5008,57 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 .ok_or_else(|| unsupported_at(at, "a missing operand"))?;
             l.value_of(inst, op)
         };
+        if matches!(
+            name,
+            "v_lshl_add_u32"
+                | "v_lshl_or_b32"
+                | "v_add_lshl_u32"
+                | "v_and_or_b32"
+                | "v_or3_b32"
+                | "v_xad_u32"
+                | "v_add3_u32"
+                | "v_xor3_b32"
+        ) {
+            if v.abs != 0 || v.neg != 0 {
+                return Err(unsupported_at(at, name));
+            }
+            let (a, b, d) = (src(self, 0)?, src(self, 1)?, src(self, 2)?);
+            let k31 = self.const_i32(31);
+            let x = match name {
+                // D = (S0 << (S1 & 31)) + S2 (and the `or` twin).
+                "v_lshl_add_u32" | "v_lshl_or_b32" => {
+                    let shift = self.f.and(self.i32_ty, b, k31);
+                    let t = self.f.shl(self.i32_ty, a, shift);
+                    if name == "v_lshl_add_u32" {
+                        self.f.iadd(self.i32_ty, t, d)
+                    } else {
+                        self.f.or(self.i32_ty, t, d)
+                    }
+                }
+                // D = (S0 + S1) << (S2 & 31).
+                "v_add_lshl_u32" => {
+                    let t = self.f.iadd(self.i32_ty, a, b);
+                    let shift = self.f.and(self.i32_ty, d, k31);
+                    self.f.shl(self.i32_ty, t, shift)
+                }
+                _ => {
+                    let ty = self.i32_ty;
+                    let first = match name {
+                        "v_and_or_b32" => self.f.and(ty, a, b),
+                        "v_or3_b32" => self.f.or(ty, a, b),
+                        "v_xad_u32" => self.f.xor(ty, a, b),
+                        "v_add3_u32" => self.f.iadd(ty, a, b),
+                        _ => self.f.xor(ty, a, b),
+                    };
+                    match name {
+                        "v_and_or_b32" | "v_or3_b32" => self.f.or(ty, first, d),
+                        "v_xad_u32" | "v_add3_u32" => self.f.iadd(ty, first, d),
+                        _ => self.f.xor(ty, first, d),
+                    }
+                }
+            };
+            return self.write_int(inst, x, guard);
+        }
         if let Some((op, _signed)) = integer_op(name) {
             if v.abs != 0 || v.neg != 0 {
                 return Err(unsupported_at(at, name));
@@ -5549,14 +5600,18 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         if dst_value.is_some_and(|v| self.is_mask(v)) {
             return Ok(());
         }
+        if matches!(name, "s_setreg_b32" | "s_setreg_imm32_b32") {
+            // A write to a hardware register: the float MODE's round,
+            // denormal and clamp bits, or a scratch base. The IR does not
+            // carry hardware state (the emitter never models the round mode
+            // of 16-bit results either), so the write is accepted as the
+            // mode the emitter already assumes rather than failing the
+            // whole shader.
+            return Ok(());
+        }
         if matches!(
             name,
-            "s_setreg_b32"
-                | "s_setreg_imm32_b32"
-                | "s_getreg_b32"
-                | "s_setpc_b64"
-                | "s_swappc_b64"
-                | "s_version"
+            "s_getreg_b32" | "s_setpc_b64" | "s_swappc_b64" | "s_version"
         ) || name.starts_with("s_waitcnt")
         {
             return Err(unsupported_at(at, name));

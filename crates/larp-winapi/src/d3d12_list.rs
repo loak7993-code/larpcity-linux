@@ -1999,9 +1999,23 @@ fn flush_roots(
                     let Some(binding) = root.binding(param_index as u32, range_index as u32) else {
                         continue;
                     };
+                    // The module may declare the range's image and its
+                    // sampler as one combined binding (the native HLSL
+                    // path's `[[vk::combinedImageSampler]]`); the layout
+                    // then names the sampler, and the write is combined.
+                    let combined_image = root
+                        .descriptor_layout()
+                        .ok()
+                        .and_then(|layout| layout.binding(binding).map(|spec| spec.ty))
+                        == Some(vk::DescriptorType::COMBINED_IMAGE_SAMPLER);
                     slots.visit_table_range(base, range.count, since, generation, |i, view| {
-                        let Some(ty) = table_descriptor_type(range.range_type, view) else {
-                            return;
+                        let ty = if combined_image && view.image_view().is_some() {
+                            vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                        } else {
+                            let Some(ty) = table_descriptor_type(range.range_type, view) else {
+                                return;
+                            };
+                            ty
                         };
                         match view {
                             super::d3d12_desc::View::Cbv { location, size } => {

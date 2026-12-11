@@ -93,6 +93,11 @@ pub struct RootSignatureState {
     mapping: Mutex<Option<Vec<Vec<u32>>>>,
     layout: Mutex<Option<DescriptorLayout>>,
     pipeline_layout: Mutex<Option<PipelineLayout>>,
+    /// Immutable samplers made from the static samplers, by binding. They
+    /// are kept for the process: a layout may be rebuilt when a new
+    /// reflection arrives, and a sampler handle must outlive every layout
+    /// that names it.
+    immutable: Mutex<Vec<(u32, ash::vk::Sampler)>>,
 }
 
 impl std::fmt::Debug for RootSignatureState {
@@ -152,6 +157,7 @@ fn from_parts(
         mapping: Mutex::new(None),
         layout: Mutex::new(None),
         pipeline_layout: Mutex::new(None),
+        immutable: Mutex::new(Vec::new()),
     }
 }
 
@@ -250,6 +256,32 @@ impl RootSignatureState {
             .mapping
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(mapping);
+    }
+
+    /// The immutable sampler for reflected binding `binding`, made once
+    /// from the root signature's static `descriptor`. The handle is kept
+    /// for the process (the wrapper is forgotten, so the device keeps it
+    /// alive); a rebuilt layout reuses it.
+    fn immutable_sampler(
+        &self,
+        binding: u32,
+        descriptor: &D3D12_STATIC_SAMPLER_DESC,
+    ) -> Option<ash::vk::Sampler> {
+        let mut kept = self
+            .immutable
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, sampler)) = kept.iter().find(|(at, _)| *at == binding) {
+            return Some(*sampler);
+        }
+        let info = super::d3d12_desc::sampler_info_static(descriptor);
+        let sampler = larp_vk::sampler::Sampler::new(&self.device, &info).ok()?;
+        let handle = sampler.handle();
+        // A static sampler belongs to the device's lifetime; the raw handle
+        // must not be destroyed when the wrapper goes.
+        std::mem::forget(sampler);
+        kept.push((binding, handle));
+        Some(handle)
     }
 
     /// The installed reflections' set-0 bindings, one per binding number
@@ -355,6 +387,35 @@ impl RootSignatureState {
                 binding.ty,
                 count,
                 vk::ShaderStageFlags::ALL,
+            );
+        }
+        // D3D12 static samplers are immutable samplers on the module's
+        // combined image sampler bindings: the native HLSL path declares a
+        // texture and its sampler as one binding
+        // (`[[vk::combinedImageSampler]]`), which is what a D3D12 static
+        // sampler pairs with. Pair them in register order with those
+        // bindings in binding order; an array binding keeps its allocated
+        // samplers.
+        let combined: Vec<(u32, bool)> = self
+            .reflected_bindings()
+            .iter()
+            .filter(|binding| binding.ty == ash::vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .map(|binding| (binding.binding, binding.array))
+            .collect();
+        let mut statics = self.static_samplers.clone();
+        statics.sort_by_key(|sampler| (sampler.RegisterSpace, sampler.ShaderRegister));
+        for ((binding, array), descriptor) in combined.into_iter().zip(statics.iter()) {
+            if array {
+                continue;
+            }
+            let Some(sampler) = self.immutable_sampler(binding, descriptor) else {
+                continue;
+            };
+            builder = builder.immutable_sampler(
+                binding,
+                ash::vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                ash::vk::ShaderStageFlags::ALL,
+                &[sampler],
             );
         }
         let layout = builder

@@ -30,7 +30,8 @@ use crate::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
     D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_RENDER_TARGET_VIEW_DESC,
-    D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC,
+    D3D12_SAMPLER_DESC, D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_STATIC_SAMPLER_DESC,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC,
 };
 use crate::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use crate::core::{Error, Param, Result};
@@ -931,12 +932,58 @@ pub fn sampler_info(desc: &D3D12_SAMPLER_DESC) -> SamplerInfo {
     info
 }
 
+/// The sampler a `D3D12_STATIC_SAMPLER_DESC` (a root signature's static
+/// sampler) describes. The filter bits are decoded properly here: a static
+/// sampler's filter is the full `D3D12_FILTER` (mag in bit 2, min in bit 4,
+/// mip in bit 8), not the low-two-bit shortcut the descriptor heap's
+/// sampler records use.
+pub fn sampler_info_static(desc: &D3D12_STATIC_SAMPLER_DESC) -> SamplerInfo {
+    let filter = desc.Filter.0;
+    let mut info = SamplerInfo::default();
+    let linear = |bit: i32| filter & bit != 0;
+    info.mag_filter = if linear(0x4) { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    info.min_filter = if linear(0x10) { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+    info.mipmap_mode = if linear(0x100) {
+        vk::SamplerMipmapMode::LINEAR
+    } else {
+        vk::SamplerMipmapMode::NEAREST
+    };
+    info.address_u = address_mode(desc.AddressU.0);
+    info.address_v = address_mode(desc.AddressV.0);
+    info.address_w = address_mode(desc.AddressW.0);
+    info.mip_lod_bias = desc.MipLODBias;
+    info.anisotropy = if filter & 0x40 != 0 {
+        desc.MaxAnisotropy.max(1) as f32
+    } else {
+        1.0
+    };
+    if filter & 0x80 != 0 || desc.ComparisonFunc.0 != 0 {
+        info.compare = Some(compare_op(desc.ComparisonFunc.0));
+    }
+    info.min_lod = desc.MinLOD.max(0.0);
+    // Static samplers spell "no limit" as FLT_MAX; Vulkan takes a large
+    // finite limit the same way.
+    info.max_lod = if desc.MaxLOD.is_finite() {
+        desc.MaxLOD.max(0.0)
+    } else {
+        1000.0
+    };
+    info.border = match desc.BorderColor.0 {
+        0 => vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
+        2 => vk::BorderColor::FLOAT_OPAQUE_WHITE,
+        _ => vk::BorderColor::FLOAT_OPAQUE_BLACK,
+    };
+    info
+}
+
 fn address_mode(mode: i32) -> vk::SamplerAddressMode {
+    // D3D12_TEXTURE_ADDRESS_MODE: 1 WRAP, 2 MIRROR, 3 CLAMP, 4 BORDER,
+    // 5 MIRROR_ONCE.
     match mode {
-        1 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
-        2 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
-        3 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        2 => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        3 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         4 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
+        5 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
         _ => vk::SamplerAddressMode::REPEAT,
     }
 }
