@@ -145,23 +145,31 @@
 //!   per-vertex inputs (`PerVertexKHR`) for them. The barycentric VGPRs
 //!   (`Input::Barycentric`) and packed 16-bit input signatures are not
 //!   declared; only the direct interpolation fetch is lowered.
-//! * Cross-lane operations: `v_readlane`, `v_readfirstlane`, `v_writelane`,
-//!   DPP, `v_mbcnt`, ballots, subgroup operations. Lane masks as *data* are
-//!   refused (`Atom::Opaque` and constant masks included).
+//! * Cross-lane operations: `v_readlane`, `v_writelane`, DPP, `v_mbcnt`,
+//!   ballots, subgroup operations. Lane masks as *data* are refused
+//!   (`Atom::Opaque` and constant masks included). `v_readfirstlane_b32` is
+//!   lowered to a host subgroup broadcast under `LARP_APPROX_LANES=1` only
+//!   (see `approx_lanes`): it reads the first active host invocation, so it
+//!   differs from the console when the console's lane 0 is masked off.
 //! * `v_movrel*`, `v_swap`, `v_permlane*`, `v_perm` and other lane-indexed
 //!   moves.
 //! * 16-bit (`v_*_f16`, `v_cvt_f16_*`, `v_cvt_f32_f16`) and 64-bit
-//!   (`*_b64`, `*_f64`, `v_*_u64`) arithmetic; `v_mul_hi_i32`.
+//!   (`*_b64`, `*_f64`, `v_*_u64`) arithmetic.
 //! * Exports: compressed (f16) exports, conditional exports (`EXEC` at the
 //!   `done` export means "discard" in DXIL; here it is refused), per-primitive
 //!   outputs, clip/cull distance exports (`pos1`/`pos2`), stencil/sample-mask
 //!   depth channels, and mesh/geometry stages. Integer render targets are
 //!   declared as `vec4` floats.
-//! * Divisions (`v_div_scale/fmas/fixup`), transcendental instructions
-//!   (`v_sin/cos/log/exp`) are not lowered; `v_rcp_f32` is lowered as `1/x`.
+//! * Divisions (`v_div_scale/fmas/fixup`) are not lowered; `v_rcp_f32` is
+//!   lowered as `1/x`, and `v_sin/cos/exp/log` through GLSL.std.450 (base two
+//!   for `exp`/`log`).
 //! * Float-to-integer conversions are plain `OpConvertFToS/U` (Vulkan leaves
 //!   out-of-range results undefined; the console saturates).
 //! * The wave size (`SubgroupSize`) is not declared.
+//! * SDWA instructions are lowered: each source is its selected byte/word
+//!   (sign- or zero-extended), and only the selected destination byte/word is
+//!   written, with `dst_unused` zeroing, sign-extending or preserving the
+//!   rest. DPP (cross-lane swizzles) stays unsupported.
 //! * `OpVectorShuffle` has no IR counterpart yet: a register is one scalar
 //!   dword, so the vector composites that appear are the interface staging
 //!   vectors (`OpConstantComposite`, `OpCompositeInsert`, `OpCompositeExtract`).
@@ -212,6 +220,8 @@ const GLSL_FCLAMP: u32 = 43;
 const GLSL_FMA: u32 = 50;
 const GLSL_SIN: u32 = 13;
 const GLSL_COS: u32 = 14;
+const GLSL_EXP2: u32 = 29;
+const GLSL_LOG2: u32 = 30;
 
 /// Whether hardware SGPRs the entry map does not name read as zero and the
 /// console's vertex-fetch call (`s_swappc_b64`) is treated as the no-op its
@@ -224,6 +234,23 @@ fn approx_fetch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("LARP_APPROX_FETCH").is_some_and(|value| value != "0")
+    })
+}
+
+/// Whether `v_readfirstlane_b32` may lower to a host subgroup broadcast
+/// (`LARP_APPROX_LANES=1`).
+///
+/// The console reads the value held by the wave's first active lane. The
+/// emitter runs every lane (the EXEC mask is data) and Vulkan's
+/// `OpGroupNonUniformBroadcastFirst` broadcasts the first active host
+/// invocation, which is lane 0 as long as the shader's first lane is not
+/// masked off in the console's EXEC. Values the compiler broadcasts are
+/// uniform in practice; this is a bring-up approximation, not the
+/// console's semantics, and it is off unless asked for.
+fn approx_lanes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_APPROX_LANES").is_some_and(|value| value != "0")
     })
 }
 
@@ -2122,11 +2149,8 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let Fields::Valu(v) = &inst.fields else {
             return Err(unsupported_at(inst.machine.offset, "a float operand"));
         };
-        let op = *v
-            .src
-            .get(k)
-            .ok_or_else(|| unsupported_at(inst.machine.offset, "a missing operand"))?;
-        let mut f = self.float_of(inst, op)?;
+        let bits = self.raw_source(inst, k)?;
+        let mut f = self.f.bitcast(self.f32_ty, bits);
         if v.abs >> k & 1 != 0 {
             let set = self.glsl()?;
             f = self.f.ext_inst(self.f32_ty, set, GLSL_FABS, &[f]);
@@ -2135,6 +2159,103 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             f = self.f.fneg(self.f32_ty, f);
         }
         Ok(f)
+    }
+
+    /// A source dword with the instruction's SDWA selection applied: the
+    /// byte or word `sel` names, zero- or sign-extended to 32 bits.
+    fn sdwa_bits(&mut self, value: Id, sel: u8, sext: bool) -> Id {
+        let ty = self.i32_ty;
+        let (shift, width) = match sel {
+            0..=3 => (8 * u32::from(sel), 8u32),
+            4 => (0, 16),
+            5 => (16, 16),
+            // 6 (dword) and compares' default read the whole dword.
+            _ => return value,
+        };
+        let x = if shift == 0 {
+            value
+        } else {
+            let k = self.const_i32(shift);
+            self.f.shr_u(ty, value, k)
+        };
+        let mask = if width == 8 { 0xff } else { 0xffff };
+        let k = self.const_i32(mask);
+        let x = self.f.and(ty, x, k);
+        if sext {
+            let k = self.const_i32(32 - width);
+            let x = self.f.shl(ty, x, k);
+            self.f.shr_s(ty, x, k)
+        } else {
+            x
+        }
+    }
+
+    /// [`Self::value_of`] with the instruction's SDWA source selection.
+    fn raw_source(&mut self, inst: &Inst, k: usize) -> Result<Id, ShaderError> {
+        let Fields::Valu(v) = &inst.fields else {
+            return Err(unsupported_at(inst.machine.offset, "a value operand"));
+        };
+        let op = *v
+            .src
+            .get(k)
+            .ok_or_else(|| unsupported_at(inst.machine.offset, "a missing operand"))?;
+        let x = self.value_of(inst, op)?;
+        let Some(sdwa) = v.sdwa else {
+            return Ok(x);
+        };
+        let sel = sdwa.src_sel.get(k).copied().unwrap_or(6);
+        let sext = sdwa.sext >> k & 1 != 0;
+        Ok(self.sdwa_bits(x, sel, sext))
+    }
+
+    /// The SDWA destination merge: only `dst_sel`'s byte or word of the
+    /// result is written, and `dst_unused` says what the other bits become
+    /// (zero, the sign extension of the field, or the destination's old
+    /// value). A compare's result is a lane mask and has no field.
+    fn sdwa_result(&mut self, inst: &Inst, bits: Id) -> Result<Id, ShaderError> {
+        let Fields::Valu(v) = &inst.fields else {
+            return Ok(bits);
+        };
+        let Some(sdwa) = v.sdwa else {
+            return Ok(bits);
+        };
+        if !matches!(v.dst, Some(Operand::Vector { .. })) {
+            return Ok(bits);
+        }
+        let reg = Self::vdst(inst)?;
+        let old = self.old_value(inst, reg)?;
+        let (shift, width) = match sdwa.dst_sel {
+            0..=3 => (8 * u32::from(sdwa.dst_sel), 8u32),
+            4 => (0, 16),
+            5 => (16, 16),
+            _ => return Ok(bits),
+        };
+        let ty = self.i32_ty;
+        let mask = (if width == 8 { 0xffu32 } else { 0xffffu32 }) << shift;
+        let keep = self.const_i32(mask);
+        let part = self.f.and(ty, bits, keep);
+        Ok(match sdwa.dst_unused {
+            // Preserve: the bits outside the field stay as they were.
+            2 => {
+                let outside = self.const_i32(!mask);
+                let rest = self.f.and(ty, old, outside);
+                self.f.or(ty, rest, part)
+            }
+            // Sign-extend the written field over the whole destination.
+            1 => {
+                let field = if shift == 0 {
+                    part
+                } else {
+                    let k = self.const_i32(shift);
+                    self.f.shr_u(ty, part, k)
+                };
+                let k = self.const_i32(32 - width);
+                let shifted = self.f.shl(ty, field, k);
+                self.f.shr_s(ty, shifted, k)
+            }
+            // Zero the bits outside the field.
+            _ => part,
+        })
     }
 
     fn glsl(&mut self) -> Result<Id, ShaderError> {
@@ -4969,6 +5090,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 .ext_inst(self.f32_ty, set, GLSL_FCLAMP, &[f, zero, one]);
         }
         let bits = self.f.bitcast(self.i32_ty, f);
+        let bits = self.sdwa_result(inst, bits)?;
         let reg = Self::vdst(inst)?;
         match reg {
             Reg::V(_) => self.write_vec(inst, reg, bits, guard),
@@ -4981,12 +5103,15 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let Fields::Valu(v) = &inst.fields else {
             return Err(unsupported_at(inst.machine.offset, "an integer result"));
         };
-        if v.omod != 0 || v.clamp {
+        // On an SDWA instruction those bits are its destination fields, not
+        // float modifiers.
+        if (v.omod != 0 || v.clamp) && v.sdwa.is_none() {
             return Err(unsupported_at(
                 inst.machine.offset,
                 "integer output modifiers",
             ));
         }
+        let x = self.sdwa_result(inst, x)?;
         match Self::vdst(inst)? {
             Reg::V(_) => self.write_vec(inst, Self::vdst(inst)?, x, guard),
             Reg::S(_) => self.write_scalar(inst, Self::vdst(inst)?, x),
@@ -5003,10 +5128,7 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         let name = inst.name();
         let at = inst.machine.offset;
         if v.dpp.is_some() {
-            return Err(unsupported_at(at, name));
-        }
-        if v.sdwa.is_some() {
-            return Err(unsupported_at(at, name));
+            return Err(unsupported_at(at, "a DPP cross-lane instruction"));
         }
         if let Some(rest) = name
             .strip_prefix("v_cmp_")
@@ -5016,15 +5138,9 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         }
         let guard = self.guard(self.cur_ir, self.cur_inst)?;
         if v.opsel != 0 {
-            return Err(unsupported_at(at, name));
+            return Err(unsupported_at(at, "an operand-select instruction"));
         }
-        let src = |l: &mut Self, k: usize| -> Result<Id, ShaderError> {
-            let op = *v
-                .src
-                .get(k)
-                .ok_or_else(|| unsupported_at(at, "a missing operand"))?;
-            l.value_of(inst, op)
-        };
+        let src = |l: &mut Self, k: usize| -> Result<Id, ShaderError> { l.raw_source(inst, k) };
         if matches!(
             name,
             "v_lshl_add_u32"
@@ -5076,10 +5192,28 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             };
             return self.write_int(inst, x, guard);
         }
-        if let Some((op, _signed)) = integer_op(name) {
-            if v.abs != 0 || v.neg != 0 {
+        if name == "v_readfirstlane_b32" {
+            if !approx_lanes() {
                 return Err(unsupported_at(at, name));
             }
+            let a = src(self, 0)?;
+            self.f
+                .module()
+                .capability(Capability::GroupNonUniformBallot);
+            let scope = self.f.constant_u32(Scope::Subgroup as u32);
+            // The first active host invocation's value, broadcast to the
+            // wave (see `approx_lanes` for the console difference).
+            let x = self.f.raw_result(
+                Op::GroupNonUniformBroadcastFirst as u32,
+                self.i32_ty,
+                &[scope.0, a.0],
+            );
+            return self.write_int(inst, x, guard);
+        }
+        if let Some((op, _signed)) = integer_op(name) {
+            // GFX10's ABS/NEG modifier bits are meaningful on floating
+            // instructions only: the integer opcodes ignore them, and the
+            // compiler leaves them set, so they do not refuse the shader.
             let (a, b) = (src(self, 0)?, src(self, 1)?);
             let x = self.binary_int(op, a, b);
             return self.write_int(inst, x, guard);
@@ -5155,6 +5289,19 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 let x = self.float_max_min(name == "v_max3_f32", t, c);
                 self.write_float(inst, x, guard)
             }
+            "v_med3_f32" => {
+                // D = max(min(S0, S1), min(max(S0, S1), S2)).
+                let (a, b, c) = (
+                    self.fsrc(inst, 0)?,
+                    self.fsrc(inst, 1)?,
+                    self.fsrc(inst, 2)?,
+                );
+                let lo = self.float_max_min(false, a, b);
+                let hi = self.float_max_min(true, a, b);
+                let t = self.float_max_min(false, hi, c);
+                let x = self.float_max_min(true, lo, t);
+                self.write_float(inst, x, guard)
+            }
             "v_rcp_f32" | "v_rcp_iflag_f32" => {
                 let a = self.fsrc(inst, 0)?;
                 let one = self.f.constant_f32(1.0);
@@ -5162,7 +5309,8 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 self.write_float(inst, x, guard)
             }
             "v_sqrt_f32" | "v_rsq_f32" | "v_rndne_f32" | "v_floor_f32" | "v_ceil_f32"
-            | "v_trunc_f32" | "v_fract_f32" | "v_sin_f32" | "v_cos_f32" => {
+            | "v_trunc_f32" | "v_fract_f32" | "v_sin_f32" | "v_cos_f32" | "v_exp_f32"
+            | "v_log_f32" => {
                 let a = self.fsrc(inst, 0)?;
                 let set = self.glsl()?;
                 let op = match name {
@@ -5174,6 +5322,9 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                     "v_trunc_f32" => GLSL_TRUNC,
                     "v_sin_f32" => GLSL_SIN,
                     "v_cos_f32" => GLSL_COS,
+                    // AMD's `v_exp_f32`/`v_log_f32` are base two.
+                    "v_exp_f32" => GLSL_EXP2,
+                    "v_log_f32" => GLSL_LOG2,
                     _ => GLSL_FRACT,
                 };
                 let x = self.f.ext_inst(self.f32_ty, set, op, &[a]);
@@ -5193,17 +5344,17 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 }
                 let x = match name {
                     "v_cvt_f32_i32" => {
-                        let bits = self.value_of(inst, v.src[0])?;
+                        let bits = self.raw_source(inst, 0)?;
                         self.f.convert_s_to_f(self.f32_ty, bits)
                     }
                     "v_cvt_f32_u32" => {
-                        let bits = self.value_of(inst, v.src[0])?;
+                        let bits = self.raw_source(inst, 0)?;
                         self.f.convert_u_to_f(self.f32_ty, bits)
                     }
                     "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"
                     | "v_cvt_f32_ubyte3" => {
                         // D = (float)((S0 >> (8 * n)) & 0xff)
-                        let bits = self.value_of(inst, v.src[0])?;
+                        let bits = self.raw_source(inst, 0)?;
                         let shift = match name {
                             "v_cvt_f32_ubyte1" => 8,
                             "v_cvt_f32_ubyte2" => 16,
@@ -5336,9 +5487,13 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                 };
                 self.write_int(inst, x, guard)
             }
-            "v_mul_hi_u32" => {
+            "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (src(self, 0)?, src(self, 1)?);
-                let x = self.mul_hi_u32(a, b);
+                let x = if name == "v_mul_hi_i32" {
+                    self.mul_hi_i32(a, b)
+                } else {
+                    self.mul_hi_u32(a, b)
+                };
                 self.write_int(inst, x, guard)
             }
             "v_min_i32" | "v_max_i32" | "v_min_u32" | "v_max_u32" => {
@@ -5478,6 +5633,20 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
         self.f.iadd(self.i32_ty, hi, s3)
     }
 
+    /// The high 32 bits of a signed 32x32 multiply: the unsigned high minus
+    /// one whole factor for each negative side.
+    fn mul_hi_i32(&mut self, a: Id, b: Id) -> Id {
+        let high = self.mul_hi_u32(a, b);
+        let ty = self.i32_ty;
+        let zero = self.const_i32(0);
+        let a_neg = self.f.s_less_than(a, zero);
+        let b_neg = self.f.s_less_than(b, zero);
+        let corr_a = self.f.select(ty, a_neg, b, zero);
+        let corr_b = self.f.select(ty, b_neg, a, zero);
+        let corr = self.f.iadd(ty, corr_a, corr_b);
+        self.f.isub(ty, high, corr)
+    }
+
     fn float_max_min(&mut self, max: bool, a: Id, b: Id) -> Id {
         let set = self.glsl().expect("ext inst import");
         let r = self.f.ext_inst(
@@ -5524,8 +5693,8 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
             .ok_or_else(|| unsupported_at(at, "a compare"))?;
         let cond = match ty {
             "u32" | "i32" => {
-                let a = self.value_of(inst, v.src[0])?;
-                let b = self.value_of(inst, v.src[1])?;
+                let a = self.raw_source(inst, 0)?;
+                let b = self.raw_source(inst, 1)?;
                 let signed = ty == "i32";
                 match op {
                     "eq" => self.f.i_equal(a, b),
@@ -5785,6 +5954,15 @@ impl<'a, 'f, 'm> Lower<'a, 'f, 'm> {
                     src32(self, 1)?
                 };
                 (self.f.imul(self.i32_ty, a, b), None)
+            }
+            "s_mul_hi_u32" | "s_mul_hi_i32" => {
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let x = if name == "s_mul_hi_i32" {
+                    self.mul_hi_i32(a, b)
+                } else {
+                    self.mul_hi_u32(a, b)
+                };
+                (x, None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
             | "s_nand_b32" | "s_nor_b32" | "s_xnor_b32" => {
