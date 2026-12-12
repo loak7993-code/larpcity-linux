@@ -93,7 +93,7 @@ outputs can be differentially tested.
 
 ```sh
 git clone https://github.com/loak7993-code/larpcity-linux.git
-cd larpcity-src-linux
+cd larpcity-linux
 
 # Type-check the whole workspace for Linux
 cargo check --workspace --target x86_64-unknown-linux-gnu
