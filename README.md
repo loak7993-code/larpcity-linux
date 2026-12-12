@@ -1,5 +1,12 @@
 # LarpCity — Native Linux / Vulkan Port
 
+[![Linux native](https://github.com/loak7993-code/larpcity-src-linux/actions/workflows/linux-native.yml/badge.svg?branch=linux%2Fvulkan-port)](https://github.com/loak7993-code/larpcity-src-linux/actions/workflows/linux-native.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Vulkan-7d81b8)
+![Rust](https://img.shields.io/badge/rust-1.88%2B-orange)
+![Runtime](https://img.shields.io/badge/runtime-native%20%E2%80%94%20no%20Wine%20%7C%20Proton-2ea44f)
+![Status](https://img.shields.io/badge/status-experimental-yellow)
+
 A native Linux build of the LarpCity compatibility layer. **No Wine, no
 Proton, no vkd3d-proton.** The host GPU backend talks to Vulkan directly,
 and the Windows runtime surface (PE loader, Win64 ABI, Win32/D3D12 facades)
